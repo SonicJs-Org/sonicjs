@@ -1,5 +1,6 @@
 import { test } from "./fixtures"
 import { expect } from "./fixtures"
+import { uniqueTestId } from "./fixtures"
 import { loginAsAdmin } from "./utils/test-helpers"
 import { getCsrfTokenFromPage } from "./utils/test-helpers"
 import { TEST_ORIGIN } from "./utils/test-helpers"
@@ -820,8 +821,9 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
 
   test('an editor created in the Users screen can use the admin', async ({ page, playwright }) => {
     await loginAsAdmin(page)
-    const email = `roles-editor-${Date.now()}@example.com`
-    const password = `RolesEditor${Date.now()}!`
+    const unique = uniqueTestId('roles-editor')
+    const email = `${unique}@example.com`
+    const password = `Roles-${unique}!`
     await page.goto('/admin/users/new')
     const form = page.locator('#user-new-form')
     await form.locator('input[name="first_name"]').fill('Role')
@@ -843,8 +845,9 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
   })
 
   test('saving a user who is not an admin does not make them one', async ({ page, playwright }) => {
-    const email = `roles-member-${Date.now()}@example.com`
-    const password = `RolesMember${Date.now()}!`
+    const unique = uniqueTestId('roles-member')
+    const email = `${unique}@example.com`
+    const password = `Roles-${unique}!`
     const anon = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })
     const signUp = await anon.post('/auth/sign-up/email', { data: { email, password, name: 'Role Member' } })
     expect(signUp.ok()).toBeTruthy()
@@ -869,10 +872,10 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
   })
 
   test('a custom role that may read blog posts can read them through /api/documents', async ({ page, playwright }) => {
-    const unique = Date.now()
-    const roleId = `role-reader${unique}`
-    const email = `roles-reader-${unique}@example.com`
-    const password = `RolesReader${unique}!`
+    const unique = uniqueTestId('reader')
+    const roleId = `role-${unique}`
+    const email = `roles-${unique}@example.com`
+    const password = `Roles-${unique}!`
     const anon = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })
     const signUp = await anon.post('/auth/sign-up/email', { data: { email, password, name: 'Role Reader' } })
     expect(signUp.ok()).toBeTruthy()
@@ -880,7 +883,7 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
 
     await loginAsAdmin(page)
     const headers = { 'X-CSRF-Token': (await getCsrfTokenFromPage(page)) ?? '' }
-    const role = await page.request.post('/admin/rbac/roles', { headers, form: { name: `reader${unique}`, display_name: `Reader ${unique}` } })
+    const role = await page.request.post('/admin/rbac/roles', { headers, form: { name: unique, display_name: `Reader ${unique}` } })
     expect(role.ok(), await role.text()).toBeTruthy()
     const grant = await page.request.post('/admin/rbac/grants', { headers, form: { save_roles: roleId, [`g|${roleId}|document_type:blog_post|read`]: 'any' } })
     expect(grant.ok(), await grant.text()).toBeTruthy()
@@ -912,9 +915,10 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
   })
 
   test('a form left open while another admin removes the role does not restore it', async ({ page, playwright }) => {
-    const email = `roles-stale-${Date.now()}@example.com`
+    const unique = uniqueTestId('roles-stale')
+    const email = `${unique}@example.com`
     const anon = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })
-    const signUp = await anon.post('/auth/sign-up/email', { data: { email, password: `RolesStale${Date.now()}!`, name: 'Role Stale' } })
+    const signUp = await anon.post('/auth/sign-up/email', { data: { email, password: `Roles-${unique}!`, name: 'Role Stale' } })
     expect(signUp.ok()).toBeTruthy()
     const userId = (await signUp.json()).user.id
     await anon.dispose()
@@ -935,6 +939,7 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     )
     await expect(page.locator('#form-messages')).toContainText('changed since the form was opened')
     await page.reload()
+    await expect(page.locator('#user-edit-form input[name="phone"]')).toHaveValue('')
     await expect(page.locator('#user-edit-form select[name="role"]')).toHaveValue('')
   })
 })

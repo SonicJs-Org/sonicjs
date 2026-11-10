@@ -11,6 +11,20 @@ export async function heldRoleIds(db: D1Database, principalSet: PrincipalRef[], 
   return (await new RbacService(db).getRolesForUser(user.id)).map((r) => r.id)
 }
 
+function withRoles(principalSet: PrincipalRef[], ids: string[]): PrincipalRef[] {
+  const have = new Set(principalSet.filter((p) => p.type === 'role').map((p) => p.id))
+  return [...principalSet, ...ids.filter((id) => !have.has(id)).map((id) => ({ type: 'role' as const, id }))]
+}
+
+// For rows of a type the caller may read: a per-document deny on the caller or any held role hides the row,
+// whether the type was opened by base grants or by a role grant.
+export function createRowDenyCheck(db: D1Database, principalSet: PrincipalRef[], held: string[], tenantId: string) {
+  const perms = new DocumentPermissionsService(db)
+  const ps = withRoles(principalSet, held)
+  return async (rootId: string): Promise<boolean> =>
+    !(await perms.getDocumentPermissions(rootId, ps, 'read', tenantId)).some((o) => o.effect === 'deny')
+}
+
 // The seeded roles grant `document_type:*`, so a role grant opens active collections only, never internal,
 // pii or auth types.
 export function roleGrantsApply(typeId: string, docType: { settings?: any; isActive?: boolean; isAuth?: boolean } | null | undefined): boolean {
@@ -28,10 +42,7 @@ export function createDocumentReadAccess(db: D1Database, principalSet: Principal
   const typeGrants = new Map<string, Promise<boolean>>()
 
   // Every held role joins the principal set, so a deny keyed to any of them applies.
-  const allPrincipals = () => (principals ??= heldRoleIds(db, principalSet, requestTenant).then((ids) => {
-    const have = new Set(principalSet.filter((p) => p.type === 'role').map((p) => p.id))
-    return [...principalSet, ...ids.filter((id) => !have.has(id)).map((id) => ({ type: 'role' as const, id }))]
-  }))
+  const allPrincipals = () => (principals ??= heldRoleIds(db, principalSet, requestTenant).then((ids) => withRoles(principalSet, ids)))
 
   const rbacGrants = (typeId: string): Promise<boolean> => {
     let granted = typeGrants.get(typeId)

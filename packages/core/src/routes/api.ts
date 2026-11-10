@@ -13,10 +13,9 @@ import { createDocumentSchema } from '../schemas/document'
 import type { PrincipalRef } from '../schemas/document'
 import { getCoreVersion } from '../utils/version'
 import { getDocumentRequestContext } from '../services/document-request-context'
-import { DocumentRepository } from '../services/document-repository'
 import { DocumentPermissionsService } from '../services/document-permissions'
 import { RbacService } from '../services/rbac'
-import { heldRoleIds, roleGrantsApply } from '../services/document-read-access'
+import { createRowDenyCheck, heldRoleIds, roleGrantsApply } from '../services/document-read-access'
 import { recordCatalogRequest, scheduleKvWrite } from '../plugins/cache/services/catalog'
 import { getAndConsumeStale } from '../plugins/cache/services/swr'
 
@@ -859,34 +858,20 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     const { results } = await boundStmt.all()
 
-    // Non-privileged authenticated users must pass the document ACL per row.
-    // Two systems: baseGrants (code-time) + RBAC grants (runtime). Per-doc deny overrides
-    // only apply when baseGrants granted access; RBAC-only grants pass all rows.
+    // Non-privileged authenticated users: the type must be readable (base grants or RBAC grants),
+    // then a per-document deny hides the row.
     let aclResults = results
     if (cNeedsAcl) {
       const typeReg = new DocumentTypeRegistry(db)
-      const repo = new DocumentRepository(db, cTenantId)
       const uniqueTypeIds = [...new Set((results as any[]).map((r: any) => r.type_id as string))]
       const cHeld = await heldRoleIds(db, cPrincipalSet, cTenantId)
-      const typeSettingsMap = new Map<string, any>()
-      const typeRbacOnlyMap = new Map<string, boolean>()
-      const typeDeniedMap = new Map<string, boolean>()
+      const typeAllowed = new Map<string, boolean>()
       await Promise.all(uniqueTypeIds.map(async (tid) => {
-        const dt = await typeReg.findById(tid)
-        const settings = dt?.settings ?? {}
-        typeSettingsMap.set(tid, settings)
-        const allowed = await typeReadAllowed(db, cPrincipalSet, dt, tid, cHeld)
-        if (!allowed) { typeDeniedMap.set(tid, true); return }
-        const perms = new DocumentPermissionsService(db)
-        typeRbacOnlyMap.set(tid, !perms.isAllowedSync(cPrincipalSet, [], 'read', settings))
+        typeAllowed.set(tid, await typeReadAllowed(db, cPrincipalSet, await typeReg.findById(tid), tid, cHeld))
       }))
+      const notDenied = createRowDenyCheck(db, cPrincipalSet, cHeld, cTenantId)
       const allowed = await Promise.all(
-        (results as any[]).map((row: any) => {
-          const tid = row.type_id as string
-          if (typeDeniedMap.get(tid)) return Promise.resolve(false)
-          if (typeRbacOnlyMap.get(tid)) return Promise.resolve(true)
-          return repo.isAllowed(cPrincipalSet, row.root_id, 'read', typeSettingsMap.get(tid) ?? {})
-        })
+        (results as any[]).map((row: any) => typeAllowed.get(row.type_id) ? notDenied(row.root_id) : false)
       )
       aclResults = (results as any[]).filter((_: any, i: number) => allowed[i])
     }
@@ -951,9 +936,11 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
 
     // Non-privileged authenticated users with no type-level read grant get 403 immediately.
     let ccDocType: Awaited<ReturnType<DocumentTypeRegistry['findById']>> | undefined
+    let ccHeld: string[] = []
     if (ccNeedsAcl) {
       ccDocType = await new DocumentTypeRegistry(db).findById(record.name)
-      if (!(await typeReadAllowed(db, ccPrincipalSet, ccDocType, record.name, await heldRoleIds(db, ccPrincipalSet, ccTenantId)))) {
+      ccHeld = await heldRoleIds(db, ccPrincipalSet, ccTenantId)
+      if (!(await typeReadAllowed(db, ccPrincipalSet, ccDocType, record.name, ccHeld))) {
         return c.json({ error: 'Forbidden' }, 403)
       }
     }
@@ -1040,20 +1027,12 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     const { results } = await boundStmt.all()
 
-    // Non-privileged authenticated users must pass the document ACL.
+    // The type passed the 403 guard above; a per-document deny still hides the row.
     let ccAclResults = results
     if (ccNeedsAcl) {
-      // ccDocType was fetched above for the 403 guard — reuse it here.
-      const ccPerms = new DocumentPermissionsService(db)
-      const ccBaseGrantsPass = ccPerms.isAllowedSync(ccPrincipalSet, [], 'read', ccDocType?.settings ?? {})
-      if (ccBaseGrantsPass) {
-        const repo = new DocumentRepository(db, ccTenantId)
-        const allowed = await Promise.all(
-          (results as any[]).map((row: any) => repo.isAllowed(ccPrincipalSet, row.root_id, 'read', ccDocType?.settings ?? {}))
-        )
-        ccAclResults = (results as any[]).filter((_: any, i: number) => allowed[i])
-      }
-      // else: RBAC granted type-level read — all rows pass
+      const notDenied = createRowDenyCheck(db, ccPrincipalSet, ccHeld, ccTenantId)
+      const allowed = await Promise.all((results as any[]).map((row: any) => notDenied(row.root_id)))
+      ccAclResults = (results as any[]).filter((_: any, i: number) => allowed[i])
     }
 
     // Transform document rows to the public content shape (id == document root id).
@@ -1124,9 +1103,11 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
 
     // Non-privileged authenticated users with no type-level read grant get 403 immediately.
     let docTypeForCheck: Awaited<ReturnType<DocumentTypeRegistry['findById']>> | undefined
+    let held: string[] = []
     if (needsAcl) {
       docTypeForCheck = await new DocumentTypeRegistry(db).findById(record.name)
-      if (!(await typeReadAllowed(db, principalSet, docTypeForCheck, record.name, await heldRoleIds(db, principalSet, tenantId)))) {
+      held = await heldRoleIds(db, principalSet, tenantId)
+      if (!(await typeReadAllowed(db, principalSet, docTypeForCheck, record.name, held))) {
         return c.json({ error: 'Forbidden' }, 403)
       }
     }
@@ -1190,21 +1171,10 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
     // Anonymous and privileged (admin/editor) requests are unchanged.
     let aclResults = results
     if (needsAcl) {
-      // docTypeForCheck was fetched above for the 403 guard — reuse it here.
-      // If RBAC grants type-level read, all rows pass (baseGrants alone can't see the RBAC grant).
-      // Otherwise fall through to per-row isAllowed which checks baseGrants + per-doc overrides.
-      const perms = new DocumentPermissionsService(db)
-      const baseGrantsPass = perms.isAllowedSync(principalSet, [], 'read', docTypeForCheck?.settings ?? {})
-      if (!baseGrantsPass) {
-        // RBAC granted it at type level (we passed the 403 guard) — all rows pass.
-        // Per-doc deny overrides are intentionally not applied here; use /api/documents for that.
-      } else {
-        const repo = new DocumentRepository(db, tenantId)
-        const allowed = await Promise.all(
-          (results as any[]).map((row: any) => repo.isAllowed(principalSet, row.root_id, 'read', docTypeForCheck?.settings ?? {}))
-        )
-        aclResults = (results as any[]).filter((_: any, i: number) => allowed[i])
-      }
+      // The type passed the 403 guard above; a per-document deny still hides the row.
+      const notDenied = createRowDenyCheck(db, principalSet, held, tenantId)
+      const allowed = await Promise.all((results as any[]).map((row: any) => notDenied(row.root_id)))
+      aclResults = (results as any[]).filter((_: any, i: number) => allowed[i])
     }
 
     const transformedResults = aclResults.map((row: any) => mapDocRowToContent(row, collIdByName.get(row.type_id) ?? null))
@@ -1262,18 +1232,13 @@ apiRoutes.get('/:collection/:id', optionalAuth(), async (c) => {
     if (colNeedsAcl) {
       const docType = await new DocumentTypeRegistry(db).findById(record.name)
       // Check both baseGrants and RBAC grants (same two-system approach as the list routes).
-      if (!(await typeReadAllowed(db, colPrincipalSet, docType, record.name, await heldRoleIds(db, colPrincipalSet, colTenantId)))) {
+      const colHeld = await heldRoleIds(db, colPrincipalSet, colTenantId)
+      if (!(await typeReadAllowed(db, colPrincipalSet, docType, record.name, colHeld))) {
         return c.json({ error: 'Content not found' }, 404)
       }
-      // If baseGrants granted it, also honour per-doc deny overrides.
-      const perms = new DocumentPermissionsService(db)
-      if (perms.isAllowedSync(colPrincipalSet, [], 'read', docType?.settings ?? {})) {
-        const repo = new DocumentRepository(db, colTenantId)
-        if (!(await repo.isAllowed(colPrincipalSet, docRow.root_id, 'read', docType?.settings ?? {}))) {
-          return c.json({ error: 'Content not found' }, 404)
-        }
+      if (!(await createRowDenyCheck(db, colPrincipalSet, colHeld, colTenantId)(docRow.root_id))) {
+        return c.json({ error: 'Content not found' }, 404)
       }
-      // else: RBAC granted type-level read — item passes (per-doc deny not applied on RBAC path)
     }
 
     const projFields = parseFieldsParam(c.req.query('fields'))

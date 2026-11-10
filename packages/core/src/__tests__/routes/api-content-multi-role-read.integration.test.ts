@@ -22,12 +22,14 @@ vi.mock('../../middleware/auth', () => ({
 import apiRoutes from '../../routes/api'
 import { RbacService } from '../../services/rbac'
 import { DocumentsService } from '../../services/documents'
+import { DocumentPermissionsService } from '../../services/document-permissions'
 import { getCollectionRegistry, resetCollectionRegistry } from '../../services/collection-registry'
 
 describe('content API reads use every held RBAC role', () => {
   let db: any
   let app: any
   let rbac: RbacService
+  let rootId: string
   const addUser = (id: string, role: string) =>
     db.raw.prepare("INSERT INTO auth_user (id, email, created_at, updated_at, first_name, last_name, role, is_active) VALUES (?, ?, 0, 0, 'F', 'L', ?, 1)").run(id, `${id}@x.y`, role)
   const read = (path: string, userId: string) => app.request(path, { headers: { 'x-test-user': userId } })
@@ -51,7 +53,8 @@ describe('content API reads use every held RBAC role', () => {
     await rbac.setUserRoles('OnlyA', ['role-a'])
     const docs = new DocumentsService(db)
     const doc = await docs.create({ typeId: 'notes', title: 'N1', slug: 'n1', data: { title: 'N1' } })
-    await docs.publish(doc.rootId ?? doc.id)
+    rootId = doc.rootId ?? doc.id
+    await docs.publish(rootId)
     app = new Hono()
     app.use('*', async (c, next) => {
       ;(c as any).env = { DB: db }
@@ -96,6 +99,35 @@ describe('content API reads use every held RBAC role', () => {
     expect((await read('/api/members', 'Authd')).status).toBe(200)
     expect((await read('/api/secrets', 'Authd')).status).toBe(403)
     expect((await read('/api/collections/secrets/content', 'Authd')).status).toBe(403)
+  })
+
+  const slugs = async (path: string, userId: string) => (await (await read(path, userId)).json()).data.map((d: any) => d.slug)
+  const deny = (principalType: string, principalId: string) => new DocumentPermissionsService(db).grantPermission({
+    tenantId: 'default', rootId, principalType, principalId, permission: 'read', effect: 'deny',
+  })
+
+  it('a per-document deny hides the row when a held role opened the type', async () => {
+    expect(await slugs('/api/notes', 'Multi')).toEqual(['n1'])
+    expect((await read(`/api/notes/${rootId}`, 'Multi')).status).toBe(200)
+    await deny('user', 'Multi')
+    expect(await slugs('/api/notes', 'Multi')).toEqual([])
+    expect(await slugs('/api/collections/notes/content', 'Multi')).toEqual([])
+    expect(await slugs('/api/content?collection=notes', 'Multi')).toEqual([])
+    expect((await read(`/api/notes/${rootId}`, 'Multi')).status).toBe(404)
+  })
+
+  it('a deny keyed to a held role that is not the label also hides the row', async () => {
+    await deny('role', 'role-z')
+    expect(await slugs('/api/notes', 'Multi')).toEqual([])
+    expect(await slugs('/api/collections/notes/content', 'Multi')).toEqual([])
+    expect(await slugs('/api/content?collection=notes', 'Multi')).toEqual([])
+    expect((await read(`/api/notes/${rootId}`, 'Multi')).status).toBe(404)
+  })
+
+  it('a deny for another user leaves the row visible', async () => {
+    await deny('user', 'OnlyA')
+    expect(await slugs('/api/notes', 'Multi')).toEqual(['n1'])
+    expect((await read(`/api/notes/${rootId}`, 'Multi')).status).toBe(200)
   })
 
   it('a user without the grant is still refused', async () => {

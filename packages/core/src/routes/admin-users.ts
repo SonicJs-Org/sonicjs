@@ -971,6 +971,8 @@ userRoutes.get('/users/:id/edit', async (c) => {
     const label: string = userToEdit.role ?? ''
     const legacyRoleLabel = !formRole && label && label !== 'viewer' && !(await editRbac.getRoles()).some((r) => r.id === label)
       ? label : undefined
+    // The select shows one role; name the others so a save can't hide them.
+    const otherRoles = (await editRbac.getRolesForUser(userToEdit.id)).filter((r) => r.id !== formRole).map((r) => r.display_name)
 
     // Convert to UserEditData interface
     const editData: UserEditData = {
@@ -982,6 +984,7 @@ userRoutes.get('/users/:id/edit', async (c) => {
       avatarUrl: userToEdit.avatar,
       role: formRole,
       legacyRoleLabel,
+      otherRoles,
       isActive: Boolean(userToEdit.is_active),
       emailVerified: Boolean(userToEdit.email_verified),
       twoFactorEnabled: Boolean(userToEdit.two_factor_enabled),

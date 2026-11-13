@@ -79,6 +79,17 @@ describe('admin users assign RBAC roles', () => {
     expect(db.raw.prepare("SELECT COUNT(*) n FROM auth_user WHERE email='x@x.y'").get().n).toBe(0)
   })
 
+  it('the edit form names the roles it keeps besides the one shown', async () => {
+    addUser('Shown', 'admin')
+    await rbac.setUserRoles('Shown', ['role-admin', 'role-editor'])
+    const page = await editPage('Shown')
+    expect(selected(page)).toBe('role-admin')
+    expect(page).toMatch(/Also holds: Editor\. Saving keeps these\./)
+    addUser('Single', 'editor')
+    await rbac.setUserRoles('Single', ['role-editor'])
+    expect(await editPage('Single')).not.toContain('Also holds')
+  })
+
   it('a user with no role shows "No role" and stays roleless when another field is saved', async () => {
     addUser('SignedUp', 'viewer')
     expect(selected(await editPage('SignedUp'))).toBe('')

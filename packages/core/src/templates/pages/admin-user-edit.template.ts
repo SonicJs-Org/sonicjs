@@ -29,6 +29,8 @@ export interface UserEditData {
   profile?: UserProfileData
   /** A label such as 'admin' with no RBAC role behind it; it still passes requireRole. */
   legacyRoleLabel?: string
+  /** Display names of roles held besides the one the select shows; a save keeps them. */
+  otherRoles?: string[]
 }
 
 export interface UserEditPageData {
@@ -339,6 +341,7 @@ export function renderUserEditPage(data: UserEditPageData): string {
                       </svg>
                     </div>
                     ${data.userToEdit.legacyRoleLabel ? `<p class="mt-2 text-sm/6 text-zinc-500 dark:text-zinc-400">Legacy label: ${escapeHtml(data.userToEdit.legacyRoleLabel)}. Choose a role to replace it.</p>` : ''}
+                    ${data.userToEdit.otherRoles?.length ? `<p class="mt-2 text-sm/6 text-zinc-500 dark:text-zinc-400">Also holds: ${escapeHtml(data.userToEdit.otherRoles.join(', '))}. Saving keeps these.</p>` : ''}
                   </div>
                 </div>
               </div>

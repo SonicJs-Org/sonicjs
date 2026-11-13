@@ -819,6 +819,18 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     return ctx
   }
 
+  // Each test lists what it created; removed even when the test fails.
+  let created: { users: string[]; content: string[]; roles: string[] }
+  test.beforeEach(() => { created = { users: [], content: [], roles: [] } })
+  test.afterEach(async ({ page }) => {
+    if (!created.users.length && !created.content.length && !created.roles.length) return
+    await loginAsAdmin(page, false)
+    const headers = { 'X-CSRF-Token': (await getCsrfTokenFromPage(page)) ?? '' }
+    for (const id of created.users) await page.request.delete(`/admin/users/${id}`, { headers, data: { hardDelete: true } })
+    for (const id of created.content) await page.request.delete(`/api/content/${id}`, { headers })
+    for (const id of created.roles) await page.request.post(`/admin/rbac/roles/${id}/delete`, { headers, maxRedirects: 0 })
+  })
+
   test('an editor created in the Users screen can use the admin', async ({ page, playwright }) => {
     await loginAsAdmin(page)
     const unique = uniqueTestId('roles-editor')
@@ -839,7 +851,9 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     await expect(page).toHaveURL(/\/admin\/users\?success=/)
 
     const editor = await signIn(playwright, email, password)
-    expect((await (await editor.get('/auth/get-session')).json()).user.role).toBe('editor')
+    const session = await (await editor.get('/auth/get-session')).json()
+    created.users.push(session.user.id)
+    expect(session.user.role).toBe('editor')
     expect((await editor.get('/admin/content', { maxRedirects: 0 })).status()).toBe(200)
     await editor.dispose()
   })
@@ -852,6 +866,7 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     const signUp = await anon.post('/auth/sign-up/email', { data: { email, password, name: 'Role Member' } })
     expect(signUp.ok()).toBeTruthy()
     const userId = (await signUp.json()).user.id
+    created.users.push(userId)
     await anon.dispose()
 
     await loginAsAdmin(page)
@@ -880,19 +895,22 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     const signUp = await anon.post('/auth/sign-up/email', { data: { email, password, name: 'Role Reader' } })
     expect(signUp.ok()).toBeTruthy()
     const userId = (await signUp.json()).user.id
+    created.users.push(userId)
 
     await loginAsAdmin(page)
     const headers = { 'X-CSRF-Token': (await getCsrfTokenFromPage(page)) ?? '' }
     const role = await page.request.post('/admin/rbac/roles', { headers, form: { name: unique, display_name: `Reader ${unique}` } })
     expect(role.ok(), await role.text()).toBeTruthy()
+    created.roles.push(roleId)
     const grant = await page.request.post('/admin/rbac/grants', { headers, form: { save_roles: roleId, [`g|${roleId}|document_type:blog_post|read`]: 'any' } })
     expect(grant.ok(), await grant.text()).toBeTruthy()
-    const created = await page.request.post('/api/content', {
+    const createdPost = await page.request.post('/api/content', {
       headers,
       data: { collectionId: 'blog_post', title: `Reader post ${unique}`, slug: `reader-post-${unique}`, status: 'published', data: { content: 'x' } },
     })
-    expect(created.ok(), await created.text()).toBeTruthy()
-    const rootId = (await created.json()).data.id
+    expect(createdPost.ok(), await createdPost.text()).toBeTruthy()
+    const rootId = (await createdPost.json()).data.id
+    created.content.push(rootId)
 
     await page.goto(`/admin/users/${userId}/edit`)
     await page.locator('#user-edit-form select[name="role"]').selectOption(roleId)
@@ -921,6 +939,7 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     const signUp = await anon.post('/auth/sign-up/email', { data: { email, password: `Roles-${unique}!`, name: 'Role Stale' } })
     expect(signUp.ok()).toBeTruthy()
     const userId = (await signUp.json()).user.id
+    created.users.push(userId)
     await anon.dispose()
 
     await loginAsAdmin(page)

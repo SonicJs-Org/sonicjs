@@ -38,17 +38,13 @@ async function typeReadAllowed(
   const perms = new DocumentPermissionsService(db)
   if (perms.isAllowedSync(principalSet, [], 'read', docType?.settings ?? {})) return true
   const rbac = new RbacService(db)
+  const roles = await rbac.getRoles()
   const roleIds = principalSet.filter((p) => p.type === 'role').map((p) => p.id)
-  let anyRbacRoleFound = false
-  const grantsApply = roleGrantsApply(typeName, docType)
-  for (const id of new Set([...roleIds, ...held])) {
-    if (!(await rbac.hasRbacRole(id))) continue  // role not in RBAC → skip (legacy roles default to allow)
-    anyRbacRoleFound = true
-    // An `own`-scoped grant can't open the whole type: these routes have no per-owner filter.
-    if (grantsApply && await rbac.anyRoleGrants([id], `document_type:${typeName}`, 'read')) return true
-  }
+  const known = [...new Set([...roleIds, ...held])].filter((id) => roles.some((r) => r.id === id || r.name === id))
   // No RBAC role found in principal set → legacy/unknown role → default allow
-  return !anyRbacRoleFound
+  if (known.length === 0) return true
+  // An `own`-scoped grant can't open the whole type: these routes have no per-owner filter.
+  return roleGrantsApply(typeName, docType) && rbac.anyRoleGrants(known, `document_type:${typeName}`, 'read')
 }
 
 // Document columns the public list is allowed to ORDER BY. The legacy `content` table exposed

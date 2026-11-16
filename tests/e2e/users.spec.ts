@@ -495,6 +495,31 @@ test.describe("Source: 16-user-management.spec.ts", () => {
   });
 })
 
+test.describe('Invitation links use the site URL @auth', () => {
+  test('a forged Origin header does not change the invite link', async ({ page }) => {
+    await loginAsAdmin(page)
+    const csrfToken = await getCsrfTokenFromPage(page)
+    const res = await page.request.post('/admin/invite-user', {
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://evil.example',
+        ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+      },
+      form: { email: `invite-origin-${Date.now()}@example.com`, first_name: 'Invite', last_name: 'Origin', role: 'viewer' },
+    })
+    expect(res.status()).toBe(200)
+    const body = await res.json()
+    try {
+      expect(body.invitation_link).not.toContain('evil.example')
+      expect(body.invitation_link.startsWith(`${new URL(TEST_ORIGIN).origin}/auth/accept-invitation?token=`)).toBe(true)
+    } finally {
+      await page.request.delete(`/admin/cancel-invitation/${body.user.id}`, {
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
+      })
+    }
+  })
+})
+
 // Original module scope: hooks, fixtures and configuration stay isolated.
 test.describe("Source: 27-profile-picture-upload.spec.ts", () => {
   test.describe('Profile Picture Upload @media @auth', () => {

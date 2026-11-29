@@ -56,8 +56,9 @@ export function parseBlocksValue(value: unknown, config: BlocksFieldConfig) {
   }
 
   const normalized: BlockValue[] = []
+  const rawItems: unknown[] = rawValue
 
-  rawValue.forEach((item, index) => {
+  rawItems.forEach((item, index) => {
     if (!isRecord(item)) {
       errors.push(`Block #${index + 1} must be an object`)
       return

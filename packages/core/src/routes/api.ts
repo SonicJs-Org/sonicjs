@@ -218,12 +218,6 @@ apiRoutes.use('*', async (c, next) => {
   await next()
   const totalTime = Date.now() - startTime
   c.header('X-Response-Time', `${totalTime}ms`)
-  // For GET requests, tell CF Cache Rule it may cache this response.
-  // The CF Cache Rule already overrides TTL (90 days) but CF requires a
-  // Cache-Control: public header on Worker responses to enable caching.
-  if (c.req.method === 'GET' && c.res.status === 200) {
-    c.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=86400')
-  }
 })
 
 // Check if cache plugin is active; honour Cache-Control: no-cache bypass
@@ -806,6 +800,9 @@ apiRoutes.get('/content', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !cNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const cacheKey = cache.generateKey('content-filtered', JSON.stringify({ filter: normalizedFilter, query: queryResult.sql }))
+    // Per-collection TTL override — employees collection sets 90 days (7_776_000s)
+    const collectionCacheConfig = typeId ? (getCollectionRegistry().getByName(typeId) as any)?.cache : undefined
+    const cacheTtl = typeof collectionCacheConfig?.ttl === 'number' ? collectionCacheConfig.ttl : undefined
 
     if (cacheEnabled) {
       const cacheResult = await cache.getWithSource<any>(cacheKey)
@@ -912,7 +909,7 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     // Cache the response only if cache is enabled (skip when field projection active)
     if (cacheEnabled && projFields.length === 0) {
-      await cache.set(cacheKey, responseData)
+      await cache.set(cacheKey, responseData, cacheTtl)
     }
 
     return c.json(responseData)

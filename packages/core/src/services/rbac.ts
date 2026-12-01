@@ -266,13 +266,23 @@ export class RbacService {
 
   /** Does any of these roles (slug or name) grant resource+verb on any row? Grants scoped to `own` don't count. */
   async anyRoleGrants(roleIdsOrNames: string[], resource: string, verb: string): Promise<boolean> {
-    if (roleIdsOrNames.length === 0) return false
+    return this.grantsAllow(await this.heldGrants(roleIdsOrNames), resource, verb)
+  }
+
+  /** Non-`own` grants of the given roles, read once so many resources can be checked against them. */
+  async heldGrants(roleIdsOrNames: string[]): Promise<GrantData[]> {
+    if (roleIdsOrNames.length === 0) return []
     const want = new Set(roleIdsOrNames)
     const roles = await this.listDocs<RoleData>(T_ROLE)
     // A role id names only that role; another role whose name equals it doesn't match.
     const ids = new Set(roles.map((r) => r.slug))
-    return roles.some((r) => (want.has(r.slug) || (want.has(r.data.name) && !ids.has(r.data.name))) &&
-      (r.data.grants ?? []).some((g) => g.scope !== 'own' && this.grantMatches(g, resource, verb)))
+    return roles
+      .filter((r) => want.has(r.slug) || (want.has(r.data.name) && !ids.has(r.data.name)))
+      .flatMap((r) => (r.data.grants ?? []).filter((g) => g.scope !== 'own'))
+  }
+
+  grantsAllow(grants: GrantData[], resource: string, verb: string): boolean {
+    return grants.some((g) => this.grantMatches(g, resource, verb))
   }
 
   /** Does a single grant row satisfy the requested (resource, verb)? */

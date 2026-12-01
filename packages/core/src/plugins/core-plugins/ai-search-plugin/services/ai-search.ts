@@ -9,7 +9,7 @@ import type {
 } from '../types'
 import { CustomRAGService } from './custom-rag.service'
 import { getCollectionRegistry } from '../../../../services/collection-registry'
-import { createDocumentReadAccess } from '../../../../services/document-read-access'
+import { createDocumentReadAccess, roleGrantsApply } from '../../../../services/document-read-access'
 import { DocumentTypeRegistry } from '../../../../services/document-type-registry'
 import { documentSecondsToMs } from '../../../../services/documents'
 import { PluginService } from '../../../../services/plugin-service'
@@ -343,15 +343,17 @@ export class AISearchService {
   }
 
   /**
-   * Active document types the caller may read: public base grants for anonymous callers, plus role
-   * grants for signed-in ones. Fails closed: any error yields an empty allowlist, so keyword search
-   * returns nothing rather than over-share.
+   * Active types the caller may search: publicly readable types, plus collections the caller's roles
+   * may read. Internal, pii and auth types stay out even for roles whose base grants open them.
+   * Fails closed: any error yields an empty allowlist, so keyword search returns nothing.
    */
   private async readableTypes(
     access: ReturnType<typeof createDocumentReadAccess>
   ): Promise<Map<string, DocumentType>> {
     try {
-      const types = await new DocumentTypeRegistry(this.db).findAll(true)
+      const types = (await new DocumentTypeRegistry(this.db).findAll(true)).filter(
+        (t) => t.settings?.baseGrants?.public?.includes('read') || roleGrantsApply(t.id, t)
+      )
       const readable = await Promise.all(types.map((t) => access.canReadType(t)))
       return new Map(types.filter((_, i) => readable[i]).map((t) => [t.id, t]))
     } catch {
@@ -406,7 +408,7 @@ export class AISearchService {
       // FTS settings (bm25 weights, result limit, cache TTL, searchable types) persist in CACHE_KV.
       const fts = await getFtsSettings(this.kv)
       // Results depend on the caller's grants, so only anonymous results are shared through the cache.
-      const anonymous = principalSet.every((p) => p.type === 'public')
+      const anonymous = principalSet.length > 0 && principalSet.every((p) => p.type === 'public')
       const cacheable = anonymous && !!this.kv && fts.cacheTtlSeconds > 0
 
       // Best-effort result cache, keyed by normalized query + tenant.
@@ -438,7 +440,7 @@ export class AISearchService {
           : settings.selected_collections.length
             ? settings.selected_collections
             : readableIds
-      const typeIds = requested.filter((t) => readable.has(t))
+      const typeIds = [...new Set(requested)].filter((t) => readable.has(t))
 
       // REQUIRED: the engine treats an empty typeIds as "all types", which would leak exactly the
       // types the allowlist just excluded.
@@ -459,18 +461,17 @@ export class AISearchService {
       })
 
       // The index holds published rows only; drop scheduled or expired ones, then apply the per-document
-      // read check (a deny on the caller or any held role wins). `total` counts matches before this pass,
-      // as the public document API reports its pagination off the raw page.
+      // read check (a deny on the caller or any held role wins).
       const roots = await this.liveRootIds(hits.map((h) => h.documentId))
-      const allowed = await Promise.all(
-        hits.map((h) => {
-          const rootId = roots.get(h.documentId)
-          const docType = readable.get(h.typeId)
-          return rootId && docType ? access.canRead(rootId, docType, this.tenantId, true) : Promise.resolve(false)
-        })
-      )
+      const candidates = hits.flatMap((h) => {
+        const rootId = roots.get(h.documentId)
+        const docType = readable.get(h.typeId)
+        return rootId && docType ? [{ hit: h, rootId, docType }] : []
+      })
+      const allowed = await access.canReadMany(candidates, this.tenantId, true)
+      const visible = candidates.filter((_, i) => allowed[i]).map((c) => c.hit)
 
-      const searchResults: SearchResult[] = hits.filter((_, i) => allowed[i]).map((h) => ({
+      const searchResults: SearchResult[] = visible.map((h) => ({
         id: h.documentId,
         title: h.title || 'Untitled',
         slug: h.slug,
@@ -487,7 +488,8 @@ export class AISearchService {
 
       const response: SearchResponse = {
         results: searchResults,
-        total,
+        // Rows dropped from this page leave the count, so `total` can't confirm a hidden document matched.
+        total: Math.max(0, total - (hits.length - searchResults.length)),
         query_time_ms: Date.now() - startTime,
         mode: query.mode,
       }

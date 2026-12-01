@@ -1,5 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types'
-import type { DocumentType, PrincipalRef } from '../schemas/document'
+import type { DocumentPermissionRow, DocumentType, PrincipalRef } from '../schemas/document'
 import { DocumentPermissionsService } from './document-permissions'
 import { RbacService } from './rbac'
 import { getCollectionRegistry } from './collection-registry'
@@ -38,28 +38,29 @@ export function roleGrantsApply(typeId: string, docType: { settings?: any; isAct
 // only: RBAC roles are global). Role grants open live rows of the types `roleGrantsApply` allows.
 export function createDocumentReadAccess(db: D1Database, principalSet: PrincipalRef[], requestTenant: string) {
   const perms = new DocumentPermissionsService(db)
+  const rbac = new RbacService(db)
   let principals: Promise<PrincipalRef[]> | undefined
-  const typeGrants = new Map<string, Promise<boolean>>()
+  let grants: ReturnType<RbacService['heldGrants']> | undefined
 
   // Every held role joins the principal set, so a deny keyed to any of them applies.
   const allPrincipals = () => (principals ??= heldRoleIds(db, principalSet, requestTenant).then((ids) => withRoles(principalSet, ids)))
 
-  const rbacGrants = (typeId: string): Promise<boolean> => {
-    let granted = typeGrants.get(typeId)
-    if (!granted) {
-      granted = allPrincipals().then((ps) => new RbacService(db).anyRoleGrants(
-        ps.filter((p) => p.type === 'role').map((p) => p.id), `document_type:${typeId}`, 'read'))
-      typeGrants.set(typeId, granted)
-    }
-    return granted
+  // Roles are read once per request, however many types are checked.
+  const rbacGrants = async (typeId: string): Promise<boolean> => {
+    grants ??= allPrincipals().then((ps) => rbac.heldGrants(ps.filter((p) => p.type === 'role').map((p) => p.id)))
+    return rbac.grantsAllow(await grants, `document_type:${typeId}`, 'read')
+  }
+
+  const decide = async (ps: PrincipalRef[], overrides: DocumentPermissionRow[], docType: DocumentType, live: boolean) => {
+    if (perms.isAllowedSync(ps, overrides, 'read', docType.settings)) return true
+    if (!live || requestTenant !== 'default' || overrides.some((o) => o.effect === 'deny')) return false
+    return roleGrantsApply(docType.id, docType) && rbacGrants(docType.id)
   }
 
   return {
     /** Whether the caller may read live rows of the type at all, before any per-document override. */
     async canReadType(docType: DocumentType): Promise<boolean> {
-      const ps = await allPrincipals()
-      if (perms.isAllowedSync(ps, [], 'read', docType.settings)) return true
-      return requestTenant === 'default' && roleGrantsApply(docType.id, docType) && rbacGrants(docType.id)
+      return decide(await allPrincipals(), [], docType, true)
     },
 
     /**
@@ -68,10 +69,14 @@ export function createDocumentReadAccess(db: D1Database, principalSet: Principal
      */
     async canRead(rootId: string, docType: DocumentType, docTenant: string, live: boolean): Promise<boolean> {
       const ps = await allPrincipals()
-      const overrides = await perms.getDocumentPermissions(rootId, ps, 'read', docTenant)
-      if (perms.isAllowedSync(ps, overrides, 'read', docType.settings)) return true
-      if (!live || requestTenant !== 'default' || overrides.some((o) => o.effect === 'deny')) return false
-      return roleGrantsApply(docType.id, docType) && rbacGrants(docType.id)
+      return decide(ps, await perms.getDocumentPermissions(rootId, ps, 'read', docTenant), docType, live)
+    },
+
+    /** `canRead` for many rows with one permissions query per chunk; results follow the input order. */
+    async canReadMany(rows: Array<{ rootId: string; docType: DocumentType }>, docTenant: string, live: boolean): Promise<boolean[]> {
+      const ps = await allPrincipals()
+      const overrides = await perms.getDocumentPermissionsForRoots(rows.map((r) => r.rootId), ps, 'read', docTenant)
+      return Promise.all(rows.map((r) => decide(ps, overrides.get(r.rootId) ?? [], r.docType, live)))
     },
   }
 }

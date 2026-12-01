@@ -31,6 +31,17 @@ describe('document reads use every held RBAC role', () => {
       .searchKeyword({ query, mode: 'keyword' }, { enabled: true, selected_collections: [], results_limit: 20 }, principals(id))
       .then((r: any) => r.results.map((x: any) => x.title.replace(/<\/?mark>/g, '')))
 
+  const searchAs = (principalSet: any[], query: string, limit?: number) =>
+    new AISearchService(db, undefined, undefined, 'default')
+      .searchKeyword({ query, mode: 'keyword', limit }, { enabled: true, selected_collections: [], results_limit: 20 }, principalSet)
+  const anon = [{ type: 'public', id: '*' }]
+  const addPosts = async () => {
+    getCollectionRegistry().register([
+      { name: 'posts', displayName: 'Posts', schema: { type: 'object', properties: { title: { type: 'string' } } }, access: { public: ['read'] } },
+    ])
+    await autoRegisterCollectionDocumentTypes(db)
+  }
+
   beforeEach(async () => {
     db = createTestD1()
     // No base grant for viewers here, so only the RBAC grant on role-z can open it.
@@ -152,10 +163,10 @@ describe('document reads use every held RBAC role', () => {
 
   it('a role grant does not open an expired row through MCP or search', async () => {
     const docs = new DocumentsService(db)
-    const old = await docs.create({ typeId: 'notes', title: 'Old note', slug: 'old', data: {}, expiresAt: 1 })
+    const old = await docs.create({ typeId: 'notes', title: 'Zebra memo', slug: 'old', data: {}, expiresAt: 1 })
     await docs.publish(old.id)
     await expect(execGet(mcpCtx('Multi'), 'notes', { id: old.rootId })).rejects.toThrow(/not found/i)
-    expect(await search('Multi', 'Old note')).toEqual(['Note one'])
+    expect(await search('Multi', 'Zebra')).toEqual([])
     expect((await execGet(mcpCtx('Multi'), 'notes', { id: rootId })).slug).toBe('n1')
   })
 
@@ -210,5 +221,71 @@ describe('document reads use every held RBAC role', () => {
     await docs.publish(v2.id)
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents WHERE root_id=?').get(v1.rootId).n).toBe(2)
     expect((await execGet(mcpCtx('Multi'), 'notes', { id: v1.rootId })).title).toBe('Kept v2')
+  })
+
+  it('search: a public deny or an unreleased row hides the hit and leaves the total', async () => {
+    await addPosts()
+    const docs = new DocumentsService(db)
+    for (const [title, opts] of [['Aardvark post', {}], ['Walrus post', {}], ['Narwhal post', { scheduledAt: 4102444800 }]] as const) {
+      const d = await docs.create({ typeId: 'posts', title, slug: title.split(' ')[0].toLowerCase(), data: {}, ...opts })
+      await docs.publish(d.id)
+      if (title === 'Walrus post') {
+        await new DocumentPermissionsService(db).grantPermission({
+          tenantId: 'default', rootId: d.rootId, principalType: 'public', principalId: '*', permission: 'read', effect: 'deny',
+        })
+      }
+    }
+    const open = await searchAs(anon, 'Aardvark')
+    expect([open.results.length, open.total]).toEqual([1, 1])
+    for (const word of ['Walrus', 'Narwhal']) {
+      const hidden = await searchAs(anon, word)
+      expect([hidden.results.length, hidden.total]).toEqual([0, 0])
+    }
+  })
+
+  it('search: an admin does not get internal types through their base grants', async () => {
+    getCollectionRegistry().register([siteSettings])
+    const doc = await new DocumentsService(db).create({ typeId: 'site_settings', title: 'General', slug: 'general', data: {} })
+    await new DocumentsService(db).publish(doc.id)
+    expect(await listSlugs('site_settings', 'AdminId')).toEqual(['general'])
+    expect((await searchAs(principals('AdminId'), 'General')).results).toEqual([])
+  })
+
+  it('search: a full page costs a bounded number of queries', async () => {
+    await addPosts()
+    const docs = new DocumentsService(db)
+    for (let i = 0; i < 100; i++) {
+      const d = await docs.create({ typeId: 'posts', title: `Bulk post ${i}`, slug: `bulk-${i}`, data: {} })
+      await docs.publish(d.id)
+    }
+    const prepare = db.prepare.bind(db)
+    let queries = 0
+    db.prepare = (sql: string) => { queries++; return prepare(sql) }
+    for (const principalSet of [anon, principals('AdminId')]) {
+      queries = 0
+      const r = await searchAs(principalSet, 'Bulk', 100)
+      expect(r.results.length).toBe(100)
+      expect(queries).toBeLessThan(20)
+    }
+  })
+
+  it('search: a repeated collection filter stays under D1\'s 100 binds', async () => {
+    // Local SQLite has no bind limit, so count what each statement is given.
+    await addPosts()
+    const d = await new DocumentsService(db).create({ typeId: 'posts', title: 'Repeat post', slug: 'rep', data: {} })
+    await new DocumentsService(db).publish(d.id)
+    const prepare = db.prepare.bind(db)
+    let maxBinds = 0
+    db.prepare = (sql: string) => {
+      const stmt = prepare(sql)
+      const bind = stmt.bind.bind(stmt)
+      stmt.bind = (...args: unknown[]) => { maxBinds = Math.max(maxBinds, args.length); return bind(...args) }
+      return stmt
+    }
+    const r = await new AISearchService(db, undefined, undefined, 'default').searchKeyword(
+      { query: 'Repeat', mode: 'keyword', filters: { collections: Array(150).fill('posts') } },
+      { enabled: true, selected_collections: [], results_limit: 20 }, anon)
+    expect(r.results.length).toBe(1)
+    expect(maxBinds).toBeLessThanOrEqual(100)
   })
 })

@@ -15,6 +15,7 @@ import { documentSecondsToMs } from '../../../../services/documents'
 import { PluginService } from '../../../../services/plugin-service'
 import type { DocumentType, PrincipalRef } from '../../../../schemas/document'
 import { Fts5Engine } from './fts5-engine'
+import { sanitizeFTS5Query } from './fts5-sanitize'
 import { getFtsSettings } from './fts-settings.service'
 import { getCachedResult, putCachedResult } from './fts-search-cache'
 
@@ -361,6 +362,34 @@ export class AISearchService {
     }
   }
 
+  /**
+   * Matches the caller can see across all pages: live rows with no read deny on the caller or a held role.
+   * The engine's own count includes hidden rows, which would confirm that a denied or unreleased document
+   * matched. Types outside the caller's readable set are already excluded by `typeIds`.
+   */
+  private async visibleTotal(query: string, typeIds: string[], principals: PrincipalRef[]): Promise<number | null> {
+    const match = sanitizeFTS5Query(query)
+    if (!match || match === '""' || principals.length === 0) return 0
+    const binds = [match, this.tenantId, ...typeIds, this.tenantId, Math.floor(Date.now() / 1000)]
+    // D1 allows 100 bound params per statement; past that the caller falls back to a count of what it shows.
+    if (binds.length + 1 + 2 * principals.length > 100) return null
+    const now = binds.pop() as number
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM documents_fts fts JOIN documents d ON d.id = fts.document_id
+         WHERE documents_fts MATCH ? AND fts.tenant_id = ? AND fts.is_published = 1
+           AND fts.type_id IN (${typeIds.map(() => '?').join(',')})
+           AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.is_published = 1
+           AND (d.scheduled_at IS NULL OR d.scheduled_at <= ?) AND (d.expires_at IS NULL OR d.expires_at > ?)
+           AND NOT EXISTS (SELECT 1 FROM document_permissions p
+             WHERE p.tenant_id = d.tenant_id AND p.root_id = d.root_id AND p.permission = 'read' AND p.effect = 'deny'
+               AND (${principals.map(() => '(p.principal_type = ? AND p.principal_id = ?)').join(' OR ')}))`
+      )
+      .bind(...binds, now, now, ...principals.flatMap((p) => [p.type, p.id]))
+      .first<{ total: number }>()
+    return row?.total ?? 0
+  }
+
   /** Root ids of the hits that are live: published, not deleted, inside their schedule window. */
   private async liveRootIds(documentIds: string[]): Promise<Map<string, string>> {
     const now = Math.floor(Date.now() / 1000)
@@ -448,7 +477,7 @@ export class AISearchService {
         return { results: [], total: 0, query_time_ms: Date.now() - startTime, mode: query.mode }
       }
 
-      const { hits, total } = await engine.search({
+      const { hits } = await engine.search({
         query: query.query,
         tenantId: this.tenantId,
         typeIds,
@@ -488,8 +517,8 @@ export class AISearchService {
 
       const response: SearchResponse = {
         results: searchResults,
-        // Rows dropped from this page leave the count, so `total` can't confirm a hidden document matched.
-        total: Math.max(0, total - (hits.length - searchResults.length)),
+        total: (await this.visibleTotal(query.query, typeIds, await access.principals())) ??
+          (query.offset || 0) + searchResults.length,
         query_time_ms: Date.now() - startTime,
         mode: query.mode,
       }

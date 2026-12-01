@@ -58,6 +58,9 @@ export function createDocumentReadAccess(db: D1Database, principalSet: Principal
   }
 
   return {
+    /** The caller's principals plus every role they hold. */
+    principals: allPrincipals,
+
     /** Whether the caller may read live rows of the type at all, before any per-document override. */
     async canReadType(docType: DocumentType): Promise<boolean> {
       return decide(await allPrincipals(), [], docType, true)

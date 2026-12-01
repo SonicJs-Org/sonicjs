@@ -243,6 +243,41 @@ describe('document reads use every held RBAC role', () => {
     }
   })
 
+  it('search: paging does not reveal a hidden match through the total', async () => {
+    await addPosts()
+    const docs = new DocumentsService(db)
+    for (const [title, opts] of [['Aardvark post', {}], ['Walrus post', {}], ['Narwhal post', { scheduledAt: 4102444800 }]] as const) {
+      const d = await docs.create({ typeId: 'posts', title, slug: title.split(' ')[0].toLowerCase(), data: {}, ...opts })
+      await docs.publish(d.id)
+      if (title === 'Walrus post') {
+        await new DocumentPermissionsService(db).grantPermission({
+          tenantId: 'default', rootId: d.rootId, principalType: 'public', principalId: '*', permission: 'read', effect: 'deny',
+        })
+      }
+    }
+    const page = (query: string, offset?: number, limit?: number) =>
+      new AISearchService(db, undefined, undefined, 'default').searchKeyword(
+        { query, mode: 'keyword', offset, limit }, { enabled: true, selected_collections: [], results_limit: 20 }, anon)
+    expect((await page('Walrus', 1)).total).toBe(0)
+    expect((await page('Narwhal', 5)).total).toBe(0)
+    for (const offset of [0, 1, 2, 3]) expect((await page('post', offset, 1)).total).toBe(1)
+  })
+
+  it('search: a role-granted page also costs a bounded number of queries', async () => {
+    const docs = new DocumentsService(db)
+    for (let i = 0; i < 100; i++) {
+      const d = await docs.create({ typeId: 'notes', title: `Bulk note ${i}`, slug: `bn-${i}`, data: {} })
+      await docs.publish(d.id)
+    }
+    const prepare = db.prepare.bind(db)
+    let queries = 0
+    db.prepare = (sql: string) => { queries++; return prepare(sql) }
+    const r = await searchAs(principals('Multi'), 'Bulk', 100)
+    expect(r.results.length).toBe(100)
+    expect(r.total).toBe(100)
+    expect(queries).toBeLessThan(20)
+  })
+
   it('search: an admin does not get internal types through their base grants', async () => {
     getCollectionRegistry().register([siteSettings])
     const doc = await new DocumentsService(db).create({ typeId: 'site_settings', title: 'General', slug: 'general', data: {} })

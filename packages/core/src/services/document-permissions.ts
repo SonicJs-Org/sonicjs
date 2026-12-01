@@ -104,11 +104,8 @@ export class DocumentPermissionsService {
 
     const clauses = principalSet.map(() => '(principal_type = ? AND principal_id = ?)').join(' OR ')
     const principalParams = principalSet.flatMap((p) => [p.type, p.id])
-    const chunk = 100 - 2 - principalParams.length
-    if (chunk < 1) {
-      for (const r of roots) byRoot.set(r, await this.getDocumentPermissions(r, principalSet, permission, tenantId))
-      return byRoot
-    }
+    // Past ~48 principals a statement can't fit; getDocumentPermissions has the same limit.
+    const chunk = Math.max(1, 100 - 2 - principalParams.length)
 
     for (let i = 0; i < roots.length; i += chunk) {
       const ids = roots.slice(i, i + chunk)

@@ -283,6 +283,33 @@ export function renderCacheDashboard(data: CacheDashboardData): string {
         }
       }
 
+      async function prewarmCombinations() {
+        const btn = document.getElementById('prewarm-btn')
+        if (btn) { btn.disabled = true; btn.textContent = '⏳ Warming…' }
+        try {
+          const response = await fetch('/admin/cache/warm-combinations', { method: 'POST' })
+          const result = await response.json()
+          if (result.success) {
+            const dimSummary = (result.dimensions || [])
+              .map(d => \`\${d.count} \${d.field.split('.').pop()}s\`)
+              .join(' × ')
+            alert(
+              \`✅ Prewarmed \${result.warmed}/\${result.total} URLs\\n\` +
+              \`\${result.combinations} combos × \${result.pages} pages\` +
+              (dimSummary ? \` (\${dimSummary})\` : '') +
+              (result.errors > 0 ? \`\\n⚠️ \${result.errors} errors\` : '')
+            )
+          } else {
+            alert('Prewarm error: ' + (result.error || result.details || 'Unknown'))
+          }
+        } catch (error) {
+          alert('Prewarm error: ' + error.message)
+        } finally {
+          if (btn) { btn.disabled = false; btn.textContent = '🔥 Prewarm Combos' }
+          window.location.reload()
+        }
+      }
+
       let namespaceToDelete = null
 
       async function clearNamespaceCache(namespace) {
@@ -373,6 +400,15 @@ function renderUrlCatalogTab(catalog: CacheDashboardData['catalog']): string {
           </svg>
           <p class="text-sm font-medium text-zinc-900 dark:text-zinc-100">No entries yet</p>
           <p class="mt-1 text-sm text-zinc-500 dark:text-zinc-400">Cache-eligible API requests will appear here after the first page load.</p>
+          <div class="mt-4">
+            <button
+              id="prewarm-btn"
+              onclick="prewarmCombinations()"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 dark:hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              🔥 Prewarm All Combos Now
+            </button>
+          </div>
         </div>
       </div>
     `
@@ -419,12 +455,21 @@ function renderUrlCatalogTab(catalog: CacheDashboardData['catalog']): string {
             Ranked by total requests. Resets on isolate eviction. Scoped to public/privileged (non-ACL) requests only.
           </p>
         </div>
-        <button
-          onclick="clearUrlCatalog()"
-          class="inline-flex items-center gap-2 rounded-lg bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 ring-1 ring-inset ring-zinc-950/10 dark:ring-white/10 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-        >
-          Clear
-        </button>
+        <div class="flex items-center gap-2">
+          <button
+            id="prewarm-btn"
+            onclick="prewarmCombinations()"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 dark:hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            🔥 Prewarm Combos
+          </button>
+          <button
+            onclick="clearUrlCatalog()"
+            class="inline-flex items-center gap-2 rounded-lg bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 ring-1 ring-inset ring-zinc-950/10 dark:ring-white/10 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+          >
+            Clear
+          </button>
+        </div>
       </div>
       <div class="overflow-x-auto">
         <table class="min-w-full divide-y divide-zinc-950/5 dark:divide-white/10">
@@ -440,10 +485,28 @@ function renderUrlCatalogTab(catalog: CacheDashboardData['catalog']): string {
               <th class="px-4 py-3 text-right text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Last Seen</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-zinc-950/5 dark:divide-white/10">
+          <tbody id="url-catalog-tbody" class="divide-y divide-zinc-950/5 dark:divide-white/10" data-total-entries="${stats.totalEntries}">
             ${rows}
           </tbody>
         </table>
+      </div>
+      <div class="px-4 py-3 border-t border-zinc-950/5 dark:border-white/10 flex items-center justify-between">
+        <p role="status" aria-atomic="true" class="text-sm text-zinc-500 dark:text-zinc-400">
+          Showing <span id="url-catalog-page-info">—</span>
+        </p>
+        <div class="flex items-center gap-2">
+          <button
+            id="url-catalog-prev"
+            onclick="urlCatalogPrevPage()"
+            disabled
+            class="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 ring-1 ring-inset ring-zinc-950/10 dark:ring-white/10 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed"
+          >&#8592; Prev</button>
+          <button
+            id="url-catalog-next"
+            onclick="urlCatalogNextPage()"
+            class="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 ring-1 ring-inset ring-zinc-950/10 dark:ring-white/10 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed"
+          >Next &#8594;</button>
+        </div>
       </div>
     </div>
 
@@ -458,6 +521,46 @@ function renderUrlCatalogTab(catalog: CacheDashboardData['catalog']): string {
         </ul>
       </div>
     </div>
+
+    <script>
+(function () {
+  var PAGE_SIZE = 25;
+  var currentPage = 1;
+
+  function getRows() {
+    var tbody = document.getElementById('url-catalog-tbody');
+    return tbody ? Array.from(tbody.querySelectorAll('tr')) : [];
+  }
+
+  function renderPage(page) {
+    var rows = getRows();
+    if (rows.length === 0) return;
+    var totalPages = Math.ceil(rows.length / PAGE_SIZE);
+    currentPage = Math.max(1, Math.min(page, totalPages));
+    rows.forEach(function (row, i) {
+      row.style.display = (i >= (currentPage - 1) * PAGE_SIZE && i < currentPage * PAGE_SIZE) ? '' : 'none';
+    });
+    var info = document.getElementById('url-catalog-page-info');
+    var prevBtn = document.getElementById('url-catalog-prev');
+    var nextBtn = document.getElementById('url-catalog-next');
+    if (info) {
+      var start = (currentPage - 1) * PAGE_SIZE + 1;
+      var end = Math.min(currentPage * PAGE_SIZE, rows.length);
+      var totalEntries = parseInt(tbody ? (tbody.getAttribute('data-total-entries') || String(rows.length)) : String(rows.length), 10);
+      var suffix = (totalEntries > rows.length) ? ' (top ' + rows.length + ' loaded)' : '';
+      info.textContent = start + '\u2013' + end + ' of ' + rows.length + suffix;
+    }
+    if (prevBtn) prevBtn.disabled = currentPage <= 1;
+    if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
+  }
+
+  window.urlCatalogPrevPage = function () { renderPage(currentPage - 1); };
+  window.urlCatalogNextPage = function () { renderPage(currentPage + 1); };
+  window.urlCatalogRenderPage = renderPage;
+
+  document.addEventListener('DOMContentLoaded', function () { renderPage(1); });
+})();
+    </script>
   `
 }
 

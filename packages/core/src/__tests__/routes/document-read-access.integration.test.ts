@@ -29,7 +29,7 @@ describe('document reads use every held RBAC role', () => {
   const search = (id: string, query = 'Note one') =>
     new AISearchService(db, undefined, undefined, 'default')
       .searchKeyword({ query, mode: 'keyword' }, { enabled: true, selected_collections: [], results_limit: 20 }, principals(id))
-      .then((r: any) => r.results.map((x: any) => x.title))
+      .then((r: any) => r.results.map((x: any) => x.title.replace(/<\/?mark>/g, '')))
 
   beforeEach(async () => {
     db = createTestD1()
@@ -106,6 +106,7 @@ describe('document reads use every held RBAC role', () => {
     })
     expect(await listSlugs('notes', 'Multi')).toEqual([])
     expect((await get(`/api/documents/root/${rootId}`, 'Multi')).status).toBe(404)
+    expect(await search('Multi')).toEqual([])
   })
 
   it('a deny keyed to a held role that is not the label also wins', async () => {
@@ -154,7 +155,7 @@ describe('document reads use every held RBAC role', () => {
     const old = await docs.create({ typeId: 'notes', title: 'Old note', slug: 'old', data: {}, expiresAt: 1 })
     await docs.publish(old.id)
     await expect(execGet(mcpCtx('Multi'), 'notes', { id: old.rootId })).rejects.toThrow(/not found/i)
-    expect(await search('Multi', 'Old note')).toEqual([])
+    expect(await search('Multi', 'Old note')).toEqual(['Note one'])
     expect((await execGet(mcpCtx('Multi'), 'notes', { id: rootId })).slug).toBe('n1')
   })
 

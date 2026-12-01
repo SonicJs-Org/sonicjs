@@ -55,6 +55,13 @@ export function createDocumentReadAccess(db: D1Database, principalSet: Principal
   }
 
   return {
+    /** Whether the caller may read live rows of the type at all, before any per-document override. */
+    async canReadType(docType: DocumentType): Promise<boolean> {
+      const ps = await allPrincipals()
+      if (perms.isAllowedSync(ps, [], 'read', docType.settings)) return true
+      return requestTenant === 'default' && roleGrantsApply(docType.id, docType) && rbacGrants(docType.id)
+    },
+
     /**
      * `docTenant` is where the row lives (the global pool for `settings.global` types). `live`: the row is
      * published, not deleted, and inside its schedule window; role grants open nothing else.

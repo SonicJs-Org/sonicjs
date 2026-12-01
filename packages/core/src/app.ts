@@ -29,6 +29,8 @@ import {
 } from './routes'
 import { getCoreVersion } from './utils/version'
 import { bootstrapMiddleware } from './middleware/bootstrap'
+import { traceSpan, wrapTraceBindings } from './utils/request-trace'
+import { queryTraceMiddleware } from './plugins/core-plugins/query-trace-plugin/middleware/query-trace-middleware'
 import { metricsMiddleware } from './middleware/metrics'
 import { csrfProtection } from './middleware/csrf'
 import { securityHeadersMiddleware } from './middleware/security-headers'
@@ -58,6 +60,7 @@ import { adminRbacRoutes } from './routes/admin-rbac'
 import { pluginMenuMiddleware } from './middleware/plugin-menu'
 import { menuMiddleware } from './middleware/menu'
 import { menuPlugin } from './plugins/core-plugins/menu-plugin'
+import { queryTracePlugin } from './plugins/core-plugins/query-trace-plugin'
 import { analyticsPlugin } from './plugins/core-plugins/analytics'
 import { eventsApiRoutes } from './plugins/core-plugins/analytics/routes/api'
 import { globalVariablesPlugin } from './plugins/core-plugins/global-variables-plugin'
@@ -336,6 +339,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     lexicalEditorPlugin,
     versioningPlugin,
     menuPlugin,
+    queryTracePlugin,
   ]
   const corePluginsAfterCatchAll = [emailPlugin, magicLinkPlugin, emailReconciliationPlugin]
 
@@ -395,7 +399,16 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
         defaultFrom = defaultFrom || dbSettingsFrom(dbSettings!)
         defaultReplyTo = dbSettings!.replyTo
         console.log('[email] provider: resend (DB resendApiKey)')
-      } else if (cfBinding && dbSettings?.provider !== 'resend') {
+      } else if (cfBinding && dbSettings?.provider !== 'resend' && env.ENVIRONMENT !== 'development') {
+        // Auto-detecting a real `send_email` binding and using it is right for
+        // production, but the binding isn't locally emulated — it proxies to the
+        // real Cloudflare Email API even under `wrangler dev` / local e2e runs.
+        // Nobody explicitly asked for delivery here (no DB setting, no env key),
+        // so in development we fall through to Console instead of silently
+        // emailing whatever address the request used (e.g. OTP e2e specs hitting
+        // a real seeded admin inbox). Deliberate opt-in still works: an explicit
+        // DB `provider: 'cloudflare'` setting (handled above) or RESEND_API_KEY /
+        // SENDGRID_API_KEY / config.email still send for real in development.
         provider = new CloudflareEmailProvider(cfBinding as never)
         defaultFrom = defaultFrom || (dbSettings ? dbSettingsFrom(dbSettings) : undefined)
         defaultReplyTo = dbSettings?.replyTo
@@ -410,6 +423,10 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     setEmailService(new EmailService({ provider, defaultFrom, defaultReplyTo, db: env.DB as never }))
   }
 
+  // Query Trace: always installs passthrough D1/KV proxies, traces /admin only when the
+  // plugin is active + opted in. Not mounted at all under plugins.disableAll.
+  if (!config.plugins?.disableAll) app.use('*', queryTraceMiddleware())
+
   // App version middleware
   app.use('*', async (c, next) => {
     c.set('appVersion', appVersion)
@@ -420,7 +437,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   app.use('*', metricsMiddleware())
 
   // Bootstrap middleware - runs migrations, syncs collections, and initializes plugins
-  app.use('*', bootstrapMiddleware(config, [...corePluginsBeforeCatchAll, ...corePluginsAfterCatchAll, ...(config.plugins?.register ?? [])]))
+  app.use('*', traceSpan('bootstrap', bootstrapMiddleware(config, [...corePluginsBeforeCatchAll, ...corePluginsAfterCatchAll, ...(config.plugins?.register ?? [])])))
 
   // bootIsolate — extracted from the wiring middleware so it can be called from
   // both HTTP requests AND cron-first cold isolates (scheduled() handlers) that
@@ -428,6 +445,8 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // both once-guarded per isolate.
   const boot: BootIsolateFn = async (env: Record<string, unknown>, executionCtx) => {
     if (config.plugins?.disableAll) return
+    // Cron-first isolates reach here without the HTTP middleware; idempotent on the HTTP path.
+    env = wrapTraceBindings(env as any) as Record<string, unknown>
     firstRequestEnv = env
     try {
       await initEmailService(env)
@@ -445,7 +464,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
 
   // Plugin wiring middleware - calls boot() on the first request so it runs after
   // bootstrap. Subsequent requests return the cached once-guard result instantly.
-  app.use('*', async (c, next) => {
+  app.use('*', traceSpan('boot', async (c, next) => {
     // Hono's `c.executionCtx` getter THROWS when no ExecutionContext was passed
     // to `app.fetch()` (true of most non-Worker test harnesses) — guard the
     // access itself, not just its use, or every request 500s outside a real
@@ -458,7 +477,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     }
     await boot(c.env as unknown as Record<string, unknown>, executionCtx)
     return next()
-  })
+  }))
 
   // Custom middleware - before auth
   if (config.middleware?.beforeAuth) {
@@ -473,45 +492,74 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     await next()
   })
 
-  // Global CORS middleware — covers /auth/*, /v1/*, and all other routes.
-  // Set CORS_ORIGINS in wrangler.toml (comma-separated) to allow cross-origin requests.
-  // Supports wildcard prefix: "*.example.com" matches any subdomain of example.com.
-  app.use('*', cors({
-    origin: (origin, c) => {
-      // The app's own origin is always allowed. A same-origin request is not subject to CORS in
-      // the first place, so echoing the header back grants nothing — but it does mean the app
-      // keeps working wherever it happens to be served from (a dev port, a preview deployment)
-      // without every host having to be enumerated in CORS_ORIGINS.
-      try {
-        if (origin && origin === new URL(c.req.url).origin) return origin
-      } catch {
-        // Non-absolute request URL — fall through to the allowlist.
+  // Single CORS middleware that dispatches to the right strategy per request.
+  // Public API GET/HEAD routes use fixed '*' origin (no Vary:Origin, no aac:true) so CF
+  // Cache Rule can cache without per-origin variation. All other routes use the standard
+  // credential-aware CORS with the CORS_ORIGINS allow-list.
+  app.use('*', async (c, next) => {
+    const path = new URL(c.req.url).pathname
+    if (path.startsWith('/api/') && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+      // Check Worker Cache first — CF CDN caches the Worker Cache responses, giving
+      // global cf-cache-status: HIT. The cached response already has acao:* set.
+      const workerCache = await (caches as any).open('sonicjs:api:v2')
+      const cacheKey = new Request(c.req.url)
+      const cached = await workerCache.match(cacheKey)
+      if (cached) {
+        return new Response(cached.body, cached)
       }
 
+      // Cache MISS — run handler with fixed-* CORS (no Vary:Origin, no aac).
+      await cors({ 
+        origin: '*', 
+        maxAge: 86400,
+        exposeHeaders: ['X-Cache-Status', 'X-Cache-Source', 'X-Cache-TTL', 'X-Response-Time'],
+      })(c, next)
+
+      // Store successful responses in Worker Cache so CF CDN caches them too.
+      if (c.res.status === 200) {
+        const toStore = c.res.clone()
+        const storeHeaders = new Headers(toStore.headers)
+        storeHeaders.set('Cache-Control', 'public, max-age=7776000')
+        const storeRes = new Response(toStore.body, { status: 200, headers: storeHeaders })
+        try {
+          c.executionCtx.waitUntil(workerCache.put(cacheKey, storeRes))
+        } catch {
+          await workerCache.put(cacheKey, storeRes)
+        }
+      }
+      return
+    }
+
+    // Credential-aware CORS for all other routes (auth, admin, write operations).
+    const originFn = (origin: string, c: any) => {
+      try {
+        if (origin && origin === new URL(c.req.url).origin) return origin
+      } catch { /* fall through */ }
       const allowed = (c.env as any)?.CORS_ORIGINS as string | undefined
       if (!allowed) return null
       const list = allowed.split(',').map((s: string) => s.trim())
       const match = list.some((pattern: string) => {
         if (pattern === origin) return true
-        if (pattern.startsWith('*.')) {
-          const suffix = pattern.slice(1) // e.g. ".pages.dev" from "*.pages.dev"
-          return origin.endsWith(suffix)
-        }
+        if (pattern.startsWith('*.')) return origin.endsWith(pattern.slice(1))
         return false
       })
       return match ? origin : null
-    },
-    allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'Cache-Control'],
-    exposeHeaders: ['X-Cache-Status', 'X-Cache-Source', 'X-Cache-TTL', 'X-Response-Time'],
-    credentials: true,
-  }))
+    }
+    return cors({
+      origin: originFn,
+      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'Cache-Control'],
+      exposeHeaders: ['X-Cache-Status', 'X-Cache-Source', 'X-Cache-TTL', 'X-Response-Time'],
+      credentials: true,
+      maxAge: 86400,
+    })(c, next)
+  })
 
   // Security middleware
   app.use('*', securityHeadersMiddleware())
 
   // CSRF protection middleware
-  app.use('*', csrfProtection())
+  app.use('*', traceSpan('csrf', csrfProtection()))
 
   // Better Auth session middleware: populate c.set('user') (and 'session') from
   // the Better Auth session so existing requireAuth/requireRole and every
@@ -556,12 +604,12 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // `x-api-key` / `Authorization: Bearer sk_…`. Provided by the api-keys plugin;
   // gated on that plugin being active. Runs right after the session middleware
   // so it sits ahead of every route guard, like the security-audit middleware.
-  app.use('*', apiKeyAuthMiddleware())
+  app.use('*', traceSpan('apiKeyAuth', apiKeyAuthMiddleware()))
 
   // Custom JWT Bearer auth: if BA session + API-key both failed to resolve a user,
   // fall back to the custom JWT minted by /auth/login (not a BA session token).
   // Accepts `Authorization: Bearer <jwt>` where the token is NOT an `sk_` API key.
-  app.use('*', async (c, next) => {
+  app.use('*', traceSpan('jwtAuth', async (c, next) => {
     if (!c.get('user')) {
       const authHeader = c.req.header('Authorization')
       if (authHeader?.startsWith('Bearer ') && !authHeader.startsWith('Bearer sk_')) {
@@ -584,7 +632,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
       }
     }
     await next()
-  })
+  }))
 
   // Custom middleware - after auth
   if (config.middleware?.afterAuth) {
@@ -596,17 +644,17 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // Tenant resolution: sets c.get('tenantId') for every request (API + admin). Short-circuits to
   // 'default' while the multi-tenant plugin is inactive, so single-tenant behavior is unchanged.
   // Runs after auth (admin switcher cookie) and before route handlers read the request context.
-  app.use('*', tenantMiddleware())
+  app.use('*', traceSpan('tenant', tenantMiddleware()))
 
   // Admin panel access control: require authentication and dynamic RBAC portal
   // access. Legacy `users.role` no longer decides who can enter /admin/*.
-  app.use('/admin/*', requireAuth())
-  app.use('/admin/*', requireRbac('portal', 'access'))
+  app.use('/admin/*', traceSpan('requireAuth', requireAuth()))
+  app.use('/admin/*', traceSpan('requireRbac', requireRbac('portal', 'access')))
 
   // Plugin dynamic menu items for admin sidebar
-  app.use('/admin/*', pluginMenuMiddleware())
+  app.use('/admin/*', traceSpan('pluginMenu', pluginMenuMiddleware()))
   // Menu plugin sidebar replacement (DB-driven nav items)
-  app.use('/admin/*', menuMiddleware())
+  app.use('/admin/*', traceSpan('menu', menuMiddleware()))
 
   // RBAC-aware admin shell. Computes the signed-in user's effective permission
   // set once, then (1) redirects the dashboard landing to the first section the
@@ -624,7 +672,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     { path: '/admin/settings', perm: 'settings:manage' },
     { path: '/admin/rbac', perm: 'rbac:manage' },
   ]
-  app.use('/admin/*', async (c, next) => {
+  app.use('/admin/*', traceSpan('rbacPerms+navStrip', async (c, next) => {
     const user = c.get('user') as { userId?: string } | undefined
     if (!user?.userId) return next()
 
@@ -670,7 +718,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     } catch {
       /* leave response as-is on any failure */
     }
-  })
+  }))
 
   // Forced two-factor re-enrolment. Runs last of the /admin/* middleware — after requireAuth
   // (it needs c.get('user')) and after the RBAC shell (a user who owes an enrolment should still
@@ -680,7 +728,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // registration order, and plugin registration is interleaved with the app.route('/admin/...')
   // calls below, so middleware added from a plugin would silently not run for any admin route
   // mounted before it. See recovery.ts.
-  app.use('/admin/*', enforceTwoFactorEnrolment())
+  app.use('/admin/*', traceSpan('enforce2FA', enforceTwoFactorEnrolment()))
 
   // …and on the JSON API, for the same policy. Without it "you must enrol before using the portal"
   // means only the HTML portal: the same session cookie drives /api/*, so a user who owes an
@@ -715,6 +763,15 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   app.route('/api/media', apiMediaRoutes)
   app.route('/api/system', apiSystemRoutes)
   app.route('/api/documents', apiDocumentsRoutes)
+
+  // /api/v1/* — backwards-compat alias.  MUST be registered before the bare
+  // /api router below, whose /:collection wildcard otherwise matches the path
+  // segment "v1" and returns 404 "Collection not found".
+  app.route('/api/v1/media', apiMediaRoutes)
+  app.route('/api/v1/system', apiSystemRoutes)
+  app.route('/api/v1/documents', apiDocumentsRoutes)
+  app.route('/api/v1', apiRoutes)
+
   app.route('/api', apiRoutes)
   app.route('/admin/documents', adminDocumentsRoutes)
 

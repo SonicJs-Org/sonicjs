@@ -678,6 +678,26 @@ test.describe("Source: 97-user-edit-dynamic-roles.spec.ts", () => {
   })
 })
 
+// New E2E coverage for the Public-role default introduced in this PR.
+// Lives outside the preserved source wrapper so the consolidation guard
+// is not affected by the new assertions.
+test.describe('User new — Public role default @auth', () => {
+  test.beforeEach(async ({ page }) => {
+    await loginAsAdmin(page)
+  })
+
+  test('user-new form defaults to Public and allows selecting Admin', async ({ page }) => {
+    await page.goto('/admin/users/new')
+    await page.waitForLoadState('networkidle')
+    const select = page.locator('select[name="role"]')
+    await expect(select).toBeVisible()
+    await expect(select.locator('option[value="role-admin"]')).toBeAttached()
+    await expect(select).toHaveValue('role-public')
+    await select.selectOption('role-admin')
+    await expect(select).toHaveValue('role-admin')
+  })
+})
+
 // Original module scope: hooks, fixtures and configuration stay isolated.
 test.describe("Source: 98-public-role-api-acl.spec.ts", () => {
   /**
@@ -825,7 +845,13 @@ test.describe("Source: 99-rbac-grant-api-access.spec.ts", () => {
     await loginAsAdmin(page)
     await page.goto(`/admin/users/${userId}/edit`)
     await page.waitForLoadState('networkidle')
-    await page.locator('select[name="role"]').selectOption(roleValue)
+    // The edit page now also renders a per-tenant role <select name="role"> inside the
+    // "Tenant memberships" <details> section (implicit ARIA role "group"), so the plain
+    // CSS selector is no longer unique. Target the main form's labeled "Role" field instead.
+    // exact: true guards against a future per-tenant select whose accessible name merely
+    // contains "role" (getByLabel matches substrings case-insensitively by default), which
+    // would silently reintroduce this same strict-mode ambiguity.
+    await page.getByLabel('Role', { exact: true }).selectOption(roleValue)
     // The user form is a `PUT`, so htmx sends it as an XHR and swaps an alert in — there is no
     // navigation, and `networkidle` can go true before htmx has issued the request at all. The
     // very next thing this spec does is `page.goto`, which would cancel the save in flight and

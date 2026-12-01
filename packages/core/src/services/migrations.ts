@@ -106,9 +106,36 @@ export class MigrationService {
   async ensureSchemaCompatibility(): Promise<void> {
     if (await this.checkTablesExist(['documents'])) {
       await this.ensureDocumentGeneratedColumns()
+      await this.ensureFtsSchema()
     }
     await ensureTwoFactorLockoutColumns(this.db)
     await ensureTwoFactorRequiredColumn(this.db)
+  }
+
+  /**
+   * Ensure the `documents_fts` FTS5 index exists (migration 0009).
+   *
+   * Every DocumentsService write folds an unconditional `DELETE FROM documents_fts` into its batch, so
+   * the table is a hard dependency of ALL document writes — not just search. An existing install that
+   * upgrades `@sonicjs-cms/core` past 0005 but has not yet run `wrangler d1 migrations apply` would
+   * otherwise brick every write (content, media, api-key mint, audit log) with "no such table:
+   * documents_fts". This idempotent self-heal (same DDL as 0005, `IF NOT EXISTS`) closes that upgrade
+   * gap; on a DB that already ran 0005 it is a no-op. New rows are indexed on write; pre-existing rows
+   * enter the index via an admin reindex or scripts/backfill-fts.ts.
+   */
+  private async ensureFtsSchema(): Promise<void> {
+    if (await this.checkTablesExist(['documents_fts'])) return
+    // 10-column layout — MUST match 0005 exactly (positional bm25 weights; see the migration header).
+    await this.db
+      .prepare(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+           title, slug, body,
+           document_id UNINDEXED, type_id UNINDEXED, status UNINDEXED,
+           created_at UNINDEXED, updated_at UNINDEXED, tenant_id UNINDEXED, is_published UNINDEXED,
+           tokenize = 'porter unicode61 remove_diacritics 2'
+         )`,
+      )
+      .run()
   }
 
   /**
@@ -322,6 +349,15 @@ export async function ensureTwoFactorRequiredColumn(db: D1Database): Promise<voi
     if (!exists) return
     const info = await db.prepare(`PRAGMA table_xinfo('auth_user')`).all<{ name: string }>()
     const present = new Set((info.results ?? []).map((r) => r.name))
+    // two_factor_enabled was added to migration 0001 after some early DBs were created;
+    // those DBs hit a "no such column" 500 on every admin/users and admin/profile request.
+    // DEFAULT 0 → existing users are treated as not enrolled, which is the safe default.
+    if (!present.has('two_factor_enabled')) {
+      await db
+        .prepare(`ALTER TABLE auth_user ADD COLUMN two_factor_enabled INTEGER NOT NULL DEFAULT 0`)
+        .run()
+      console.log('[MigrationService] Self-healed auth_user.two_factor_enabled')
+    }
     if (present.has('two_factor_required')) return
     // Mirrors migration 0007 exactly. DEFAULT 0 matters: existing users must not become
     // retroactively locked out of the portal by the column appearing.
@@ -330,6 +366,6 @@ export async function ensureTwoFactorRequiredColumn(db: D1Database): Promise<voi
       .run()
     console.log('[MigrationService] Self-healed auth_user.two_factor_required')
   } catch (error) {
-    console.error('[MigrationService] auth_user.two_factor_required repair failed:', error)
+    console.error('[MigrationService] auth_user 2FA column repair failed:', error)
   }
 }

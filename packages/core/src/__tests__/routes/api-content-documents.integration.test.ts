@@ -15,16 +15,19 @@ import { createTestD1 } from '../utils/d1-sqlite'
 import { bootstrapDocumentTypes } from '../../services/document-types-seed'
 
 // optionalAuth/requireAuth/requireRole come from ../middleware (barrel) which re-exports ./auth. Mock
-// ./auth so optionalAuth derives the role from a test header (no JWT needed) and the write guards pass.
-vi.mock('../../middleware/auth', () => ({
-  requireAuth: () => async (_c: any, next: any) => next(),
-  requireRole: () => async (_c: any, next: any) => next(),
-  optionalAuth: () => async (c: any, next: any) => {
+// ./auth so the session comes from a test header (no JWT needed); writes still go through the document ACL.
+vi.mock('../../middleware/auth', () => {
+  const userFromHeader = async (c: any, next: any) => {
     const role = c.req.header('x-test-role')
     if (role) c.set('user', { userId: 'u1', email: 'a@b.c', role })
     await next()
-  },
-}))
+  }
+  return {
+    requireAuth: () => userFromHeader,
+    requireRole: () => async (_c: any, next: any) => next(),
+    optionalAuth: () => userFromHeader,
+  }
+})
 
 import apiRoutes from '../../routes/api'
 import { DocumentsService } from '../../services/documents'
@@ -181,5 +184,15 @@ describe('document-backed content API — regression-audit fixes (§7)', () => {
     expect((await del(rootId)).status).toBe(200)
     expect((await del(rootId)).status).toBe(404)
     expect((await put(rootId, { title: 'zombie' })).status).toBe(404)
+  })
+
+  it('DELETE /api/:collection/:id deindexes the root from documents_fts (raw deleted_at UPDATE bypasses DocumentProjection)', async () => {
+    const res = await post({ collectionId: COLL, title: 'Findable', slug: 'findable-generic', status: 'published', data: {} })
+    const rootId = (await res.json()).data.id
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(rootId).n).toBeGreaterThan(0)
+
+    const delRes = await app.request(`/api/${COLL}/${rootId}`, { method: 'DELETE', headers: json('admin') })
+    expect(delRes.status).toBe(200)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(rootId).n).toBe(0)
   })
 })

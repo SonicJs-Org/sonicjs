@@ -260,14 +260,37 @@ describe('document reads use every held RBAC role', () => {
         { query, mode: 'keyword', offset, limit }, { enabled: true, selected_collections: [], results_limit: 20 }, anon)
     expect((await page('Walrus', 1)).total).toBe(0)
     expect((await page('Narwhal', 5)).total).toBe(0)
-    for (const offset of [0, 1, 2, 3]) expect((await page('post', offset, 1)).total).toBe(1)
+    // Hidden rows take no slot: the one visible post is the first page, and nothing follows it.
+    const pages = await Promise.all([0, 1, 2, 3].map((offset) => page('post', offset, 1)))
+    expect(pages.map((p) => [p.results.length, p.total])).toEqual([[1, 1], [0, 1], [0, 1], [0, 1]])
+    expect(pages[0].results[0].title.replace(/<\/?mark>/g, '')).toBe('Aardvark post')
+  })
+
+  it('search: a deny on a held role id, or a deleted row, hides the hit and the count', async () => {
+    const docs = new DocumentsService(db)
+    const other = await docs.create({ typeId: 'notes', title: 'Note two', slug: 'n2', data: {} })
+    await docs.publish(other.id)
+    const gone = await docs.create({ typeId: 'notes', title: 'Note three', slug: 'n3', data: {} })
+    await docs.publish(gone.id)
+    db.raw.prepare('UPDATE documents SET deleted_at = 1 WHERE root_id = ?').run(gone.rootId)
+    await new DocumentPermissionsService(db).grantPermission({
+      tenantId: 'default', rootId: other.rootId, principalType: 'role', principalId: 'role-z', permission: 'read', effect: 'deny',
+    })
+    const r = await searchAs(principals('Multi'), 'Note')
+    expect(r.results.map((x: any) => x.title.replace(/<\/?mark>/g, ''))).toEqual(['Note one'])
+    expect(r.total).toBe(1)
   })
 
   it('search: a role-granted page also costs a bounded number of queries', async () => {
     const docs = new DocumentsService(db)
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 101; i++) {
       const d = await docs.create({ typeId: 'notes', title: `Bulk note ${i}`, slug: `bn-${i}`, data: {} })
       await docs.publish(d.id)
+      if (i === 0) {
+        await new DocumentPermissionsService(db).grantPermission({
+          tenantId: 'default', rootId: d.rootId, principalType: 'user', principalId: 'Multi', permission: 'read', effect: 'deny',
+        })
+      }
     }
     const prepare = db.prepare.bind(db)
     let queries = 0

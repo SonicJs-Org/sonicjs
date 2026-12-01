@@ -91,38 +91,6 @@ export class DocumentPermissionsService {
     return (result.results ?? []) as unknown as DocumentPermissionRow[]
   }
 
-  /** `getDocumentPermissions` for many roots: one query per chunk, keeping each under D1's 100 binds. */
-  async getDocumentPermissionsForRoots(
-    rootIds: string[],
-    principalSet: PrincipalRef[],
-    permission: Permission,
-    tenantId: string,
-  ): Promise<Map<string, DocumentPermissionRow[]>> {
-    const byRoot = new Map<string, DocumentPermissionRow[]>()
-    const roots = [...new Set(rootIds)]
-    if (principalSet.length === 0 || roots.length === 0) return byRoot
-
-    const clauses = principalSet.map(() => '(principal_type = ? AND principal_id = ?)').join(' OR ')
-    const principalParams = principalSet.flatMap((p) => [p.type, p.id])
-    // Past ~48 principals a statement can't fit; getDocumentPermissions has the same limit.
-    const chunk = Math.max(1, 100 - 2 - principalParams.length)
-
-    for (let i = 0; i < roots.length; i += chunk) {
-      const ids = roots.slice(i, i + chunk)
-      const result = await this.db
-        .prepare(
-          `SELECT * FROM document_permissions
-           WHERE tenant_id = ? AND permission = ? AND root_id IN (${ids.map(() => '?').join(',')}) AND (${clauses})`
-        )
-        .bind(tenantId, permission, ...ids, ...principalParams)
-        .all()
-      for (const row of (result.results ?? []) as unknown as DocumentPermissionRow[]) {
-        byRoot.set(row.root_id, [...(byRoot.get(row.root_id) ?? []), row])
-      }
-    }
-    return byRoot
-  }
-
   async grantPermission(opts: {
     tenantId: string
     rootId: string

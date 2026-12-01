@@ -926,7 +926,8 @@ test.describe('Admin user roles @auth @lock-auth-registration', () => {
     const reader = await signIn(playwright, email, password)
     expect((await (await reader.get('/auth/get-session')).json()).user.role).toBe(roleId)
     expect((await reader.get(`/api/documents/root/${rootId}`)).status()).toBe(200)
-    const list = await (await reader.get('/api/documents?type=blog_post&limit=200')).json()
+    // A URL nobody has fetched yet, so no cached list answers for the reader.
+    const list = await (await reader.get(`/api/documents?type=blog_post&limit=200&probe=${unique}`)).json()
     expect(list.data.map((d: any) => d.rootId)).toContain(rootId)
     await reader.dispose()
     await anon.dispose()

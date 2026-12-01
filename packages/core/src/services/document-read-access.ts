@@ -34,6 +34,19 @@ export function roleGrantsApply(typeId: string, docType: { settings?: any; isAct
     docType?.isActive !== false && !s.internal && !s.pii && !docType?.isAuth
 }
 
+// SQL form of the per-row check for a type the caller may read (`canReadType`): the live row is visible
+// unless a read deny names the caller or a held role. Allow overrides can't change that. `d` is `documents`.
+export function visibleRowSql(principals: PrincipalRef[], tenantId: string, now: number): { where: string; binds: unknown[] } {
+  const named = principals.map(() => '(p.principal_type = ? AND p.principal_id = ?)').join(' OR ') || '0'
+  return {
+    where: `d.tenant_id = ? AND d.deleted_at IS NULL AND d.is_published = 1
+      AND (d.scheduled_at IS NULL OR d.scheduled_at <= ?) AND (d.expires_at IS NULL OR d.expires_at > ?)
+      AND NOT EXISTS (SELECT 1 FROM document_permissions p WHERE p.tenant_id = d.tenant_id AND p.root_id = d.root_id
+        AND p.permission = 'read' AND p.effect = 'deny' AND (${named}))`,
+    binds: [tenantId, now, now, ...principals.flatMap((p) => [p.type, p.id])],
+  }
+}
+
 // Document ACL first, then a `document_type:<type>` read grant on any role the caller holds (default tenant
 // only: RBAC roles are global). Role grants open live rows of the types `roleGrantsApply` allows.
 export function createDocumentReadAccess(db: D1Database, principalSet: PrincipalRef[], requestTenant: string) {
@@ -75,11 +88,5 @@ export function createDocumentReadAccess(db: D1Database, principalSet: Principal
       return decide(ps, await perms.getDocumentPermissions(rootId, ps, 'read', docTenant), docType, live)
     },
 
-    /** `canRead` for many rows with one permissions query per chunk; results follow the input order. */
-    async canReadMany(rows: Array<{ rootId: string; docType: DocumentType }>, docTenant: string, live: boolean): Promise<boolean[]> {
-      const ps = await allPrincipals()
-      const overrides = await perms.getDocumentPermissionsForRoots(rows.map((r) => r.rootId), ps, 'read', docTenant)
-      return Promise.all(rows.map((r) => decide(ps, overrides.get(r.rootId) ?? [], r.docType, live)))
-    },
   }
 }

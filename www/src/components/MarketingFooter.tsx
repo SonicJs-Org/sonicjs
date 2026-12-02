@@ -5,6 +5,7 @@ import { Logo } from '@/components/Logo'
 const navigation = {
   product: [
     { name: 'Quickstart', href: '/quickstart' },
+    { name: 'Showcase', href: '/showcase' },
     { name: 'Compare', href: '/compare' },
     { name: 'Changelog', href: '/changelog' },
     { name: 'Plugins', href: '/plugins' },

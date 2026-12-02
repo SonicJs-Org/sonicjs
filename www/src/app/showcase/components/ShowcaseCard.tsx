@@ -27,6 +27,14 @@ export function ShowcaseCard({ showcase, featured = false }: ShowcaseCardProps) 
       )}
 
       <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
+        {showcase.logo && (
+          // eslint-disable-next-line @next/next/no-img-element -- local SVG logo, next/image blocks SVGs by default
+          <img
+            src={showcase.logo}
+            alt={`${showcase.company} logo`}
+            className="h-6 w-auto rounded-md"
+          />
+        )}
         <span className="font-medium text-emerald-600 dark:text-emerald-400">
           {showcase.industry}
         </span>

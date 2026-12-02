@@ -87,6 +87,15 @@ export default async function ShowcasePage({ params }: PageProps) {
     <article className="mx-auto max-w-4xl px-4 py-16 sm:px-6 lg:px-8">
       {/* Header */}
       <header className="mb-10">
+        {showcase.logo && (
+          // eslint-disable-next-line @next/next/no-img-element -- local SVG logo, next/image blocks SVGs by default
+          <img
+            src={showcase.logo}
+            alt={`${showcase.company} logo`}
+            className="mb-4 h-9 w-auto rounded-lg"
+          />
+        )}
+
         <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
           <a
             href="/showcase"

@@ -1,6 +1,0 @@
-<svg width="200" height="48" viewBox="0 0 200 48" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RifePlayer logo">
-  <rect x="0" y="0" width="48" height="48" rx="12" fill="#0f0f14" />
-  <path d="M10 28c3-10 5-16 7-16s4 16 7 16 4-20 7-20 4 20 7 20 4-10 7-10"
-        fill="none" stroke="#818cf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-  <text x="58" y="31" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" fill="#f4f4f5">rife<tspan fill="#818cf8">player</tspan></text>
-</svg>

@@ -1,5 +1,6 @@
 import { Metadata } from 'next'
 import { notFound } from 'next/navigation'
+import Image from 'next/image'
 import { compileMDX } from 'next-mdx-remote/rsc'
 import remarkGfm from 'remark-gfm'
 import { getShowcase, getAllShowcases } from '@/lib/showcases'
@@ -42,7 +43,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       modifiedTime: showcase.updatedAt || showcase.publishedAt,
       images: [
         {
-          url: showcase.logo || 'https://sonicjs.com/sonicjs-og.png',
+          url: showcase.image?.url || showcase.logo || 'https://sonicjs.com/sonicjs-og.png',
           width: 1792,
           height: 1024,
           alt: showcase.title,
@@ -53,7 +54,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       card: 'summary_large_image',
       title: showcase.title,
       description: showcase.summary,
-      images: [showcase.logo || 'https://sonicjs.com/sonicjs-og.png'],
+      images: [showcase.image?.url || showcase.logo || 'https://sonicjs.com/sonicjs-og.png'],
     },
     alternates: {
       canonical: `https://sonicjs.com/showcase/${showcase.slug}`,
@@ -111,6 +112,20 @@ export default async function ShowcasePage({ params }: PageProps) {
           </Button>
         </div>
       </header>
+
+      {/* App screenshot */}
+      {showcase.image && (
+        <div className="relative mb-12 aspect-video overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800">
+          <Image
+            src={showcase.image.url}
+            alt={showcase.image.alt}
+            fill
+            className="object-cover object-top"
+            sizes="(max-width: 1024px) 100vw, 896px"
+            priority
+          />
+        </div>
+      )}
 
       {/* Stat strip */}
       {showcase.stats.length > 0 && (

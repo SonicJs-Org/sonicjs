@@ -16,8 +16,13 @@ export interface ShowcaseFrontmatter {
   url: string
   /** Industry / category tag, e.g. "Health & Wellness" */
   industry: string
-  /** Logo or hero image shown on the card and detail header */
+  /** Logo shown in page metadata / OG image fallback */
   logo?: string
+  /** App screenshot shown on the listing card and detail header */
+  image?: {
+    url: string
+    alt: string
+  }
   /** Headline stat callouts shown at the top of the detail page and on the card */
   stats: ShowcaseStat[]
   /** Freeform tags, e.g. ['Cloudflare Workers', 'D1', 'Plugins'] */

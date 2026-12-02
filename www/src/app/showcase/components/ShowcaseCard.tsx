@@ -1,4 +1,5 @@
 import Link from 'next/link'
+import Image from 'next/image'
 import { ShowcaseMeta } from '@/types/showcase'
 
 interface ShowcaseCardProps {
@@ -13,6 +14,18 @@ export function ShowcaseCard({ showcase, featured = false }: ShowcaseCardProps) 
         featured ? 'md:col-span-2' : ''
       }`}
     >
+      {showcase.image && (
+        <div className="relative mb-4 aspect-video overflow-hidden rounded-xl border border-zinc-100 dark:border-zinc-800">
+          <Image
+            src={showcase.image.url}
+            alt={showcase.image.alt}
+            fill
+            className="object-cover object-top transition-transform duration-300 group-hover:scale-105"
+            sizes={featured ? '(max-width: 768px) 100vw, 66vw' : '(max-width: 768px) 100vw, 33vw'}
+          />
+        </div>
+      )}
+
       <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
         <span className="font-medium text-emerald-600 dark:text-emerald-400">
           {showcase.industry}

@@ -5,9 +5,10 @@
  * `collection_id` to `documents_fts`/`document_id`/`type_id`. BM25 ranking with field boosts +
  * `snippet`/`highlight`, Unicode-safe query sanitizing.
  *
- * Visibility/tenancy is native — no JOIN to `documents`. The write-time projection
- * (DocumentProjection) deindexes soft-deleted / `visible=0` rows, so the index only holds live,
- * visible rows; the public filter is just `is_published = 1 AND tenant_id = ?` (Lane's LA2).
+ * The write-time projection (DocumentProjection) deindexes soft-deleted / `visible=0` rows, so the
+ * base filter is just `is_published = 1 AND tenant_id = ?`. Callers that need per-reader access
+ * (deletes, schedule, expiry, denies) pass `filter`, which joins `documents` and applies to both the
+ * page and the count.
  *
  * bm25() takes one weight per column. `documents_fts` has 10 columns (title/slug/body indexed at
  * 0/1/2, the rest UNINDEXED), so the call passes exactly 10 weights — changing the column count

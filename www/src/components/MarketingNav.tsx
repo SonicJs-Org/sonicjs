@@ -31,6 +31,7 @@ function DiscordIcon(props: React.ComponentPropsWithoutRef<'svg'>) {
 const navLinks = [
   { href: '/quickstart', label: 'Docs' },
   { href: '/blog', label: 'Blog' },
+  { href: '/showcase', label: 'Showcase' },
   { href: '/compare', label: 'Compare' },
   { href: '/support', label: 'Support' },
 ]

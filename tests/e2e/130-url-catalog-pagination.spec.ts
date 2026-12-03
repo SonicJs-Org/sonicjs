@@ -20,6 +20,7 @@ test.describe('Admin Cache → URL catalog pagination @plugins @content', () => 
   test.beforeEach(() => { test.skip(!featureAvailable, 'Plugin/feature not available in this deployment') })
 
   test.beforeEach(async ({ page }) => {
+    test.skip(!featureAvailable, 'URL catalog tab not present in this deployment')
     await loginAsAdmin(page)
     // core-cache must be active for the /admin/cache page (and the URL catalog tab) to render.
     await ensurePluginActive(page, 'core-cache')

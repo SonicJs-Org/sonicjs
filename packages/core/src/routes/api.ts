@@ -800,6 +800,9 @@ apiRoutes.get('/content', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !cNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const cacheKey = cache.generateKey('content-filtered', JSON.stringify({ filter: normalizedFilter, query: queryResult.sql }))
+    // Per-collection TTL override — employees collection sets 90 days (7_776_000s)
+    const collectionCacheConfig = typeId ? (getCollectionRegistry().getByName(typeId) as any)?.cache : undefined
+    const cacheTtl = typeof collectionCacheConfig?.ttl === 'number' ? collectionCacheConfig.ttl : undefined
 
     if (cacheEnabled) {
       const cacheResult = await cache.getWithSource<any>(cacheKey)
@@ -906,7 +909,7 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     // Cache the response only if cache is enabled (skip when field projection active)
     if (cacheEnabled && projFields.length === 0) {
-      await cache.set(cacheKey, responseData)
+      await cache.set(cacheKey, responseData, cacheTtl)
     }
 
     return c.json(responseData)
@@ -1150,6 +1153,10 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
     const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     if (cacheEnabled) {
+      // Note: caches.open() Worker Cache removed — it stored acao:* which CF Cache Rule
+      // then cached without Vary:Origin, causing CORS errors for browser requests.
+      // CF Cache Rule + KV are the cache layers; Worker memory cache is the in-process layer.
+
       const cacheResult = await cache.getWithSource<any>(cacheKey)
       if (cacheResult.hit && cacheResult.data) {
         c.header('X-Cache-Status', 'HIT')

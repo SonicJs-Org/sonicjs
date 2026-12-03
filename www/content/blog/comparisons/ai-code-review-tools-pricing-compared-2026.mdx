@@ -1,0 +1,84 @@
+---
+title: "How Much Do AI Code Review Tools Cost in 2026: Pricing Compared"
+description: "Seat prices for AI code review tools range from about $8 to $59 a user per month, before usage fees. Here's a full pricing breakdown across CodeRabbit, Qodo, GitHub Copilot, and 15 other tools."
+keywords:
+  - "ai code review pricing"
+  - "coderabbit pricing"
+  - "qodo pricing"
+  - "cursor bugbot cost"
+  - "ai code review tool cost comparison"
+category: "comparisons"
+tags:
+  - "ai-code-review"
+  - "pricing"
+  - "comparison"
+publishedAt: "2026-12-02"
+updatedAt: "2026-12-02"
+author:
+  name: "SonicJS Team"
+  twitter: "sonicjs"
+  github: "lane711/sonicjs"
+featuredImage:
+  url: "/images/blog/ai-code-review-tools-pricing-compared-2026/hero.png"
+  alt: "Stacked coins and pricing tags next to a code editor window"
+  width: 1536
+  height: 1024
+structuredData:
+  type: "TechArticle"
+---
+
+# How Much Do AI Code Review Tools Cost in 2026: Pricing Compared
+
+Seat pricing for AI code review tools varies by roughly 7x for what is, on the surface, a similar feature: a bot that comments on your pull requests. The real cost picture is messier than any single price, because about half these tools don't charge per seat at all — they charge by usage credit, and the per-review cost only becomes clear once you know your review volume.
+
+## Seat price of the cheapest tier with AI review (USD/user/month)
+
+| Tool | Price | Notes |
+| --- | ---: | --- |
+| Tabnine | $59 | Last published price; live page is now a sales form. Plus a separate $1,200/month licence for CI review. |
+| cubic | $30 | Annual billing. |
+| CodeAnt AI | $24 | Annual billing. |
+| CodeRabbit | $24 | Annual billing. |
+| Graphite | $20 | Starter tier has limited AI reviews; unlimited starts at $40 (Team). |
+| Claude Code | $20 | Plus roughly $15-25 in usage per review, on top of the seat price. |
+| OpenAI Codex | $20 | Annual ChatGPT Business seat; reviews count against plan usage. |
+| Amazon Q Developer | $19 | Closed to new subscriptions since May 2026; successor is Kiro. |
+| GitHub Copilot | $19 | Monthly billing; usage credits beyond 1,900 a seat (Business tier). |
+| Bito | $12 | Annual; 5,000 reviewed lines per seat per month included. |
+| Sourcery | $12 | Annual billing. |
+| Atlassian Rovo Code Reviewer | $8.08 | Requires a Jira Cloud Standard subscription plus a separate repository host fee. |
+
+## Tools with no flat seat price
+
+Several tools, mostly the dedicated AI PR reviewers rather than platform add-ons, charge purely by usage:
+
+- **Cursor Bugbot**: no seat fee for the bot itself, but it only runs on a Cursor Teams plan ($30/user/month and up), and reviews are usage-billed on top.
+- **Greptile**: $1 per credit; a review costs 1, 3, or 10 credits depending on size. No seat fee.
+- **Qodo**: $30/month buys 2,000 credits, which works out to roughly $2 per review. No seat fee.
+- **Augment Code**: flat $20/month covers up to 50 seats, plus token usage on top — unusual in that it's not per-seat at all up to that limit.
+- **Cognition Devin Review**: usage credits; the Teams plan has an $80/month minimum spend.
+- **Gemini Code Assist**: billed through Google Cloud, currently in preview.
+- **GitLab Duo**: GitLab Credits per review, layered on top of whatever GitLab tier you're already on (Premium is $29/user/month).
+
+If your review volume is low, usage-billed tools can be cheaper than they look on a seat-price chart. If you review a lot of large PRs, they can get expensive fast in a way a flat seat fee never will — model your actual PR volume and average diff size before assuming a credit-based tool is cheaper.
+
+## What the price doesn't include
+
+A few cost traps worth knowing about before you commit to a tier:
+
+- **"Also required" columns matter.** Several tools need a specific repository host tier to function at all — Atlassian's Code Reviewer needs a separate paid Bitbucket subscription on top of Jira Standard; Graphite needs GitHub.com or GitHub Enterprise Server.
+- **Self-hosting is usually a separate, much higher tier.** CodeRabbit's self-hosting requires Enterprise with a 500+ seat minimum. Tabnine's CI pull-request review needs a $1,200/month Headless Agents licence on top of the per-seat price. If compliance requirements (see [our government buying guide](/blog/best-ai-code-review-tools-for-government-fedramp)) push you toward self-hosting, budget for the jump, not the list price.
+- **Enterprise pricing is uniformly "contact sales."** Every tool in this list quotes custom pricing for enterprise/government tiers, so the published seat price is really a floor for evaluation purposes, not what a larger deployment will actually cost.
+- **Some "cheapest tier with AI review" prices come with usage caps that bite quickly.** Bito's $12 tier caps at 5,000 reviewed lines per seat per month — easy to blow through on a single large refactor PR.
+
+## How to actually compare these
+
+Seat price alone is close to meaningless for this category because the tools differ on three cost axes that interact:
+
+1. **Seat fee vs. usage fee vs. hybrid** — know which model you're actually buying before comparing numbers.
+2. **What's bundled vs. what's an added licence** — CI/PR-automation review is sometimes a separate SKU from the IDE assistant (Tabnine, notably).
+3. **What tier the feature you actually need requires** — self-hosting, SSO, or a specific compliance posture often lives only in the "contact sales" tier, which this table can't price for you.
+
+Build a rough model with your own PR volume, average diff size, and seat count before shortlisting on price. For how these same tools actually perform at catching bugs — the other half of the value equation — see [CodeRabbit vs Cubic vs Greptile vs Qodo](/blog/coderabbit-vs-cubic-vs-greptile-vs-qodo). If you're buying for a regulated environment, compliance fit should narrow your list before price does — see [the government buying guide](/blog/best-ai-code-review-tools-for-government-fedramp).
+
+*Prices are list prices per user per month from each vendor's public pricing page, on annual billing unless noted otherwise, checked as of this writing. Pricing in this category changes frequently — verify current prices directly with the vendor before budgeting.*

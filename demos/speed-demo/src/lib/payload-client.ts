@@ -10,7 +10,7 @@ export interface PayloadListResult {
 
 // Dev: use vite proxy (/payload-api → https://payload.sonicjs.com/api) to avoid CORS
 // Prod: call directly — Payload has cors: '*'
-const PAYLOAD_BASE = import.meta.env.DEV
+export const PAYLOAD_BASE = import.meta.env.DEV
   ? '/payload-api'
   : 'https://payload.sonicjs.com/api'
 

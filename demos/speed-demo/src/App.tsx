@@ -13,8 +13,17 @@ import { FilterGroup } from './components/Filters'
 import { Pagination } from './components/Pagination'
 import { StatsBar } from './components/StatsBar'
 import { FAQ } from './components/FAQ'
+import { TestsPage } from './components/TestsPage'
 
 const PAGE_SIZE = 10
+
+type View = 'demo' | 'faq' | 'tests'
+
+function viewFromHash(): View {
+  if (window.location.hash === '#how-it-works') return 'faq'
+  if (window.location.hash === '#tests') return 'tests'
+  return 'demo'
+}
 
 function Dots({ color }: { color: string }) {
   return (
@@ -51,16 +60,19 @@ function Skeleton({ variant }: { variant: 'sonic' | 'payload' }) {
 }
 
 export function App() {
-  const [showFAQ, setShowFAQ] = useState(() => window.location.hash === '#how-it-works')
+  const [view, setView] = useState<View>(viewFromHash)
+  const showFAQ = view === 'faq'
+  const showTests = view === 'tests'
 
   useEffect(() => {
-    const onHash = () => setShowFAQ(window.location.hash === '#how-it-works')
+    const onHash = () => setView(viewFromHash())
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
-  const goFAQ  = () => { window.location.hash = 'how-it-works' }
-  const goDemo = () => { window.location.hash = '' }
+  const goFAQ   = () => { window.location.hash = 'how-it-works' }
+  const goTests = () => { window.location.hash = 'tests' }
+  const goDemo  = () => { window.location.hash = '' }
 
   // ── SonicJS state ──────────────────────────────────────────────────────────
   const [employees, setEmployees] = useState<EmployeeRecord[]>([])
@@ -159,9 +171,12 @@ export function App() {
     [],
   )
 
+  // Only race while the demo grid is visible — on the Tests page a background
+  // fetch would skew the measured timings. Returning to the demo refetches.
   useEffect(() => {
+    if (view !== 'demo') return
     fetchAllTimed(page, filters, !edgeMode)
-  }, [page, filters, edgeMode, fetchAllTimed])
+  }, [view, page, filters, edgeMode, fetchAllTimed])
 
   const handleFilterChange = (newFilters: FilterState) => {
     setPage(0)
@@ -203,7 +218,19 @@ export function App() {
               {showFAQ ? '← Demo' : 'How it works'}
             </button>
 
-            {!showFAQ && (
+            <button
+              onClick={() => showTests ? goDemo() : goTests()}
+              data-testid="tests-nav"
+              className={`text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors ${
+                showTests
+                  ? 'bg-emerald-400/10 border-emerald-500/40 text-emerald-300'
+                  : 'bg-transparent border-white/10 text-slate-400 hover:text-white hover:border-white/20'
+              }`}
+            >
+              {showTests ? '← Demo' : 'Tests'}
+            </button>
+
+            {view === 'demo' && (
               <button
                 onClick={() => fetchAllTimed(page, filters)}
                 disabled={sonicLoading || payloadLoading}
@@ -228,8 +255,11 @@ export function App() {
       {/* ── FAQ page ── */}
       {showFAQ && <FAQ />}
 
-      {/* ── Main demo content (hidden when FAQ is open) ── */}
-      {!showFAQ && <>
+      {/* ── Tests page ── */}
+      {showTests && <TestsPage />}
+
+      {/* ── Main demo content (hidden when FAQ or Tests is open) ── */}
+      {view === 'demo' && <>
 
       {/* ── Filters + Speed Boost (1 row, 3 cols) ── */}
       <div className="border-b border-white/5 bg-slate-950/60 px-4 sm:px-6 lg:px-8 py-3">

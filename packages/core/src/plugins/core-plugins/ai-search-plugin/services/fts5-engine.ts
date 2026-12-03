@@ -5,9 +5,10 @@
  * `collection_id` to `documents_fts`/`document_id`/`type_id`. BM25 ranking with field boosts +
  * `snippet`/`highlight`, Unicode-safe query sanitizing.
  *
- * Visibility/tenancy is native — no JOIN to `documents`. The write-time projection
- * (DocumentProjection) deindexes soft-deleted / `visible=0` rows, so the index only holds live,
- * visible rows; the public filter is just `is_published = 1 AND tenant_id = ?` (Lane's LA2).
+ * The write-time projection (DocumentProjection) deindexes soft-deleted / `visible=0` rows, so the
+ * base filter is just `is_published = 1 AND tenant_id = ?`. Callers that need per-reader access
+ * (deletes, schedule, expiry, denies) pass `filter`, which joins `documents` and applies to both the
+ * page and the count.
  *
  * bm25() takes one weight per column. `documents_fts` has 10 columns (title/slug/body indexed at
  * 0/1/2, the rest UNINDEXED), so the call passes exactly 10 weights — changing the column count
@@ -43,6 +44,8 @@ export interface FtsSearchParams {
   typeIds?: string[]
   /** Public search filters is_published=1 (default true). */
   publishedOnly?: boolean
+  /** Extra JOIN and condition applied to both the page and the count, e.g. the caller's read access. */
+  filter?: { join: string; where: string; binds: unknown[] }
   limit?: number
   offset?: number
 }
@@ -105,6 +108,11 @@ export class Fts5Engine {
       conditions.push(`fts.type_id IN (${params.typeIds.map(() => '?').join(',')})`)
       binds.push(...params.typeIds)
     }
+    if (params.filter) {
+      conditions.push(`(${params.filter.where})`)
+      binds.push(...params.filter.binds)
+    }
+    const join = params.filter?.join ?? ''
     const where = conditions.join(' AND ')
 
     const limit = params.limit && params.limit > 0 ? Math.min(params.limit, MAX_LIMIT) : 20
@@ -119,7 +127,7 @@ export class Fts5Engine {
         bm25(documents_fts, ${this.titleBoost}, ${this.slugBoost}, ${this.bodyBoost}, 0, 0, 0, 0, 0, 0, 0) AS score,
         snippet(documents_fts, 2, ?, ?, '...', ${this.snippetLength}) AS body_snippet,
         highlight(documents_fts, 0, ?, ?) AS title_highlight
-      FROM documents_fts fts
+      FROM documents_fts fts ${join}
       WHERE ${where}
       ORDER BY score
       LIMIT ? OFFSET ?
@@ -130,7 +138,7 @@ export class Fts5Engine {
       .all<FtsRow>()
 
     const countResult = await this.db
-      .prepare(`SELECT COUNT(*) AS total FROM documents_fts fts WHERE ${where}`)
+      .prepare(`SELECT COUNT(*) AS total FROM documents_fts fts ${join} WHERE ${where}`)
       .bind(...binds)
       .first<{ total: number }>()
 

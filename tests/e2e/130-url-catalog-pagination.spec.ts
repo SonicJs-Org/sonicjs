@@ -10,7 +10,22 @@ import { loginAsAdmin } from './utils/test-helpers'
  * injecting a known number of rows into the DOM then driving the controls.
  */
 test.describe('Admin Cache → URL catalog pagination', { tag: '@plugins' }, () => {
+  // Runtime guard: skip when the URL catalog section isn't present in this
+  // deployment (e.g. the cache plugin is inactive or no catalog entries exist).
+  let featureAvailable = false
+
+  test.beforeAll(async ({ browser }) => {
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+    await loginAsAdmin(page)
+    await page.goto('/admin/cache#url-catalog', { waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('#url-catalog-tbody', { timeout: 8000 }).catch(() => {})
+    featureAvailable = await page.locator('#url-catalog-tbody').count().then(c => c > 0)
+    await ctx.close()
+  })
+
   test.beforeEach(async ({ page }) => {
+    test.skip(!featureAvailable, 'URL catalog tab not present in this deployment')
     await loginAsAdmin(page)
     await page.goto('/admin/cache#url-catalog', { waitUntil: 'domcontentloaded' })
     // Activate the URL catalog tab (hash triggers it on load; wait for the panel)

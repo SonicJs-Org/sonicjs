@@ -404,6 +404,13 @@ export function App() {
             </span>
           </div>
         )}
+
+        {/* Build date */}
+        <div className="mt-3 text-center">
+          <span className="text-xs text-slate-700">
+            Built {new Date(import.meta.env.VITE_BUILD_DATE ?? Date.now()).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}
+          </span>
+        </div>
       </div>
 
       </>}

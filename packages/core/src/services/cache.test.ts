@@ -22,6 +22,7 @@ describe('CacheService', () => {
   describe('generateKey', () => {
     it('should generate key with prefix and type', () => {
       const key = cacheService.generateKey('users')
+      // After #1254: delegates to plugin's generateKey which appends ':v1'
       expect(key).toBe('test:users::v1')
     })
 
@@ -32,6 +33,7 @@ describe('CacheService', () => {
 
     it('should generate key without identifier when undefined', () => {
       const key = cacheService.generateKey('settings', undefined)
+      // empty string coercion via `identifier ?? ''`
       expect(key).toBe('test:settings::v1')
     })
   })

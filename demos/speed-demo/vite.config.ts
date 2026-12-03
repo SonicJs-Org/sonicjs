@@ -30,6 +30,7 @@ export default defineConfig(({ mode }) => {
         ...(backendUrl ? {
           '/api': { target: backendUrl, changeOrigin: true },
           '/v1':  { target: backendUrl, changeOrigin: true },
+          '/health': { target: backendUrl, changeOrigin: true },
         } : {}),
       },
     },

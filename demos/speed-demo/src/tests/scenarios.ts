@@ -89,11 +89,15 @@ export const SCENARIOS: TestDef[] = [
     id: 'A1',
     group: 'connectivity',
     name: 'SonicJS health',
-    description: 'GET /health responds and reports status "running".',
+    description: 'GET /health (after 1 unmeasured connection warm-up) reports status "running".',
     target: 'sonic',
     budget: BUDGETS.health,
     mockSupported: false,
     async run(ctx) {
+      // Unmeasured warm-up: A1 is the first call to this origin, so without it the
+      // measurement is mostly DNS + TLS + CORS preflight, not the backend.
+      ctx.progress('connection warm-up')
+      await sonicFetch(sonicPath('/health'), { signal: ctx.signal })
       const r = await sonicFetch<{ status?: string; version?: string }>(sonicPath('/health'), { signal: ctx.signal })
       record(ctx, 'health', r)
       ctx.assert('HTTP 200', r.status === 200, `got ${r.status}`)
@@ -105,11 +109,14 @@ export const SCENARIOS: TestDef[] = [
     id: 'A2',
     group: 'connectivity',
     name: 'Payload reachable',
-    description: 'Payload /employees?limit=1 responds with one document.',
+    description: 'Payload /employees?limit=1 (after 1 unmeasured warm-up) returns one document.',
     target: 'payload',
     budget: BUDGETS.payloadUp,
     mockSupported: false,
     async run(ctx) {
+      // Unmeasured warm-up, same reason as A1 (first call to the Payload origin).
+      ctx.progress('connection warm-up')
+      await payloadFetch(payloadListUrl({ limit: 1 }), { signal: ctx.signal })
       const r = await payloadFetch<PayloadList>(payloadListUrl({ limit: 1 }), { signal: ctx.signal })
       record(ctx, 'payload', r)
       ctx.assert('HTTP 200', r.status === 200, `got ${r.status}`)

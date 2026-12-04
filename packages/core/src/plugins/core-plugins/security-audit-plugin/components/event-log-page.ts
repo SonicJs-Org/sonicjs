@@ -1,4 +1,5 @@
 import { renderAdminLayoutCatalyst, AdminLayoutCatalystData } from '../../../../templates/layouts/admin-layout-catalyst.template'
+import { escapeHtml } from '../../../../utils/sanitize'
 import type { SecurityEvent, SecurityEventFilters } from '../types'
 
 interface BaseUser {
@@ -131,12 +132,12 @@ export function renderEventLogPage(data: EventLogPageData): string {
           </div>
           <div>
             <label class="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">Email</label>
-            <input type="text" name="email" value="${filters.email || ''}" placeholder="Filter by email"
+            <input type="text" name="email" value="${escapeHtml(filters.email || '')}" placeholder="Filter by email"
               class="w-full rounded-lg border-0 bg-white dark:bg-zinc-800 px-3 py-2 text-sm text-zinc-900 dark:text-white ring-1 ring-inset ring-zinc-300 dark:ring-zinc-700 focus:ring-2 focus:ring-cyan-500 placeholder:text-zinc-400">
           </div>
           <div>
             <label class="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">IP Address</label>
-            <input type="text" name="ip" value="${filters.ipAddress || ''}" placeholder="Filter by IP"
+            <input type="text" name="ip" value="${escapeHtml(filters.ipAddress || '')}" placeholder="Filter by IP"
               class="w-full rounded-lg border-0 bg-white dark:bg-zinc-800 px-3 py-2 text-sm text-zinc-900 dark:text-white ring-1 ring-inset ring-zinc-300 dark:ring-zinc-700 focus:ring-2 focus:ring-cyan-500 placeholder:text-zinc-400">
           </div>
           <div class="flex items-end gap-2">
@@ -181,9 +182,9 @@ export function renderEventLogPage(data: EventLogPageData): string {
                     <td class="px-4 py-3 text-sm text-zinc-600 dark:text-zinc-300 whitespace-nowrap">${formatTimestamp(event.createdAt)}</td>
                     <td class="px-4 py-3">${eventTypeBadge(event.eventType)}</td>
                     <td class="px-4 py-3">${severityBadge(event.severity)}</td>
-                    <td class="px-4 py-3 text-sm text-zinc-600 dark:text-zinc-300 max-w-[200px] truncate">${event.email || '-'}</td>
-                    <td class="px-4 py-3 text-sm font-mono text-zinc-600 dark:text-zinc-300">${event.ipAddress || '-'}</td>
-                    <td class="px-4 py-3 text-sm text-zinc-600 dark:text-zinc-300">${event.countryCode || '-'}</td>
+                    <td class="px-4 py-3 text-sm text-zinc-600 dark:text-zinc-300 max-w-[200px] truncate">${escapeHtml(event.email || '-')}</td>
+                    <td class="px-4 py-3 text-sm font-mono text-zinc-600 dark:text-zinc-300">${escapeHtml(event.ipAddress || '-')}</td>
+                    <td class="px-4 py-3 text-sm text-zinc-600 dark:text-zinc-300">${escapeHtml(event.countryCode || '-')}</td>
                     <td class="px-4 py-3">
                       ${event.blocked
                         ? '<span class="inline-flex items-center rounded-md bg-red-100 dark:bg-red-900/30 px-2 py-1 text-xs font-medium text-red-700 dark:text-red-400">Blocked</span>'
@@ -194,11 +195,11 @@ export function renderEventLogPage(data: EventLogPageData): string {
                   <tr class="event-details hidden">
                     <td colspan="7" class="px-4 py-3 bg-zinc-50 dark:bg-zinc-800/30">
                       <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
-                        <div><span class="font-medium text-zinc-500">Event ID:</span> <span class="text-zinc-700 dark:text-zinc-300 font-mono">${event.id.substring(0, 8)}...</span></div>
-                        <div><span class="font-medium text-zinc-500">User Agent:</span> <span class="text-zinc-700 dark:text-zinc-300 truncate block max-w-[300px]">${event.userAgent || '-'}</span></div>
-                        <div><span class="font-medium text-zinc-500">Path:</span> <span class="text-zinc-700 dark:text-zinc-300">${event.requestPath || '-'}</span></div>
-                        <div><span class="font-medium text-zinc-500">Fingerprint:</span> <span class="text-zinc-700 dark:text-zinc-300 font-mono">${event.fingerprint || '-'}</span></div>
-                        ${event.details ? `<div class="col-span-full"><span class="font-medium text-zinc-500">Details:</span> <pre class="text-zinc-700 dark:text-zinc-300 mt-1 bg-zinc-100 dark:bg-zinc-900 rounded p-2 overflow-x-auto">${JSON.stringify(event.details, null, 2)}</pre></div>` : ''}
+                        <div><span class="font-medium text-zinc-500">Event ID:</span> <span class="text-zinc-700 dark:text-zinc-300 font-mono">${escapeHtml(event.id.substring(0, 8))}...</span></div>
+                        <div><span class="font-medium text-zinc-500">User Agent:</span> <span class="text-zinc-700 dark:text-zinc-300 truncate block max-w-[300px]">${escapeHtml(event.userAgent || '-')}</span></div>
+                        <div><span class="font-medium text-zinc-500">Path:</span> <span class="text-zinc-700 dark:text-zinc-300">${escapeHtml(event.requestPath || '-')}</span></div>
+                        <div><span class="font-medium text-zinc-500">Fingerprint:</span> <span class="text-zinc-700 dark:text-zinc-300 font-mono">${escapeHtml(event.fingerprint || '-')}</span></div>
+                        ${event.details ? `<div class="col-span-full"><span class="font-medium text-zinc-500">Details:</span> <pre class="text-zinc-700 dark:text-zinc-300 mt-1 bg-zinc-100 dark:bg-zinc-900 rounded p-2 overflow-x-auto">${escapeHtml(JSON.stringify(event.details, null, 2))}</pre></div>` : ''}
                       </div>
                     </td>
                   </tr>

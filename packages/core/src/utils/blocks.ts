@@ -5,14 +5,17 @@ export type BlocksFieldConfig = {
   discriminator: string
 }
 
-export function getBlocksFieldConfig(fieldOptions: any): BlocksFieldConfig | null {
-  if (!fieldOptions || typeof fieldOptions !== 'object') return null
+type BlockValue = Record<string, unknown>
 
-  const itemsConfig = fieldOptions.items && typeof fieldOptions.items === 'object'
-    ? fieldOptions.items
-    : null
+function isRecord(value: unknown): value is BlockValue {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
-  if (!itemsConfig || !itemsConfig.blocks || typeof itemsConfig.blocks !== 'object') {
+export function getBlocksFieldConfig(fieldOptions: unknown): BlocksFieldConfig | null {
+  if (!isRecord(fieldOptions)) return null
+
+  const itemsConfig = isRecord(fieldOptions.items) ? fieldOptions.items : null
+  if (!itemsConfig || !isRecord(itemsConfig.blocks)) {
     return null
   }
 
@@ -37,35 +40,38 @@ export function parseBlocksValue(value: unknown, config: BlocksFieldConfig) {
   let rawValue = value
 
   if (rawValue === null || rawValue === undefined || rawValue === '') {
-    return { value: [] as any[], errors }
+    return { value: [] as BlockValue[], errors }
   }
 
   if (typeof rawValue === 'string') {
     try {
       rawValue = JSON.parse(rawValue)
     } catch {
-      return { value: [] as any[], errors: ['Blocks value must be valid JSON'] }
+      return { value: [] as BlockValue[], errors: ['Blocks value must be valid JSON'] }
     }
   }
 
   if (!Array.isArray(rawValue)) {
-    return { value: [] as any[], errors: ['Blocks value must be an array'] }
+    return { value: [] as BlockValue[], errors: ['Blocks value must be an array'] }
   }
 
-  const normalized = rawValue.map((item, index) => {
-    if (!item || typeof item !== 'object') {
+  const normalized: BlockValue[] = []
+  const rawItems: unknown[] = rawValue
+
+  rawItems.forEach((item, index) => {
+    if (!isRecord(item)) {
       errors.push(`Block #${index + 1} must be an object`)
-      return null
+      return
     }
 
-    let block: any
-    if ((item as any).blockType && (item as any).data && typeof (item as any).data === 'object') {
-      block = { [config.discriminator]: (item as any).blockType, ...(item as any).data }
+    let block: BlockValue
+    if (item.blockType && isRecord(item.data)) {
+      block = { [config.discriminator]: item.blockType, ...item.data }
     } else {
-      if (!(config.discriminator in (item as any))) {
+      if (!(config.discriminator in item)) {
         errors.push(`Block #${index + 1} is missing "${config.discriminator}"`)
       }
-      block = item as any
+      block = item
     }
 
     // Preserve existing blockId or generate a stable one for new blocks
@@ -73,8 +79,8 @@ export function parseBlocksValue(value: unknown, config: BlocksFieldConfig) {
       block = { blockId: generateBlockId(), ...block }
     }
 
-    return block
-  }).filter((item) => item !== null)
+    normalized.push(block)
+  })
 
   return { value: normalized, errors }
 }

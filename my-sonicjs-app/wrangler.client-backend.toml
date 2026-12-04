@@ -40,6 +40,9 @@ CORS_ORIGINS = "https://employee-directory.sonicjs.com,https://speed.sonicjs.com
 DEFAULT_FROM_EMAIL = "demo@sonicjs.com"
 BETTER_AUTH_SECRET = "sonicjs-demo-secret-not-for-prod!"
 CACHE_PREWARM_BASE_URL = "https://speed-backend.sonicjs.com"
+# Cold-start diagnostics: Server-Timing header on /api/* + [api-timing] tail logs on cold isolates.
+# See packages/core/src/plugins/core-plugins/query-trace-plugin/services/api-timing.ts
+API_SERVER_TIMING = "true"
 
 # Observability
 [observability]

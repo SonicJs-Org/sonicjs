@@ -1,10 +1,56 @@
-import type { MiddlewareHandler } from 'hono'
+import type { Context, MiddlewareHandler, Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { RequestTrace, loadAsyncLocalStorage, runWithTrace, wrapTraceBindings } from '../../../../utils/request-trace'
 import { QUERY_TRACE_COOKIE } from '../constants'
 import { getQueryTraceState } from '../state'
 import { analyze, serverTimingValue } from '../services/analyze'
 import { renderTracePanel } from '../components/trace-panel'
+import {
+  apiServerTimingValue,
+  apiTimingLogLine,
+  isApiServerTimingEnabled,
+  isApiTimingRequest,
+  markIsolateRequest,
+  shouldLogApiTiming,
+  summarizeApiTrace,
+  type IsolateInfo,
+} from '../services/api-timing'
+
+/** Upper bound on recorded ops for an API trace; a cold start is ~50–100. */
+const API_TRACE_MAX_ENTRIES = 500
+
+/**
+ * Trace one public GET/HEAD /api request and attach an aggregate Server-Timing header. Caller stacks
+ * are only captured on the cold request (it's the one we want attributed, and the only one paying).
+ */
+async function traceApiRequest(c: Context, next: Next, isolate: IsolateInfo): Promise<void> {
+  if (!(await loadAsyncLocalStorage())) return next()
+
+  const trace = new RequestTrace(c.req.method, new URL(c.req.url).pathname, API_TRACE_MAX_ENTRIES, isolate.cold)
+  try {
+    await runWithTrace(trace, () => next())
+  } finally {
+    trace.closed = true
+  }
+
+  const summary = summarizeApiTrace(trace, isolate, trace.now(), c.req.header('cf-ray') ?? undefined)
+  const timing = apiServerTimingValue(summary)
+  try {
+    c.res.headers.set('Server-Timing', timing)
+    // Public, uncredentialed reads only (see isApiTimingRequest) — lets cross-origin pages read it
+    // via PerformanceResourceTiming.serverTiming / DevTools.
+    c.res.headers.set('Timing-Allow-Origin', '*')
+  } catch {
+    // Immutable headers (e.g. a passthrough fetch Response): re-wrap with copied headers.
+    const res = c.res
+    const headers = new Headers(res.headers)
+    headers.set('Server-Timing', timing)
+    headers.set('Timing-Allow-Origin', '*')
+    c.res = undefined as any // Hono's setter re-copies old headers; clear first (same as the panel path)
+    c.res = new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+  }
+  if (shouldLogApiTiming(summary)) console.log(apiTimingLogLine(trace, summary))
+}
 
 /**
  * Core-mounted request tracing. Always installs passthrough binding proxies
@@ -17,6 +63,15 @@ export const queryTraceMiddleware = (): MiddlewareHandler => async (c, next) => 
 
   const url = new URL(c.req.url)
   const p = url.pathname
+
+  // Opt-in cold-start diagnostics for the public API (API_SERVER_TIMING="true").
+  // Independent of the plugin's D1-stored state on purpose — see services/api-timing.ts.
+  // Every request is counted so "cold" means the isolate's first request, not its first API one.
+  if (isApiServerTimingEnabled(c.env)) {
+    const isolate = markIsolateRequest()
+    if (isApiTimingRequest(c.req.method, p)) return traceApiRequest(c, next, isolate)
+  }
+
   if (p !== '/admin' && !p.startsWith('/admin/')) return next()
   if (!rawDb) return next()
 

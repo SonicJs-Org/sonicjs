@@ -47,6 +47,36 @@ describe('CacheConfig', () => {
     expect(key).toBe('content:post:123:v1')
   })
 
+  it('keeps a leading name segment when hashing a key past the KV limit', () => {
+    const long = 'x'.repeat(600)
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog_post:${long}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+    expect(new RegExp('^api:collection-content-filtered:blog_post:.*$').test(key)).toBe(true)
+    expect(generateCacheKey('api', 'content-filtered', `{"filter":"${long}"}`, 'v1')).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('keeps a name segment longer than 64 characters', () => {
+    const name = 'n'.repeat(100)
+    const key = generateCacheKey('api', 'collection-content-filtered', `${name}:${'x'.repeat(600)}`, 'v1')
+    expect(key.startsWith(`api:collection-content-filtered:${name}:h:`)).toBe(true)
+  })
+
+  it('drops the name segment when keeping it would exceed the KV limit', () => {
+    const name = 'n'.repeat(500)
+    const key = generateCacheKey('api', 'collection-content-filtered', `${name}:${'x'.repeat(600)}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('measures the KV limit in bytes, not characters', () => {
+    const identifier = `blog_post:${'é'.repeat(300)}`
+    const full = `api:collection-content-filtered:${identifier}:v1`
+    expect(full.length).toBeLessThanOrEqual(512)
+    expect(new TextEncoder().encode(full).length).toBeGreaterThan(512)
+
+    const key = generateCacheKey('api', 'collection-content-filtered', identifier, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)
@@ -340,6 +370,18 @@ describe('CacheService - Pattern Invalidation', () => {
 
     expect(count).toBe(0)
   })
+
+  it('clears a hashed list key with the collection pattern the write routes use', async () => {
+    const api = createCacheService(CACHE_CONFIGS.api!)
+    const key = api.generateKey('collection-content-filtered', `blog_post:${JSON.stringify({ q: 'x'.repeat(600) })}`)
+    const other = api.generateKey('collection-content-filtered', `pages:${JSON.stringify({ q: 'x'.repeat(600) })}`)
+    await api.set(key, 'stale')
+    await api.set(other, 'keep')
+
+    expect(await api.invalidate('api:collection-content-filtered:blog_post:*')).toBe(1)
+    expect(await api.get(key)).toBeNull()
+    expect(await api.get(other)).toBe('keep')
+  })
 })
 
 describe('CacheService - Batch Operations', () => {
@@ -603,6 +645,25 @@ describe('CacheService - KV Operations', () => {
     expect(consoleSpy).toHaveBeenCalledWith('KV cache delete error:', expect.any(Error))
 
     consoleSpy.mockRestore()
+  })
+
+  it('deletes a hashed list key from KV with the collection pattern', async () => {
+    const key = cache.generateKey('list', `blog_post:${'x'.repeat(600)}`)
+    mockKv.list.mockResolvedValue({ keys: [{ name: key }, { name: 'kv-test:list:pages:1:v1' }], list_complete: true })
+
+    expect(await cache.invalidate('kv-test:list:blog_post:*')).toBe(1)
+    expect(mockKv.delete).toHaveBeenCalledWith(key)
+    expect(mockKv.delete).not.toHaveBeenCalledWith('kv-test:list:pages:1:v1')
+  })
+
+  it('follows the KV list cursor past the first page', async () => {
+    mockKv.list
+      .mockResolvedValueOnce({ keys: [{ name: 'kv-test:post:1' }], list_complete: false, cursor: 'page-2' })
+      .mockResolvedValueOnce({ keys: [{ name: 'kv-test:post:2' }], list_complete: true })
+
+    expect(await cache.invalidate('kv-test:post:*')).toBe(2)
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: 'page-2' })
+    expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
   })
 
   it('should invalidate pattern in KV', async () => {

@@ -102,6 +102,41 @@ describe('GET /api/:collection — per-collection cache TTL', () => {
     expect(stats.api.memoryHits + stats.api.kvHits).toBeGreaterThanOrEqual(1)
   })
 
+  // Writes clear lists with the collection name, so a list read by slug or with a long query must still be cleared.
+  async function invalidateLikeWrites() {
+    const { getCacheService, CACHE_CONFIGS } = await import('../../services/cache')
+    await getCacheService(CACHE_CONFIGS.api).invalidate('api:collection-content-filtered:blog_post:*')
+  }
+
+  it('/api/collections/:collection/content lists the same items by slug and by name', async () => {
+    const h = { 'Cache-Control': 'no-cache' }
+    const bySlug = await (await app.request('/api/collections/blog-posts/content', { headers: h })).json()
+    const byName = await (await app.request('/api/collections/blog_post/content', { headers: h })).json()
+    expect(bySlug.data.map((d: any) => d.slug).sort()).toEqual(['post-one', 'post-two'])
+    expect(bySlug.data).toEqual(byName.data)
+    expect(bySlug.data.every((d: any) => d.collectionId === 'blog_post')).toBe(true)
+  })
+
+  it('a write clears a list cached under the collection slug', async () => {
+    await app.request('/api/blog-posts')
+    expect((await app.request('/api/blog-posts')).headers.get('X-Cache-Status')).toBe('HIT')
+
+    await invalidateLikeWrites()
+
+    expect((await app.request('/api/blog-posts')).headers.get('X-Cache-Status')).toBe('MISS')
+  })
+
+  it('a write clears a list whose cache key is long enough to be hashed', async () => {
+    const qs = `?where[title][not_equals]=${'z'.repeat(300)}&sort=${encodeURIComponent('[{"field":"title","order":"desc"}]')}`
+    const url = `/api/collections/blog_post/content${qs}`
+    expect((await app.request(url)).status).toBe(200)
+    expect((await app.request(url)).headers.get('X-Cache-Status')).toBe('HIT')
+
+    await invalidateLikeWrites()
+
+    expect((await app.request(url)).headers.get('X-Cache-Status')).toBe('MISS')
+  })
+
   it('honors collection override cache.enabled=false (always MISS, never sets cache)', async () => {
     const first = await app.request('/api/no-cache-things')
     const second = await app.request('/api/no-cache-things')

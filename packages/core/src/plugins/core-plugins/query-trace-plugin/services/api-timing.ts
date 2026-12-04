@@ -6,13 +6,25 @@
  * would add a D1 round trip to every cold isolate — the exact latency this exists to measure.
  * When the var is unset the only per-request cost is one string comparison.
  *
+ * Scope: public GET/HEAD `/api/*` only. Those responses use the fixed `*` CORS origin and are never
+ * credentialed, so `Timing-Allow-Origin: *` exposes nothing a cross-origin caller couldn't already
+ * read — and writes / authenticated routes never get timing headers.
+ *
  * Output:
  *  - `Server-Timing` header with aggregates only (no SQL, no keys): isolate cold/warm, total,
- *    self-time per middleware span with its D1/KV op counts, and D1/KV totals.
+ *    self-time per middleware span with its D1/KV op counts, D1/KV totals, the `cf-ray` of the
+ *    request that produced it (a replay from an edge cache shows a different ray than the response's
+ *    own `cf-ray` header), and a `dropped` count if the per-request entry cap was hit.
  *  - On a cold isolate (or a slow request) one `console.log` with the slowest individual ops
- *    (redacted SQL / KV keys + caller) so `wrangler tail` shows exactly which awaits cost time.
+ *    (redacted SQL / KV keys, redacted errors, caller) and a redacted route path, so
+ *    `wrangler tail` shows exactly which awaits cost time.
+ *
+ * Caveat: "cold" means the isolate's first HTTP request. A cron-first isolate (scheduled handler)
+ * does its boot work outside this middleware, so its first HTTP request is labelled cold too.
+ * Leave this off on deployments with an edge-cache rule over `/api/*`.
  */
 import type { RequestTrace, TraceEntry } from '../../../../utils/request-trace'
+import { redactErrorMessage } from '../../../../utils/request-trace/sql-fingerprint'
 
 /** Requests slower than this are logged in detail even on a warm isolate. */
 export const API_TIMING_SLOW_LOG_MS = 1000
@@ -24,8 +36,15 @@ export function isApiServerTimingEnabled(env: unknown): boolean {
   return (env as Record<string, unknown> | undefined)?.API_SERVER_TIMING === 'true'
 }
 
+/** Only public reads are traced — see the module comment for why. */
+export function isApiTimingRequest(method: string, path: string): boolean {
+  return (method === 'GET' || method === 'HEAD') && path.startsWith('/api/')
+}
+
 // ── Per-isolate request counter ───────────────────────────────────────────────
-// Module state lives for the isolate's lifetime, so request #1 is the cold start.
+// Module state lives for the isolate's lifetime, so request #1 is the cold start. The middleware
+// counts EVERY request (not just traced ones) so an /admin or /health request that warmed the
+// isolate first is not followed by a mislabelled "cold" API request.
 // (Date.now() is not used at module scope: Workers freeze the clock during global evaluation.)
 let isolateRequests = 0
 let isolateFirstRequestAt = 0
@@ -90,21 +109,42 @@ export interface ApiTimingSpan {
 export interface ApiTimingSummary {
   isolate: IsolateInfo
   totalMs: number
+  /** Ops not recorded because the per-request entry cap was reached (totals are partial if > 0). */
+  dropped: number
+  /** cf-ray of the request that produced this timing, if known. */
+  ray?: string
   /** Middleware spans in first-seen order, merged by name, plus a trailing `handler` span. */
   spans: ApiTimingSpan[]
   ops: OpTotals
 }
 
 /** Fold a finished trace into per-span self time + D1/KV op totals (remainder → `handler`). */
-export function summarizeApiTrace(trace: RequestTrace, isolate: IsolateInfo, totalMs: number = trace.now()): ApiTimingSummary {
-  const bySpan = new Map<string, ApiTimingSpan>()
+export function summarizeApiTrace(
+  trace: RequestTrace,
+  isolate: IsolateInfo,
+  totalMs: number = trace.now(),
+  ray?: string
+): ApiTimingSummary {
+  // Spans are recorded on completion (nested ones first); order them by start time instead.
+  const bySpan = new Map<string, ApiTimingSpan & { startMs: number }>()
   for (const s of trace.spans) {
     const cur = bySpan.get(s.name)
-    if (cur) cur.selfMs += s.selfMs
-    else bySpan.set(s.name, { name: s.name, selfMs: s.selfMs, ops: totalsFor(trace.entries.filter((e) => e.span === s.name)) })
+    if (cur) {
+      cur.selfMs += s.selfMs
+      cur.startMs = Math.min(cur.startMs, s.startMs)
+    } else {
+      bySpan.set(s.name, {
+        name: s.name,
+        startMs: s.startMs,
+        selfMs: s.selfMs,
+        ops: totalsFor(trace.entries.filter((e) => e.span === s.name)),
+      })
+    }
   }
   const spanSelf = [...bySpan.values()].reduce((a, s) => a + s.selfMs, 0)
-  const spans = [...bySpan.values()]
+  const spans: ApiTimingSpan[] = [...bySpan.values()]
+    .sort((a, b) => a.startMs - b.startMs)
+    .map(({ name, selfMs, ops }) => ({ name, selfMs, ops }))
   spans.push({
     name: 'handler',
     selfMs: Math.max(0, totalMs - spanSelf),
@@ -113,6 +153,8 @@ export function summarizeApiTrace(trace: RequestTrace, isolate: IsolateInfo, tot
   return {
     isolate,
     totalMs,
+    dropped: trace.dropped,
+    ray,
     spans: spans.map((s) => ({ ...s, selfMs: r1(s.selfMs) })),
     ops: totalsFor(trace.entries),
   }
@@ -137,14 +179,35 @@ export function apiServerTimingValue(s: ApiTimingSummary): string {
   }
   parts.push(`d1;dur=${r1(s.ops.d1Ms)};desc="${s.ops.d1} q"`)
   parts.push(`kv;dur=${r1(s.ops.kvMs)};desc="${s.ops.kv} ops"`)
+  if (s.dropped > 0) parts.push(`dropped;desc="${s.dropped} ops not recorded; totals partial"`)
+  // cf-ray is [0-9a-f]+-[A-Z]+; anything else is dropped rather than quoted into the header.
+  if (s.ray && /^[0-9a-f]{8,32}(-[A-Z]{3,4})?$/.test(s.ray)) parts.push(`ray;desc="${s.ray}"`)
   return parts.join(', ')
+}
+
+/**
+ * Route shape for logs: keep `/api/<collection>` (or `/api/<resource>`), replace deeper segments
+ * with `:param` so ids, slugs or emails in the path never reach Worker logs.
+ */
+export function redactApiPath(path: string): string {
+  const parts = path.split('/')
+  return parts.map((seg, i) => (i <= 2 || seg === '' ? seg : ':param')).join('/')
+}
+
+/**
+ * Error text that is safe for Worker logs. D1 errors are SQL-shaped, so the SQL redactor applies.
+ * KV errors are recorded verbatim by the KV proxy and can carry keys or tokens the SQL redactor
+ * doesn't recognise, so only the fact that it failed is logged.
+ */
+function logSafeError(e: TraceEntry): string {
+  return e.kind === 'd1' ? redactErrorMessage(e.error) : '(kv error; message withheld)'
 }
 
 /** One log line for `wrangler tail`: the summary plus the slowest individual ops. */
 export function apiTimingLogLine(trace: RequestTrace, s: ApiTimingSummary): string {
   const head =
-    `[api-timing] ${s.isolate.cold ? 'COLD' : `warm#${s.isolate.n}`} ${trace.method} ${trace.path} ` +
-    `${Math.round(s.totalMs)}ms | ` +
+    `[api-timing] ${s.isolate.cold ? 'COLD' : `warm#${s.isolate.n}`} ${trace.method} ${redactApiPath(trace.path)} ` +
+    `${Math.round(s.totalMs)}ms${s.dropped ? ` (dropped ${s.dropped} ops — totals partial)` : ''} | ` +
     s.spans
       .filter((sp) => sp.selfMs >= 1 || sp.ops.d1 || sp.ops.kv)
       .map((sp) => `${sp.name}=${Math.round(sp.selfMs)}ms${sp.ops.d1 || sp.ops.kv ? `(${opsDesc(sp.ops)})` : ''}`)
@@ -157,7 +220,7 @@ export function apiTimingLogLine(trace: RequestTrace, s: ApiTimingSummary): stri
       (e) =>
         `  ${Math.round(e.durationMs)}ms @${Math.round(e.startMs)} ${e.kind} ${e.op} [${e.span}] ${e.label.slice(0, 120)}` +
         (e.caller ? ` ← ${e.caller}` : '') +
-        (e.error ? ` ERROR ${e.error.slice(0, 80)}` : '')
+        (e.error ? ` ERROR ${logSafeError(e)}` : '')
     )
   return [head, ...slowest].join('\n')
 }

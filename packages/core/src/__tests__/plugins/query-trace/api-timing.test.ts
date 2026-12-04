@@ -15,6 +15,8 @@ import {
   apiServerTimingValue,
   apiTimingLogLine,
   isApiServerTimingEnabled,
+  isApiTimingRequest,
+  redactApiPath,
   markIsolateRequest,
   resetIsolateStatsForTests,
   shouldLogApiTiming,
@@ -54,7 +56,17 @@ function mkApp() {
     await c.env.DB.prepare('select * from documents where type_id = ?').bind('employees').all()
     return c.json({ data: [] })
   })
+  app.post('/api/employees', (c) => c.json({ ok: true }))
+  // A handler returning a Response with immutable headers (like a passthrough fetch).
+  app.get('/api/passthrough', () => {
+    const r = new Response('{}', { headers: { 'content-type': 'application/json' } })
+    Object.defineProperty(r, 'headers', { value: Object.freeze(new Proxy(new Headers(r.headers), {
+      get: (t, k) => (k === 'set' ? () => { throw new TypeError('immutable') } : Reflect.get(t, k).bind?.(t) ?? Reflect.get(t, k)),
+    })) })
+    return r
+  })
   app.get('/admin/x', (c) => c.html('<body></body>'))
+  app.get('/health', (c) => c.json({ ok: true }))
   return app
 }
 const env = (on = true) => ({ DB: mkDb(), CACHE_KV: mkKv(), ...(on ? { API_SERVER_TIMING: 'true' } : {}) })
@@ -112,6 +124,40 @@ describe('API Server-Timing (API_SERVER_TIMING)', () => {
     expect(log).toHaveBeenCalledTimes(1)
   })
 
+  it('a non-API request that warmed the isolate first makes the first API request warm', async () => {
+    const app = mkApp()
+    await app.request('/health', {}, env())
+    const res = await app.request('/api/employees', {}, env())
+    expect(res.headers.get('server-timing')).toMatch(/isolate;desc="warm #2 age \d+s"/)
+    expect(log).not.toHaveBeenCalled()
+  })
+
+  it('only traces public reads: POST /api gets no timing headers', async () => {
+    const res = await mkApp().request('/api/employees', { method: 'POST' }, env())
+    expect(res.status).toBe(200)
+    expect(res.headers.get('server-timing')).toBeNull()
+    expect(res.headers.get('timing-allow-origin')).toBeNull()
+    expect(isApiTimingRequest('HEAD', '/api/x')).toBe(true)
+    expect(isApiTimingRequest('PUT', '/api/x')).toBe(false)
+    expect(isApiTimingRequest('GET', '/admin/api/x')).toBe(false)
+  })
+
+  it('stamps the producing cf-ray so an edge-cache replay is detectable; ignores malformed rays', async () => {
+    const app = mkApp()
+    const ok = await app.request('/api/employees', { headers: { 'cf-ray': 'a643bfc94c9f4b0a-MIA' } }, env())
+    expect(ok.headers.get('server-timing')).toContain('ray;desc="a643bfc94c9f4b0a-MIA"')
+    const bad = await app.request('/api/employees', { headers: { 'cf-ray': 'x", evil;dur=1' } }, env())
+    expect(bad.headers.get('server-timing')).not.toContain('ray;')
+    expect(bad.headers.get('server-timing')).not.toContain('evil')
+  })
+
+  it('re-wraps responses with immutable headers instead of dropping the timing', async () => {
+    const res = await mkApp().request('/api/passthrough', {}, env())
+    expect(res.status).toBe(200)
+    expect(res.headers.get('server-timing')).toContain('isolate;desc="cold"')
+    expect(await res.text()).toBe('{}')
+  })
+
   it('does not trace non-API paths (admin keeps its own plugin-state gating)', async () => {
     const res = await mkApp().request('/admin/x', {}, env())
     expect(res.headers.get('server-timing')).toBeNull()
@@ -156,6 +202,37 @@ describe('api-timing pure helpers', () => {
     expect(lines[0]).toBe('[api-timing] COLD GET /api/employees 1000ms | bootstrap=800ms(d1 1/90ms kv 1/700ms) boot=100ms(d1 1/80ms) handler=100ms(d1 1/40ms)')
     expect(lines[1]).toContain('700ms @1 kv get [bootstrap]')
     expect(lines[2]).toContain('90ms @702 d1 SELECT [bootstrap]')
+  })
+
+  it('orders spans by start time, not completion order', () => {
+    const t = new RequestTrace('GET', '/api/x', 100, false)
+    // Nested span completes (and is recorded) before its parent.
+    t.spans.push({ name: 'inner', startMs: 50, durationMs: 10, selfMs: 10 })
+    t.spans.push({ name: 'outer', startMs: 0, durationMs: 100, selfMs: 90 })
+    const s = summarizeApiTrace(t, { cold: true, n: 1, ageMs: 0 }, 100)
+    expect(s.spans.map((x) => x.name)).toEqual(['outer', 'inner', 'handler'])
+  })
+
+  it('surfaces dropped ops in header and log', () => {
+    const t = mkTrace()
+    t.dropped = 7
+    const s = summarizeApiTrace(t, { cold: true, n: 1, ageMs: 0 }, 1000)
+    expect(apiServerTimingValue(s)).toContain('dropped;desc="7 ops not recorded; totals partial"')
+    expect(apiTimingLogLine(t, s).split('\n')[0]).toContain('(dropped 7 ops — totals partial)')
+  })
+
+  it('redacts deep path segments and error text in the log', () => {
+    expect(redactApiPath('/api/employees')).toBe('/api/employees')
+    expect(redactApiPath('/api/employees/emp-1')).toBe('/api/employees/:param')
+    expect(redactApiPath('/api/users/jane@example.com/sessions')).toBe('/api/users/:param/:param')
+    const t = new RequestTrace('GET', '/api/users/jane@example.com', 100, false)
+    t.record({ kind: 'kv', op: 'get', label: 'user:<key>', fingerprint: 'f', tables: [], params: [], cache: null,
+      startMs: 0, durationMs: 5, error: "KV GET failed for key 'user:jane@example.com' (token=abc123)" })
+    const line = apiTimingLogLine(t, summarizeApiTrace(t, { cold: true, n: 1, ageMs: 0 }, 10))
+    expect(line).not.toContain('jane@example.com')
+    expect(line).not.toContain('abc123')
+    expect(line).toContain('/api/users/:param')
+    expect(line).toContain('ERROR (kv error; message withheld)')
   })
 
   it('logs cold or slow requests only', () => {

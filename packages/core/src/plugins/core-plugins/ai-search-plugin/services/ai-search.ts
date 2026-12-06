@@ -9,11 +9,11 @@ import type {
 } from '../types'
 import { CustomRAGService } from './custom-rag.service'
 import { getCollectionRegistry } from '../../../../services/collection-registry'
-import { DocumentRepository } from '../../../../services/document-repository'
+import { createDocumentReadAccess, roleGrantsApply, visibleRowSql } from '../../../../services/document-read-access'
 import { DocumentTypeRegistry } from '../../../../services/document-type-registry'
 import { documentSecondsToMs } from '../../../../services/documents'
 import { PluginService } from '../../../../services/plugin-service'
-import type { DocumentTypeSettings, PrincipalRef } from '../../../../schemas/document'
+import type { DocumentType, PrincipalRef } from '../../../../schemas/document'
 import { Fts5Engine } from './fts5-engine'
 import { getFtsSettings } from './fts-settings.service'
 import { getCachedResult, putCachedResult } from './fts-search-cache'
@@ -343,17 +343,21 @@ export class AISearchService {
   }
 
   /**
-   * Document type ids whose base grants allow public read (settings.baseGrants.public includes
-   * 'read'). The unauthenticated /api/search path is restricted to these so that indexed-but-internal
-   * types never surface to anonymous callers (D5). Fails closed: any error yields an empty allowlist,
-   * which makes keyword search return nothing rather than over-share.
+   * Active types the caller may search: publicly readable types, plus collections the caller's roles
+   * may read. Internal, pii and auth types stay out even for roles whose base grants open them.
+   * Fails closed: any error yields an empty allowlist, so keyword search returns nothing.
    */
-  private async publicReadableTypeIds(): Promise<string[]> {
+  private async readableTypes(
+    access: ReturnType<typeof createDocumentReadAccess>
+  ): Promise<Map<string, DocumentType>> {
     try {
-      const types = await new DocumentTypeRegistry(this.db).findAll(true)
-      return types.filter((t) => t.settings?.baseGrants?.public?.includes('read')).map((t) => t.id)
+      const types = (await new DocumentTypeRegistry(this.db).findAll(true)).filter(
+        (t) => t.settings?.baseGrants?.public?.includes('read') || roleGrantsApply(t.id, t)
+      )
+      const readable = await Promise.all(types.map((t) => access.canReadType(t)))
+      return new Map(types.filter((_, i) => readable[i]).map((t) => [t.id, t]))
     } catch {
-      return []
+      return new Map()
     }
   }
 
@@ -369,9 +373,8 @@ export class AISearchService {
    *
    * Only the published axis is searched. `/api/search` is mounted unauthenticated, so matching
    * current drafts would hand anonymous callers unpublished content; an editor's own drafts stay
-   * reachable through /admin/content. Published-but-restricted documents are then dropped by the
-   * same per-document `isAllowed` filter the public document API applies, so there is no
-   * is_published-only fast path here either (D5).
+   * reachable through /admin/content. Scheduled and expired rows are left out, and restricted ones
+   * are dropped by the same read check the public document API applies (D5).
    */
   private async searchKeyword(
     query: SearchQuery,
@@ -383,7 +386,9 @@ export class AISearchService {
     try {
       // FTS settings (bm25 weights, result limit, cache TTL, searchable types) persist in CACHE_KV.
       const fts = await getFtsSettings(this.kv)
-      const cacheable = !!this.kv && fts.cacheTtlSeconds > 0
+      // Results depend on the caller's grants, so only anonymous results are shared through the cache.
+      const anonymous = principalSet.length > 0 && principalSet.every((p) => p.type === 'public')
+      const cacheable = anonymous && !!this.kv && fts.cacheTtlSeconds > 0
 
       // Best-effort result cache, keyed by normalized query + tenant.
       if (cacheable) {
@@ -398,36 +403,41 @@ export class AISearchService {
         bodyBoost: fts.bodyBoost,
       })
 
-      // SECURITY (D5): /api/search is unauthenticated, so keyword results are limited to document
-      // types that grant public read. Internal/admin-only types (api_key, security_event,
-      // analytics_event, user_profile, rbac_*, site_settings, …) are indexed for admin tooling but
-      // must never surface to an anonymous caller. Authed admin draft/all-type search is a separate
-      // future endpoint, not this one.
-      const publicTypeIds = await this.publicReadableTypeIds()
+      // SECURITY (D5): keyword results are limited to document types the caller may read. Internal
+      // types (api_key, security_event, user_profile, rbac_*, site_settings, …) are indexed for admin
+      // tooling but grant no public read, and role grants never open them.
+      const access = createDocumentReadAccess(this.db, principalSet, this.tenantId)
+      const readable = await this.readableTypes(access)
+      const readableIds = [...readable.keys()]
 
-      // Resolve the requested type set, then intersect with the public allowlist: a client-supplied
-      // `filters.collections` (or a misconfigured `searchableTypes`) can only ever NARROW the scope,
-      // never widen it to an internal type.
+      // A client-supplied `filters.collections` (or a misconfigured `searchableTypes`) can only
+      // NARROW the scope, never widen it to a type the caller can't read.
       const requested = query.filters?.collections?.length
         ? query.filters.collections
         : fts.searchableTypes.length
           ? fts.searchableTypes
           : settings.selected_collections.length
             ? settings.selected_collections
-            : publicTypeIds
-      const typeIds = requested.filter((t) => publicTypeIds.includes(t))
+            : readableIds
+      const typeIds = [...new Set(requested)].filter((t) => readable.has(t))
 
-      // No publicly-readable type in scope → return empty. This guard is REQUIRED: the engine treats
-      // an empty/omitted typeIds as "no type filter = ALL types", so calling it here would leak
-      // exactly the internal types the allowlist just excluded.
+      // REQUIRED: the engine treats an empty typeIds as "all types", which would leak exactly the
+      // types the allowlist just excluded.
       if (typeIds.length === 0) {
         return { results: [], total: 0, query_time_ms: Date.now() - startTime, mode: query.mode }
       }
 
+      // The index holds published rows only; the filter also drops scheduled, expired and denied ones (a deny on
+      // the caller or any held role wins), inside the query, so pages have no gaps and `total` counts only what
+      // the caller can see.
       const { hits, total } = await engine.search({
         query: query.query,
         tenantId: this.tenantId,
         typeIds,
+        filter: {
+          join: 'JOIN documents d ON d.id = fts.document_id',
+          ...visibleRowSql(await access.principals(), this.tenantId, Math.floor(Date.now() / 1000)),
+        },
         // Server-authoritative: the public endpoint returns published documents only. Never derived
         // from client-supplied `filters.status` — that previously let `status:['draft']` drop the
         // published gate and expose every draft in the tenant.

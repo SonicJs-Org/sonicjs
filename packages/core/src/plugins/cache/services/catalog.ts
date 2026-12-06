@@ -5,8 +5,8 @@
  */
 
 interface KVLike {
-  list(opts: { prefix: string }): Promise<{ keys: { name: string }[] }>
-  get(key: string, type: 'json'): Promise<unknown>
+  list(opts: { prefix: string; cursor?: string }): Promise<{ keys: { name: string }[]; list_complete?: boolean; cursor?: string }>
+  get(keys: string[], type: 'json'): Promise<Map<string, unknown>>
   put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>
   delete(key: string): Promise<void>
 }
@@ -18,6 +18,10 @@ interface CtxLike {
 const MAX_CATALOG_SIZE = 500
 const KV_TTL = 2_592_000 // 30 days
 const KV_THROTTLE_MS = 30_000 // write at most once per 30s per key
+const KV_PREFIX = '_catalog:'
+// A Worker invocation gets 1000 KV operations; a bulk get of up to 100 keys counts as one.
+const KV_OP_BUDGET = 900
+const KV_BULK_GET = 100
 
 export interface CatalogEntry {
   cacheKey: string
@@ -97,43 +101,82 @@ export function scheduleKvWrite(cacheKey: string, getCtx: () => CtxLike): void {
   kvThrottle.set(cacheKey, now)
   const kv = globalKv
   getCtx().waitUntil(
-    kvSafeKey(cacheKey).then(h => kv.put(`_catalog:${h}`, JSON.stringify(entry), { expirationTtl: KV_TTL }))
+    kvSafeKey(cacheKey).then(h => kv.put(`${KV_PREFIX}${h}`, JSON.stringify(entry), { expirationTtl: KV_TTL }))
   )
 }
 
-/** Load all KV-persisted catalog entries and merge into the in-memory map. */
+function mergeEntry(entry: CatalogEntry | null): void {
+  if (!entry?.cacheKey) return
+  const existing = catalog.get(entry.cacheKey)
+  if (existing) {
+    existing.hits = Math.max(existing.hits, entry.hits)
+    existing.misses = Math.max(existing.misses, entry.misses)
+    existing.staleServes = Math.max(existing.staleServes, entry.staleServes)
+    existing.lastSeen = Math.max(existing.lastSeen, entry.lastSeen)
+    existing.firstSeen = Math.min(existing.firstSeen, entry.firstSeen)
+  } else {
+    catalog.set(entry.cacheKey, entry)
+  }
+}
+
+/** Keep the MAX_CATALOG_SIZE most recently seen entries, as recordCatalogRequest does. */
+function trimCatalog(): void {
+  if (catalog.size <= MAX_CATALOG_SIZE) return
+  const oldestFirst = [...catalog.values()].sort((a, b) => a.lastSeen - b.lastSeen)
+  for (const e of oldestFirst.slice(0, catalog.size - MAX_CATALOG_SIZE)) catalog.delete(e.cacheKey)
+}
+
+/** Load KV-persisted catalog entries, page by page within the KV operation budget, and merge them in. */
 export async function loadKvCatalog(): Promise<void> {
   if (!globalKv) return
+  const kv = globalKv
+  let ops = 0
   try {
-    const list = await globalKv.list({ prefix: '_catalog:' })
-    await Promise.all(list.keys.map(async ({ name }) => {
-      const entry = (await globalKv!.get(name, 'json')) as CatalogEntry | null
-      if (!entry?.cacheKey) return
-      const existing = catalog.get(entry.cacheKey)
-      if (existing) {
-        existing.hits = Math.max(existing.hits, entry.hits)
-        existing.misses = Math.max(existing.misses, entry.misses)
-        existing.staleServes = Math.max(existing.staleServes, entry.staleServes)
-        existing.lastSeen = Math.max(existing.lastSeen, entry.lastSeen)
-        existing.firstSeen = Math.min(existing.firstSeen, entry.firstSeen)
-      } else {
-        catalog.set(entry.cacheKey, entry)
+    let cursor: string | undefined
+    do {
+      const page = await kv.list({ prefix: KV_PREFIX, cursor })
+      ops++
+      const names = page.keys.map(k => k.name)
+      for (let i = 0; i < names.length && ops < KV_OP_BUDGET; i += KV_BULK_GET) {
+        const values = await kv.get(names.slice(i, i + KV_BULK_GET), 'json')
+        ops++
+        for (const value of values.values()) mergeEntry(value as CatalogEntry | null)
       }
-    }))
+      trimCatalog()
+      cursor = page.list_complete ? undefined : page.cursor
+    } while (cursor && ops < KV_OP_BUDGET)
   } catch (err) {
     console.error('[Catalog] KV load error:', err)
   }
 }
 
-/** Delete all KV-persisted catalog entries. */
-export async function clearKvCatalog(): Promise<void> {
-  if (!globalKv) return
+/**
+ * Delete KV-persisted catalog entries. KV has no bulk delete, so one call deletes at most
+ * about KV_OP_BUDGET entries; `remaining` says whether another call is needed.
+ */
+export async function clearKvCatalog(): Promise<{ cleared: number; remaining: boolean }> {
+  if (!globalKv) return { cleared: 0, remaining: false }
+  const kv = globalKv
+  let ops = 0
+  let cleared = 0
   try {
-    const list = await globalKv.list({ prefix: '_catalog:' })
-    await Promise.all(list.keys.map(({ name }) => globalKv!.delete(name)))
+    let cursor: string | undefined
+    do {
+      if (ops >= KV_OP_BUDGET) return { cleared, remaining: true }
+      const page = await kv.list({ prefix: KV_PREFIX, cursor })
+      ops++
+      const batch = page.keys.slice(0, KV_OP_BUDGET - ops).map(k => k.name)
+      await Promise.all(batch.map(name => kv.delete(name)))
+      ops += batch.length
+      cleared += batch.length
+      if (batch.length < page.keys.length) return { cleared, remaining: true }
+      cursor = page.list_complete ? undefined : page.cursor
+    } while (cursor)
   } catch (err) {
     console.error('[Catalog] KV clear error:', err)
+    return { cleared, remaining: true }
   }
+  return { cleared, remaining: false }
 }
 
 export function getCatalog(opts?: {

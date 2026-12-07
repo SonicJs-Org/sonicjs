@@ -659,8 +659,11 @@ app.get('/catalog', async (c: Context) => {
  */
 app.post('/catalog/clear', async (_c: Context) => {
   clearCatalog()
-  await clearKvCatalog()
-  return _c.json({ success: true, message: 'URL catalog cleared', timestamp: new Date().toISOString() })
+  const { cleared, remaining } = await clearKvCatalog()
+  const message = remaining
+    ? `URL catalog partly cleared (${cleared} saved entries). Clear again to remove the rest.`
+    : 'URL catalog cleared'
+  return _c.json({ success: true, message, cleared, remaining, timestamp: new Date().toISOString() })
 })
 
 export default app

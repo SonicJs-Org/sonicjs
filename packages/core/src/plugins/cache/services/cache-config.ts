@@ -156,10 +156,20 @@ export function generateCacheKey(
 ): string {
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
-  if (full.length <= KV_MAX_KEY_LENGTH) return full
+  if (byteLength(full) <= KV_MAX_KEY_LENGTH) return full
   // Identifier exceeds KV key limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
-  return `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
+  // A leading `name:` segment (e.g. the collection) stays readable so `type:name:*` invalidation still matches.
+  const hashed = `h:${hashIdentifier(identifier)}:${v}`
+  const head = /^[^:"{]+:/.exec(identifier)?.[0] ?? ''
+  const withHead = `${namespace}:${type}:${head}${hashed}`
+  return byteLength(withHead) <= KV_MAX_KEY_LENGTH ? withHead : `${namespace}:${type}:${hashed}`
+}
+
+const encoder = new TextEncoder()
+
+function byteLength(s: string): number {
+  return encoder.encode(s).length
 }
 
 /**
@@ -201,6 +211,15 @@ export function hashQueryParams(params: Record<string, any>): string {
   }
 
   return Math.abs(hash).toString(36)
+}
+
+/**
+ * Turn an invalidation pattern (`*` = any run, `?` = one character) into a RegExp. Other characters
+ * match themselves, so a collection name with `.` or `(` neither over-matches nor throws.
+ */
+export function cachePatternToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  return new RegExp('^' + escaped.replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
 }
 
 /**

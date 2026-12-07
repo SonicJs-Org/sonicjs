@@ -938,7 +938,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const collIdByName = new Map<string, string>()
-    collIdByName.set(collection!, record.id)
+    collIdByName.set(record.name, record.id)
 
     // Parse the user filter, re-target to documents scoped to this collection's type + visibility.
     // type_id == the collection name; one row per root via is_published / is_current_draft.
@@ -957,7 +957,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const filter: QueryFilter = QueryFilterBuilder.parseFromQuery(queryParams)
-    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: collection, role })
+    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: record.name, role })
 
     if (!normalizedFilter.limit) {
       normalizedFilter.limit = 50
@@ -978,10 +978,12 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
 
     // Generate cache key
     // Non-privileged authenticated users get per-request ACL filtering — skip cache.
-    const cacheEnabled = c.get('cacheEnabled') && !ccNeedsAcl
+    // Same key as GET /api/:collection, so apply the same per-collection cache config.
+    const ccCollectionCache = (record as any).cache as { enabled?: boolean; ttl?: number } | undefined
+    const cacheEnabled = c.get('cacheEnabled') && ccCollectionCache?.enabled !== false && !ccNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     // Only check cache if plugin is enabled
     if (cacheEnabled) {
@@ -1075,7 +1077,9 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     // Cache the response only if cache plugin is enabled
     if (cacheEnabled) {
-      await cache.set(cacheKey, responseData)
+      const customTtl = typeof ccCollectionCache?.ttl === 'number' ? ccCollectionCache.ttl : undefined
+      await cache.set(cacheKey, responseData, customTtl)
+      if (customTtl) c.header('X-Cache-TTL', customTtl.toString())
     }
 
     return c.json(responseData)
@@ -1150,7 +1154,7 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !collectionCacheDisabled && projFields.length === 0 && !needsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     if (cacheEnabled) {
       // Note: caches.open() Worker Cache removed — it stored acao:* which CF Cache Rule

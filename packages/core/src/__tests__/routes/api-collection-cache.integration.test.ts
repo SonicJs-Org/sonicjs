@@ -143,4 +143,17 @@ describe('GET /api/:collection — per-collection cache TTL', () => {
     expect(first.headers.get('X-Cache-Status')).toBe('MISS')
     expect(second.headers.get('X-Cache-Status')).toBe('MISS')
   })
+
+  // Both list routes share a cache key, so the nested route must apply the same override.
+  it('/api/collections/:collection/content applies the collection TTL and cache.enabled=false', async () => {
+    const first = await app.request('/api/collections/blog-posts/content')
+    expect(first.headers.get('X-Cache-Status')).toBe('MISS')
+    expect(first.headers.get('X-Cache-TTL')).toBe('600')
+    const hit = await app.request('/api/blog-posts')
+    expect(hit.headers.get('X-Cache-Status')).toBe('HIT')
+    expect(Number(hit.headers.get('X-Cache-TTL'))).toBeGreaterThan(300)
+
+    await app.request('/api/collections/no-cache-things/content')
+    expect((await app.request('/api/collections/no-cache-things/content')).headers.get('X-Cache-Status')).toBe('MISS')
+  })
 })

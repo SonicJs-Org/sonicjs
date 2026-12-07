@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures'
-import type { Browser, Page } from './fixtures'
+import type { APIRequestContext, Page } from './fixtures'
 import { loginAsAdmin, isFeatureAvailable, TEST_ORIGIN } from './utils/test-helpers'
 import { ensurePluginActive } from './fixtures/plugin-fixtures'
 
@@ -23,17 +23,17 @@ test.describe('API list cache is cleared by writes @plugins @api', () => {
     for (const id of created.splice(0)) await page.request.delete(`/api/content/${id}`)
   })
 
-  async function anonList(browser: Browser, url: string) {
-    const ctx = await browser.newContext({ baseURL: TEST_ORIGIN })
-    const res = await ctx.request.get(url)
+  async function read(anon: APIRequestContext, url: string) {
+    const res = await anon.get(url)
     expect(res.status()).toBe(200)
-    const out = { cache: res.headers()['x-cache-status'], body: await res.json() }
-    await ctx.close()
-    return out
+    return { cache: res.headers()['x-cache-status'], body: await res.json() }
   }
 
-  async function createFaq(page: Page, question: string) {
-    const res = await page.request.post('/api/content', {
+  // Sent on the anonymous connection, with the admin session cookie on this request only.
+  async function createFaq(anon: APIRequestContext, page: Page, question: string) {
+    const cookie = (await page.context().cookies(TEST_ORIGIN)).map(c => `${c.name}=${c.value}`).join('; ')
+    const res = await anon.post('/api/content', {
+      headers: { cookie },
       data: {
         collectionId: 'faq',
         title: question,
@@ -43,8 +43,7 @@ test.describe('API list cache is cleared by writes @plugins @api', () => {
       },
     })
     expect(res.status()).toBe(201)
-    const body = await res.json()
-    created.push(body.data.id)
+    created.push((await res.json()).data.id)
   }
 
   const listed = (body: any, title: string) => body.data.some((d: any) => d.title === title)
@@ -57,15 +56,20 @@ test.describe('API list cache is cleared by writes @plugins @api', () => {
     ],
   ] as const) {
     test(`a new published item appears in a cached list ${label}`, async ({ page, browser }) => {
-      await anonList(browser, url)
-      expect((await anonList(browser, url)).cache).toBe('HIT')
+      // Reads and the write share one connection so they usually reach the same isolate: a write
+      // can't clear another isolate's memory copy, so poll as the 97 cache-invalidation spec does.
+      const ctx = await browser.newContext({ baseURL: TEST_ORIGIN })
+      const anon = ctx.request
+      try {
+        await expect.poll(async () => (await read(anon, url)).cache, { timeout: 15000 }).toBe('HIT')
 
-      const question = `List cache ${label} ${Date.now()}`
-      await createFaq(page, question)
+        const question = `List cache ${label} ${Date.now()}`
+        await createFaq(anon, page, question)
 
-      const after = await anonList(browser, url)
-      expect(after.cache).toBe('MISS')
-      expect(listed(after.body, question)).toBe(true)
+        await expect.poll(async () => listed((await read(anon, url)).body, question), { timeout: 20000 }).toBe(true)
+      } finally {
+        await ctx.close()
+      }
     })
   }
 })

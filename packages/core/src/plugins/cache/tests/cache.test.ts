@@ -667,7 +667,7 @@ describe('CacheService - KV Operations', () => {
       .mockResolvedValueOnce({ keys: [{ name: 'kv-test:post:2' }], list_complete: true })
 
     expect(await cache.invalidate('kv-test:post:*')).toBe(2)
-    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: 'page-2' })
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:post:', cursor: 'page-2' })
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
   })
 
@@ -682,10 +682,20 @@ describe('CacheService - KV Operations', () => {
 
     const count = await cache.invalidate('kv-test:post:*')
 
-    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:' })
+    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:post:' })
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:1')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
     expect(count).toBeGreaterThanOrEqual(2)
+  })
+
+  it('lists from the namespace when the pattern starts with a wildcard or another namespace', async () => {
+    mockKv.list.mockResolvedValue({ keys: [{ name: 'kv-test:post:1' }], list_complete: true })
+
+    await cache.invalidate('*')
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: undefined })
+    await cache.invalidate('other:post:*')
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: undefined })
+    expect(mockKv.delete).toHaveBeenCalledTimes(1)
   })
 
   it('should handle KV invalidation errors gracefully', async () => {

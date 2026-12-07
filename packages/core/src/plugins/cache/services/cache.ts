@@ -426,8 +426,12 @@ export class CacheService {
           '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
         )
 
-        // List all keys with the namespace prefix; KV returns at most 1000 per page.
-        const prefix = this.config.namespace + ':'
+        // List only keys starting with the pattern's text before its first wildcard (never less
+        // than the namespace), so a write doesn't page through the whole namespace.
+        const namespacePrefix = this.config.namespace + ':'
+        const wildcard = pattern.search(/[*?]/)
+        const literal = wildcard === -1 ? pattern : pattern.slice(0, wildcard)
+        const prefix = literal.startsWith(namespacePrefix) ? literal : namespacePrefix
         const deleted = new Set<string>()
         let cursor: string | undefined
         try {

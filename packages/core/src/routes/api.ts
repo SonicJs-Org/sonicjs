@@ -978,7 +978,9 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
 
     // Generate cache key
     // Non-privileged authenticated users get per-request ACL filtering — skip cache.
-    const cacheEnabled = c.get('cacheEnabled') && !ccNeedsAcl
+    // Same key as GET /api/:collection, so apply the same per-collection cache config.
+    const ccCollectionCache = (record as any).cache as { enabled?: boolean; ttl?: number } | undefined
+    const cacheEnabled = c.get('cacheEnabled') && ccCollectionCache?.enabled !== false && !ccNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
     const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
@@ -1075,7 +1077,9 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
 
     // Cache the response only if cache plugin is enabled
     if (cacheEnabled) {
-      await cache.set(cacheKey, responseData)
+      const customTtl = typeof ccCollectionCache?.ttl === 'number' ? ccCollectionCache.ttl : undefined
+      await cache.set(cacheKey, responseData, customTtl)
+      if (customTtl) c.header('X-Cache-TTL', customTtl.toString())
     }
 
     return c.json(responseData)

@@ -67,6 +67,11 @@ describe('CacheConfig', () => {
     expect(key).toMatch(/^api:collection-content-filtered:h:[0-9a-f]{14}:v1$/)
   })
 
+  it('keeps a dotted collection name in front of the hash', () => {
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog.post:${'x'.repeat(600)}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog\.post:h:[0-9a-f]{14}:v1$/)
+  })
+
   it('measures the KV limit in bytes, not characters', () => {
     const identifier = `blog_post:${'é'.repeat(300)}`
     const full = `api:collection-content-filtered:${identifier}:v1`
@@ -1092,6 +1097,44 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
 
     expect(store.has(keep)).toBe(true)
+  })
+
+  it('still deletes recently written keys when a later list() page fails', async () => {
+    const { kv, store } = laggingKv()
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    ;(kv.list as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({ keys: [], list_complete: false, cursor: 'page-2' })
+      .mockRejectedValueOnce(new Error('kv list down'))
+    const cache = new CacheService(config, kv)
+
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    await cache.set(key, { data: ['old'] })
+    await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+    expect(store.has(key)).toBe(false)
+    errSpy.mockRestore()
+  })
+
+  it('keeps write markers that age out while a long listing runs', async () => {
+    vi.useFakeTimers()
+    try {
+      const { kv, store } = laggingKv()
+      // The listing takes 30s and never shows the key.
+      ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        vi.setSystemTime(Date.now() + 30_000)
+        return { keys: [], list_complete: true }
+      })
+      const cache = new CacheService(config, kv)
+
+      const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+      await cache.set(key, { data: ['old'] })
+      vi.setSystemTime(Date.now() + 80_000)
+      await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+      expect(store.has(key)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('deletes from KV (not just untracks) keys evicted by the recentKvWrites cap', async () => {

@@ -161,7 +161,7 @@ export function generateCacheKey(
   // Short keys are unchanged so existing KV entries are not invalidated.
   // A leading `name:` segment (e.g. the collection) stays readable so `type:name:*` invalidation still matches.
   const hashed = `h:${hashIdentifier(identifier)}:${v}`
-  const head = /^[\w-]+:/.exec(identifier)?.[0] ?? ''
+  const head = /^[^:"{]+:/.exec(identifier)?.[0] ?? ''
   const withHead = `${namespace}:${type}:${head}${hashed}`
   return byteLength(withHead) <= KV_MAX_KEY_LENGTH ? withHead : `${namespace}:${type}:${hashed}`
 }

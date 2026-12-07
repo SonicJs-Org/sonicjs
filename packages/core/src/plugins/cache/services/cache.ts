@@ -430,24 +430,29 @@ export class CacheService {
         const prefix = this.config.namespace + ':'
         const deleted = new Set<string>()
         let cursor: string | undefined
-        do {
-          const list = await this.kvNamespace.list({ prefix, cursor })
-          for (const key of list.keys) {
-            if (regex.test(key.name)) {
-              const writtenAt = this.recentKvWrites.get(key.name)
-              await this.kvNamespace.delete(key.name)
-              this.forgetKvWrite(key.name, writtenAt)
-              deleted.add(key.name)
-              count++
+        try {
+          do {
+            const list = await this.kvNamespace.list({ prefix, cursor })
+            for (const key of list.keys) {
+              if (regex.test(key.name)) {
+                const writtenAt = this.recentKvWrites.get(key.name)
+                await this.kvNamespace.delete(key.name)
+                this.forgetKvWrite(key.name, writtenAt)
+                deleted.add(key.name)
+                count++
+              }
             }
-          }
-          cursor = list.list_complete ? undefined : list.cursor
-        } while (cursor)
+            cursor = list.list_complete ? undefined : list.cursor
+          } while (cursor)
+        } catch (error) {
+          // Still run the recent-write pass below; it does not depend on the listing.
+          console.error('KV cache invalidation error:', error)
+        }
 
         // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
         // that the listing did not show. Without this, invalidating right after a cache fill
         // (read list -> write item -> read list) leaves the stale entry in KV for the whole TTL.
-        await this.pruneRecentKvWrites()
+        // Prune afterwards: a long listing can outlast KV_LIST_LAG_MS for keys it never showed.
         for (const [key, writtenAt] of [...this.recentKvWrites]) {
           if (!deleted.has(key) && regex.test(key)) {
             await this.kvNamespace.delete(key)
@@ -455,6 +460,7 @@ export class CacheService {
             count++
           }
         }
+        await this.pruneRecentKvWrites()
       } catch (error) {
         console.error('KV cache invalidation error:', error)
       }

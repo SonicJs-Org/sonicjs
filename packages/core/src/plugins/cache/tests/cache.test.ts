@@ -340,6 +340,17 @@ describe('CacheService - Pattern Invalidation', () => {
     cache = createCacheService(CACHE_CONFIGS.content!)
   })
 
+  it('treats characters other than * and ? in a pattern literally', async () => {
+    await cache.set('content:a.b:1', 'dotted')
+    await cache.set('content:axb:1', 'other')
+    await cache.set('content:c(d:1', 'paren')
+
+    expect(await cache.invalidate('content:a.b:*')).toBe(1)
+    expect(await cache.get('content:axb:1')).toBe('other')
+    expect(await cache.invalidate('content:c(d:*')).toBe(1)
+    expect(await cache.get('content:c(d:1')).toBeNull()
+  })
+
   it('should invalidate entries matching pattern', async () => {
     await cache.set('content:post:1', 'value1')
     await cache.set('content:post:2', 'value2')
@@ -696,6 +707,23 @@ describe('CacheService - KV Operations', () => {
     await cache.invalidate('other:post:*')
     expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: undefined })
     expect(mockKv.delete).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops listing at its KV operation budget and still deletes keys it wrote recently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await cache.set('kv-test:post:fresh', { data: 1 })
+    // Endless pages of matching keys, as with thousands of cached query variants.
+    let page = 0
+    mockKv.list.mockImplementation(async () => {
+      page++
+      return { keys: Array.from({ length: 50 }, (_, i) => ({ name: `kv-test:post:${page}-${i}` })), list_complete: false, cursor: String(page) }
+    })
+
+    await cache.invalidate('kv-test:post:*')
+    expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:fresh')
+    expect(mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length).toBeLessThanOrEqual(201)
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
   })
 
   it('should handle KV invalidation errors gracefully', async () => {

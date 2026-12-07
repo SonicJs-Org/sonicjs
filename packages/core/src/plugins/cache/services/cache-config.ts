@@ -214,6 +214,15 @@ export function hashQueryParams(params: Record<string, any>): string {
 }
 
 /**
+ * Turn an invalidation pattern (`*` = any run, `?` = one character) into a RegExp. Other characters
+ * match themselves, so a collection name with `.` or `(` neither over-matches nor throws.
+ */
+export function cachePatternToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  return new RegExp('^' + escaped.replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+}
+
+/**
  * Create a pattern for cache invalidation
  */
 export function createCachePattern(

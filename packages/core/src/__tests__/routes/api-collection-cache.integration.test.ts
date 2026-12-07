@@ -24,6 +24,7 @@ function buildApp(db: any) {
   app.use('*', async (c, next) => {
     ;(c as any).env = { DB: db }
     c.set('startTime', Date.now())
+    if (c.req.header('x-test-role')) c.set('user', { userId: 'u1', email: 'u1@example.com', role: c.req.header('x-test-role') })
     await next()
   })
   app.route('/api', apiRoutes)
@@ -142,6 +143,33 @@ describe('GET /api/:collection — per-collection cache TTL', () => {
     const second = await app.request('/api/no-cache-things')
     expect(first.headers.get('X-Cache-Status')).toBe('MISS')
     expect(second.headers.get('X-Cache-Status')).toBe('MISS')
+  })
+
+  it('creating an item through POST /api/:collection clears both cached lists', async () => {
+    const { DocumentTypeRegistry } = await import('../../services/document-type-registry')
+    await new DocumentTypeRegistry(db).register({
+      id: 'blog_post', name: 'blog_post', displayName: 'Blog Post', description: '', source: 'system',
+      schema: { type: 'object' }, queryableFields: [],
+      settings: { baseGrants: { public: ['read'], admin: ['read', 'create', 'update', 'delete', 'publish', 'manage'] } },
+    })
+    const long = `/api/collections/blog-posts/content?where[title][not_equals]=${'z'.repeat(300)}`
+    for (const url of ['/api/blog-posts', long]) {
+      await app.request(url)
+      expect((await app.request(url)).headers.get('X-Cache-Status')).toBe('HIT')
+    }
+
+    const created = await app.request('/api/blog-posts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'admin' },
+      body: JSON.stringify({ title: 'Post Three', status: 'published' }),
+    })
+    expect(created.status).toBe(201)
+
+    for (const url of ['/api/blog-posts', long]) {
+      const res = await app.request(url)
+      expect(res.headers.get('X-Cache-Status')).toBe('MISS')
+      expect((await res.json()).data.map((d: any) => d.title)).toContain('Post Three')
+    }
   })
 
   // Both list routes share a cache key, so the nested route must apply the same override.

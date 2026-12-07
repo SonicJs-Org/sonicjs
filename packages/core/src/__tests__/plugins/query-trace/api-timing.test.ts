@@ -16,6 +16,7 @@ import {
   apiTimingLogLine,
   isApiServerTimingEnabled,
   isApiTimingRequest,
+  isCredentialedRequest,
   redactApiPath,
   markIsolateRequest,
   resetIsolateStatsForTests,
@@ -142,6 +143,27 @@ describe('API Server-Timing (API_SERVER_TIMING)', () => {
     expect(isApiTimingRequest('GET', '/admin/api/x')).toBe(false)
   })
 
+  it('HEAD /api gets timing headers through the real middleware path', async () => {
+    const res = await mkApp().request('/api/employees', { method: 'HEAD' }, env())
+    expect(res.status).toBe(200)
+    expect(res.headers.get('server-timing')).toContain('isolate;desc="cold"')
+    expect(res.headers.get('timing-allow-origin')).toBe('*')
+  })
+
+  it.each([
+    ['cookie', 'sonicjs_session=abc'],
+    ['authorization', 'Bearer t0k'],
+    ['x-api-key', 'k3y'],
+  ])('credentialed GET (%s) is traced and logged but gets no timing headers', async (name, value) => {
+    const res = await mkApp().request('/api/employees', { headers: { [name]: value } }, env())
+    expect(res.status).toBe(200)
+    expect(res.headers.get('server-timing')).toBeNull()
+    expect(res.headers.get('timing-allow-origin')).toBeNull()
+    expect(log).toHaveBeenCalledTimes(1)
+    expect(String(log.mock.calls[0][0])).toMatch(/^\[api-timing\] COLD GET \/api\/employees /)
+    expect(isCredentialedRequest(() => undefined)).toBe(false)
+  })
+
   it('stamps the producing cf-ray so an edge-cache replay is detectable; ignores malformed rays', async () => {
     const app = mkApp()
     const ok = await app.request('/api/employees', { headers: { 'cf-ray': 'a643bfc94c9f4b0a-MIA' } }, env())
@@ -225,6 +247,12 @@ describe('api-timing pure helpers', () => {
     expect(redactApiPath('/api/employees')).toBe('/api/employees')
     expect(redactApiPath('/api/employees/emp-1')).toBe('/api/employees/:param')
     expect(redactApiPath('/api/users/jane@example.com/sessions')).toBe('/api/users/:param/:param')
+    // The resource segment itself is user-controlled on unmatched routes.
+    expect(redactApiPath('/api/jane@example.com')).toBe('/api/:param')
+    expect(redactApiPath('/api/550e8400-e29b-41d4-a716-446655440000')).toBe('/api/:param')
+    expect(redactApiPath('/api/a%40b')).toBe('/api/:param')
+    expect(redactApiPath('/api/content-types')).toBe('/api/content-types')
+    expect(redactApiPath('/api/')).toBe('/api/')
     const t = new RequestTrace('GET', '/api/users/jane@example.com', 100, false)
     t.record({ kind: 'kv', op: 'get', label: 'user:<key>', fingerprint: 'f', tables: [], params: [], cache: null,
       startMs: 0, durationMs: 5, error: "KV GET failed for key 'user:jane@example.com' (token=abc123)" })

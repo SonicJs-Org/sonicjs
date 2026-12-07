@@ -10,6 +10,7 @@ import {
   apiTimingLogLine,
   isApiServerTimingEnabled,
   isApiTimingRequest,
+  isCredentialedRequest,
   markIsolateRequest,
   shouldLogApiTiming,
   summarizeApiTrace,
@@ -34,10 +35,16 @@ async function traceApiRequest(c: Context, next: Next, isolate: IsolateInfo): Pr
   }
 
   const summary = summarizeApiTrace(trace, isolate, trace.now(), c.req.header('cf-ray') ?? undefined)
+  if (shouldLogApiTiming(summary)) console.log(apiTimingLogLine(trace, summary))
+  // Credentialed callers (cookie / Authorization / X-API-Key) are still traced and logged, but get
+  // no timing headers: those responses can be per-user, and `Timing-Allow-Origin: *` is only
+  // justified for anonymous public reads.
+  if (isCredentialedRequest((name) => c.req.header(name))) return
+
   const timing = apiServerTimingValue(summary)
   try {
     c.res.headers.set('Server-Timing', timing)
-    // Public, uncredentialed reads only (see isApiTimingRequest) — lets cross-origin pages read it
+    // Anonymous public reads only (see isApiTimingRequest + isCredentialedRequest) — lets cross-origin pages read it
     // via PerformanceResourceTiming.serverTiming / DevTools.
     c.res.headers.set('Timing-Allow-Origin', '*')
   } catch {
@@ -49,7 +56,6 @@ async function traceApiRequest(c: Context, next: Next, isolate: IsolateInfo): Pr
     c.res = undefined as any // Hono's setter re-copies old headers; clear first (same as the panel path)
     c.res = new Response(res.body, { status: res.status, statusText: res.statusText, headers })
   }
-  if (shouldLogApiTiming(summary)) console.log(apiTimingLogLine(trace, summary))
 }
 
 /**

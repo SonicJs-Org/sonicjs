@@ -6,9 +6,10 @@
  * would add a D1 round trip to every cold isolate — the exact latency this exists to measure.
  * When the var is unset the only per-request cost is one string comparison.
  *
- * Scope: public GET/HEAD `/api/*` only. Those responses use the fixed `*` CORS origin and are never
- * credentialed, so `Timing-Allow-Origin: *` exposes nothing a cross-origin caller couldn't already
- * read — and writes / authenticated routes never get timing headers.
+ * Scope: GET/HEAD `/api/*` are traced. Timing response headers go only to anonymous requests (no
+ * cookie, Authorization or X-API-Key), which use the fixed `*` CORS origin, so
+ * `Timing-Allow-Origin: *` exposes nothing a cross-origin caller couldn't already read. Credentialed
+ * reads are traced and logged server-side only; writes are never traced.
  *
  * Output:
  *  - `Server-Timing` header with aggregates only (no SQL, no keys): isolate cold/warm, total,
@@ -191,7 +192,27 @@ export function apiServerTimingValue(s: ApiTimingSummary): string {
  */
 export function redactApiPath(path: string): string {
   const parts = path.split('/')
-  return parts.map((seg, i) => (i <= 2 || seg === '' ? seg : ':param')).join('/')
+  return parts
+    .map((seg, i) => {
+      if (i <= 1 || seg === '') return seg
+      // Keep only route-name-shaped resource segments (`employees`, `media`, `content-types`);
+      // anything else (emails, ids, tokens, encoded input) is user-supplied and never logged.
+      if (i === 2 && RESOURCE_SEGMENT.test(seg)) return seg
+      return ':param'
+    })
+    .join('/')
+}
+
+/** A static route name: letters plus `-`/`_`, no digits, dots, `@` or `%`, at most 48 chars. */
+const RESOURCE_SEGMENT = /^[a-z][a-z_-]{0,47}$/i
+
+/**
+ * True when the request carries caller credentials (session cookie, bearer token or API key).
+ * Such requests are still traced and logged server-side, but never get timing response headers:
+ * the response may be per-user, and `Timing-Allow-Origin: *` is only justified for anonymous reads.
+ */
+export function isCredentialedRequest(header: (name: string) => string | undefined | null): boolean {
+  return Boolean(header('cookie') || header('authorization') || header('x-api-key'))
 }
 
 /**

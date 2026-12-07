@@ -166,9 +166,14 @@ export async function clearKvCatalog(): Promise<{ cleared: number; remaining: bo
       const page = await kv.list({ prefix: KV_PREFIX, cursor })
       ops++
       const batch = page.keys.slice(0, KV_OP_BUDGET - ops).map(k => k.name)
-      await Promise.all(batch.map(name => kv.delete(name)))
+      const results = await Promise.allSettled(batch.map(name => kv.delete(name)))
       ops += batch.length
-      cleared += batch.length
+      const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      cleared += batch.length - failed.length
+      if (failed[0]) {
+        console.error('[Catalog] KV clear error:', failed[0].reason)
+        return { cleared, remaining: true }
+      }
       if (batch.length < page.keys.length) return { cleared, remaining: true }
       cursor = page.list_complete ? undefined : page.cursor
     } while (cursor)

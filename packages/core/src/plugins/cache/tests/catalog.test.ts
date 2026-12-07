@@ -74,4 +74,18 @@ describe('URL catalog KV persistence', () => {
     expect(kvOps(kv)).toBeLessThanOrEqual(900)
     expect(kv.store.size).toBe(2500 - first.cleared)
   })
+
+  it('counts the deletes that succeed when another delete fails', async () => {
+    const kv = mockKv(10)
+    kv.delete.mockImplementation(async (k: string) => {
+      if (k.endsWith('03')) throw new Error('kv delete failed')
+      kv.store.delete(k)
+    })
+    setGlobalCatalogKv(kv)
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    expect(await clearKvCatalog()).toEqual({ cleared: 9, remaining: true })
+    expect(kv.store.size).toBe(1)
+    errSpy.mockRestore()
+  })
 })

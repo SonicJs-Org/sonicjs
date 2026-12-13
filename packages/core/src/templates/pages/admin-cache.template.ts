@@ -8,6 +8,7 @@
 import { renderAdminLayoutCatalyst, AdminLayoutCatalystData } from '../layouts/admin-layout-catalyst.template'
 import { renderConfirmationDialog, getConfirmationDialogScript } from '../components/confirmation-dialog.template'
 import type { CatalogEntry } from '../../plugins/cache/services/catalog'
+import { escapeHtml } from '../../utils/sanitize'
 
 export type { CatalogEntry }
 
@@ -273,7 +274,7 @@ export function renderCacheDashboard(data: CacheDashboardData): string {
           const response = await fetch('/admin/cache/catalog/clear', { method: 'POST' })
           const result = await response.json()
           if (result.success) {
-            alert('URL catalog cleared')
+            alert(result.message)
             window.location.reload()
           } else {
             alert('Error: ' + result.error)
@@ -469,13 +470,13 @@ function renderUrlCatalogTab(catalog: CacheDashboardData['catalog']): string {
     const pathDisplay = entry.queryString ? `${entry.path}?${entry.queryString}` : entry.path
     const truncatedPath = pathDisplay.length > 80 ? pathDisplay.slice(0, 77) + '…' : pathDisplay
     const collBadge = entry.collection
-      ? `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium bg-sky-50 dark:bg-sky-500/10 text-sky-700 dark:text-sky-400 ring-1 ring-inset ring-sky-600/20">${entry.collection}</span>`
+      ? `<span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium bg-sky-50 dark:bg-sky-500/10 text-sky-700 dark:text-sky-400 ring-1 ring-inset ring-sky-600/20">${escapeHtml(entry.collection)}</span>`
       : `<span class="text-xs text-zinc-400 dark:text-zinc-600">—</span>`
     const timeAgo = formatTimeAgo(entry.lastSeen)
     return `
       <tr class="hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
         <td class="px-4 py-3 max-w-xs">
-          <code class="text-xs text-zinc-700 dark:text-zinc-300 break-all" title="${pathDisplay}">${truncatedPath}</code>
+          <code class="text-xs text-zinc-700 dark:text-zinc-300 break-all" title="${escapeHtml(pathDisplay)}">${escapeHtml(truncatedPath)}</code>
         </td>
         <td class="px-4 py-3 whitespace-nowrap">${collBadge}</td>
         <td class="px-4 py-3 whitespace-nowrap text-sm text-zinc-900 dark:text-zinc-100 text-right">${totalReqs.toLocaleString()}</td>

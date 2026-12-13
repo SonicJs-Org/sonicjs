@@ -1007,7 +1007,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
           }, executionStart)
         }
 
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json(dataWithMeta)
       }
@@ -1017,12 +1017,12 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
       if (swrData) {
         c.header('X-Cache-Status', 'STALE')
         c.header('X-Cache-Source', 'swr')
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...(swrData as any), meta: addTimingMeta(c, { ...(swrData as any).meta, cache: { hit: true, source: 'swr', stale: true } }, executionStart) })
       }
 
-      recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
+      recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
     }
 
@@ -1162,7 +1162,7 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
         c.header('X-Cache-Status', 'HIT')
         c.header('X-Cache-Source', cacheResult.source)
         if (cacheResult.ttl) c.header('X-Cache-TTL', Math.floor(cacheResult.ttl).toString())
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...cacheResult.data, meta: addTimingMeta(c, { ...cacheResult.data.meta, cache: { hit: true, source: cacheResult.source, ttl: cacheResult.ttl ? Math.floor(cacheResult.ttl) : undefined } }, executionStart) })
       }
@@ -1172,12 +1172,12 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
       if (swrData) {
         c.header('X-Cache-Status', 'STALE')
         c.header('X-Cache-Source', 'swr')
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...(swrData as any), meta: addTimingMeta(c, { ...(swrData as any).meta, cache: { hit: true, source: 'swr', stale: true } }, executionStart) })
       }
 
-      recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
+      recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
     }
 

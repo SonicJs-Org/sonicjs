@@ -8,6 +8,12 @@ describe('blocks utils', () => {
     expect(getBlocksFieldConfig({ items: {} })).toBeNull()
   })
 
+  it('rejects array-shaped field options, items, and blocks configurations', () => {
+    expect(getBlocksFieldConfig([])).toBeNull()
+    expect(getBlocksFieldConfig({ items: [] })).toBeNull()
+    expect(getBlocksFieldConfig({ items: { blocks: [] } })).toBeNull()
+  })
+
   it('returns blocks config with default discriminator', () => {
     const config = getBlocksFieldConfig({
       items: {
@@ -61,6 +67,45 @@ describe('blocks utils', () => {
 
     expect(parsed.errors).toEqual([])
     expect(parsed.value[0].blockId).toBe(existingId)
+  })
+
+  it('rejects non-object and array block entries', () => {
+    const config = {
+      blocks: {
+        text: { properties: { heading: { type: 'string' } } }
+      },
+      discriminator: 'blockType'
+    }
+
+    const parsed = parseBlocksValue([null, 'text', 42, ['text', 'Hello']], config)
+
+    expect(parsed.value).toEqual([])
+    expect(parsed.errors).toEqual([
+      'Block #1 must be an object',
+      'Block #2 must be an object',
+      'Block #3 must be an object',
+      'Block #4 must be an object'
+    ])
+  })
+
+  it('does not flatten array data when parsing a legacy-shaped block', () => {
+    const config = {
+      blocks: {
+        hero: { properties: { heading: { type: 'string' } } }
+      },
+      discriminator: 'blockType'
+    }
+
+    const parsed = parseBlocksValue([
+      { blockType: 'hero', data: ['heading', 'Hello'] }
+    ], config)
+
+    expect(parsed.errors).toEqual([])
+    expect(parsed.value).toHaveLength(1)
+    expect(parsed.value[0].blockType).toBe('hero')
+    expect(parsed.value[0].data).toEqual(['heading', 'Hello'])
+    expect(parsed.value[0]).not.toHaveProperty('0')
+    expect(parsed.value[0].blockId).toMatch(/^blk_[0-9a-f]{12}$/)
   })
 
   it('converts legacy blockType/data shape and assigns blockId', () => {

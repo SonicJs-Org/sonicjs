@@ -504,7 +504,8 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
       return cors({ 
         origin: '*', 
         maxAge: 86400,
-        exposeHeaders: ['X-Cache-Status', 'X-Cache-Source', 'X-Cache-TTL', 'X-Response-Time'],
+        // Server-Timing is only present when API_SERVER_TIMING="true" (cold-start diagnostics).
+        exposeHeaders: ['X-Cache-Status', 'X-Cache-Source', 'X-Cache-TTL', 'X-Response-Time', 'Server-Timing'],
       })(c, next)
     }
 

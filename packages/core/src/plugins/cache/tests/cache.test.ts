@@ -47,6 +47,19 @@ describe('CacheConfig', () => {
     expect(key).toBe('content:post:123:v1')
   })
 
+  it('should hash cache key when UTF-8 byte length exceeds 512 bytes', () => {
+    const longAscii = 'a'.repeat(520)
+    const asciiKey = generateCacheKey('api', 'content-filtered', longAscii, 'v1')
+    expect(new TextEncoder().encode(asciiKey).length).toBeLessThanOrEqual(512)
+    expect(asciiKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+
+    // 200 CJK characters = 200 UTF-16 code units (<= 512) but 600 UTF-8 bytes (> 512)
+    const multiByte = '漢'.repeat(200)
+    const multiByteKey = generateCacheKey('api', 'content-filtered', multiByte, 'v1')
+    expect(new TextEncoder().encode(multiByteKey).length).toBeLessThanOrEqual(512)
+    expect(multiByteKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)

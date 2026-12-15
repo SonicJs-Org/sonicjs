@@ -148,6 +148,8 @@ function hashIdentifier(str: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0')
 }
 
+const utf8Encoder = new TextEncoder()
+
 export function generateCacheKey(
   namespace: string,
   type: string,
@@ -156,8 +158,8 @@ export function generateCacheKey(
 ): string {
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
-  if (full.length <= KV_MAX_KEY_LENGTH) return full
-  // Identifier exceeds KV key limit — hash it to a 14-hex-char digest.
+  if (utf8Encoder.encode(full).length <= KV_MAX_KEY_LENGTH) return full
+  // Identifier exceeds KV 512-byte UTF-8 key limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
   return `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
 }

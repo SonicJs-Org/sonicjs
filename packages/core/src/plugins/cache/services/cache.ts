@@ -426,8 +426,12 @@ export class CacheService {
           '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
         )
 
-        // List all keys with the namespace prefix (paginating past 1000-key KV pages)
-        const prefix = this.config.namespace + ':'
+        // Use the pattern's literal prefix before the first wildcard when it stays
+        // within this namespace, so scoped invalidations don't scan unrelated keys.
+        const nsPrefix = this.config.namespace + ':'
+        const wildcardIdx = pattern.search(/[*?]/)
+        const literalPrefix = wildcardIdx === -1 ? pattern : pattern.slice(0, wildcardIdx)
+        const prefix = literalPrefix.startsWith(nsPrefix) ? literalPrefix : nsPrefix
         const deleted = new Set<string>()
         let cursor: string | undefined
         do {

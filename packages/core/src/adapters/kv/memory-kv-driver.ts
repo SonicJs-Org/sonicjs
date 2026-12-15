@@ -166,7 +166,8 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
   }
 
   async function list(options: KVListOptions = {}): Promise<KVListResult> {
-    const { prefix = '', limit = 1000 } = options
+    const { prefix = '', limit = 1000, cursor } = options
+    const offset = cursor ? Math.max(0, Number.parseInt(cursor, 10) || 0) : 0
     const now = Date.now()
     const keys: Array<{ name: string; expiration?: number }> = []
 
@@ -183,10 +184,13 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
       }
     }
 
-    const sliced = keys.slice(0, limit)
+    const sliced = keys.slice(offset, offset + limit)
+    const nextOffset = offset + sliced.length
+    const list_complete = nextOffset >= keys.length
     return {
       keys: sliced,
-      list_complete: sliced.length === keys.length,
+      list_complete,
+      ...(list_complete ? {} : { cursor: String(nextOffset) }),
     }
   }
 

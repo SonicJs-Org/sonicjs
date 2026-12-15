@@ -623,7 +623,7 @@ describe('CacheService - KV Operations', () => {
 
     const count = await cache.invalidate('kv-test:post:*')
 
-    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:' })
+    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:post:' })
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:1')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
     expect(count).toBeGreaterThanOrEqual(2)

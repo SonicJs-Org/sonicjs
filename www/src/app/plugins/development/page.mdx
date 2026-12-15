@@ -151,17 +151,26 @@ export const myPlugin = definePlugin({
 
 ### Step 3: Register the Plugin
 
-In `src/index.ts`, import your plugin and add it to `plugins.register`:
+In the generated `src/index.ts`, import your plugin and append it to the existing `plugins.register` array. Keep the rest of the file (collection registration, the default export) as it is:
 
 ```typescript
-import { createSonicJSApp } from '@sonicjs-cms/core'
-import { myPlugin } from './plugins/my-plugin'
+import { createSonicJSApp, registerCollections } from '@sonicjs-cms/core'
+import type { SonicJSConfig } from '@sonicjs-cms/core'
+import { examplePlugin } from './plugins/example'
+import { myPlugin } from './plugins/my-plugin' // add this import
 
-export default createSonicJSApp({
+// ...your existing registerCollections([...]) call stays as-is
+
+const config: SonicJSConfig = {
   plugins: {
-    register: [myPlugin],
+    register: [
+      examplePlugin,
+      myPlugin, // add your plugin here
+    ],
   },
-})
+}
+
+export default createSonicJSApp(config)
 ```
 
 Plugins are **explicitly registered** — SonicJS does not auto-discover plugins from directories or scan for manifest files. You do not generate a plugin registry or mount plugin routes by hand; a plugin that is not listed in `plugins.register` is not loaded.

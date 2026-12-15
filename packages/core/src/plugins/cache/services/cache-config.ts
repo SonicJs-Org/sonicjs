@@ -159,9 +159,11 @@ export function generateCacheKey(
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
   if (utf8Encoder.encode(full).length <= KV_MAX_KEY_LENGTH) return full
-  // Identifier exceeds KV 512-byte UTF-8 key limit — hash it to a 14-hex-char digest.
+  // Full cache key exceeds KV 512-byte UTF-8 limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
-  return `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
+  const hashed = `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
+  if (utf8Encoder.encode(hashed).length <= KV_MAX_KEY_LENGTH) return hashed
+  return `h:${hashIdentifier(full)}:${v}`.slice(0, KV_MAX_KEY_LENGTH)
 }
 
 /**

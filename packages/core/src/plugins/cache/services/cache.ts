@@ -426,20 +426,23 @@ export class CacheService {
           '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
         )
 
-        // List all keys with the namespace prefix
+        // List all keys with the namespace prefix (paginating past 1000-key KV pages)
         const prefix = this.config.namespace + ':'
-        const list = await this.kvNamespace.list({ prefix })
-
         const deleted = new Set<string>()
-        for (const key of list.keys) {
-          if (regex.test(key.name)) {
-            const writtenAt = this.recentKvWrites.get(key.name)
-            await this.kvNamespace.delete(key.name)
-            this.forgetKvWrite(key.name, writtenAt)
-            deleted.add(key.name)
-            count++
+        let cursor: string | undefined
+        do {
+          const list = await this.kvNamespace.list(cursor ? { prefix, cursor } : { prefix })
+          for (const key of list.keys) {
+            if (regex.test(key.name)) {
+              const writtenAt = this.recentKvWrites.get(key.name)
+              await this.kvNamespace.delete(key.name)
+              this.forgetKvWrite(key.name, writtenAt)
+              deleted.add(key.name)
+              count++
+            }
           }
-        }
+          cursor = list.list_complete ? undefined : list.cursor
+        } while (cursor)
 
         // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
         // that the listing did not show. Without this, invalidating right after a cache fill

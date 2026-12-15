@@ -47,6 +47,13 @@ describe('CacheConfig', () => {
     expect(key).toBe('content:post:123:v1')
   })
 
+  it('should preserve collection prefix when hashing long collection-content-filtered keys', () => {
+    const longFilter = JSON.stringify({ where: { slug: 'a'.repeat(600) } })
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog_post:${longFilter}`, 'v1')
+    expect(new TextEncoder().encode(key).length).toBeLessThanOrEqual(512)
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)

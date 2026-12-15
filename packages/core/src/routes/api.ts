@@ -938,7 +938,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const collIdByName = new Map<string, string>()
-    collIdByName.set(collection!, record.id)
+    collIdByName.set(record.name, record.id)
 
     // Parse the user filter, re-target to documents scoped to this collection's type + visibility.
     // type_id == the collection name; one row per root via is_published / is_current_draft.
@@ -957,7 +957,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const filter: QueryFilter = QueryFilterBuilder.parseFromQuery(queryParams)
-    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: collection, role })
+    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: record.name, role })
 
     if (!normalizedFilter.limit) {
       normalizedFilter.limit = 50
@@ -981,7 +981,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !ccNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     // Only check cache if plugin is enabled
     if (cacheEnabled) {
@@ -1150,7 +1150,7 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !collectionCacheDisabled && projFields.length === 0 && !needsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     if (cacheEnabled) {
       // Note: caches.open() Worker Cache removed — it stored acao:* which CF Cache Rule

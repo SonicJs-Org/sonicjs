@@ -1108,4 +1108,28 @@ describe('CacheService.invalidate with createMemoryKVDriver pagination (>1000 ke
       'api:collection-content-filtered:other:0001:v1',
     ])
   })
+
+  it('logs and returns without throwing when invalidation pattern is invalid regex and memory tier is disabled', async () => {
+    const kv = createMemoryKVDriver()
+    await kv.put('api:collection-content-filtered:blog_post:1:v1', JSON.stringify({ data: [1] }))
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:collection-content-filtered:[')
+    expect(removed).toBe(0)
+    expect(errSpy).toHaveBeenCalled()
+    expect(await kv.get('api:collection-content-filtered:blog_post:1:v1')).not.toBeNull()
+    errSpy.mockRestore()
+  })
 })

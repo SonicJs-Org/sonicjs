@@ -421,9 +421,15 @@ export class CacheService {
     // Note: KV doesn't support pattern matching, so we need to list all keys
     // This is expensive and should be used sparingly
     if (this.config.kvEnabled && this.kvNamespace) {
-      const regex = new RegExp(
-        '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
-      )
+      let regex: RegExp
+      try {
+        regex = new RegExp(
+          '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
+        )
+      } catch (error) {
+        console.error('KV cache invalidation error:', error)
+        return count
+      }
       const deleted = new Set<string>()
 
       try {

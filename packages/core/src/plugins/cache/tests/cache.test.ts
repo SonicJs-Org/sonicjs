@@ -63,23 +63,27 @@ describe('CacheConfig', () => {
   it('should enforce 512 UTF-8 byte limit and preserve invalidation prefix when metadata/version overflows', async () => {
     const encoder = new TextEncoder()
 
-    // Multibyte version > 512 bytes: must stay <= 512 UTF-8 bytes and retain namespace:type prefix
+    // Multibyte version > 512 bytes: must stay <= 512 UTF-8 bytes, retain namespace:type prefix,
+    // and remain distinguishable from unhashed keys in parseCacheKey().
     const keyV1 = generateCacheKey('api', 'post', '123', '界'.repeat(500))
     const keyV2 = generateCacheKey('api', 'post', '123', '界'.repeat(501))
     expect(encoder.encode(keyV1).length).toBeLessThanOrEqual(512)
     expect(encoder.encode(keyV2).length).toBeLessThanOrEqual(512)
-    expect(keyV1).toMatch(/^api:post:h:[0-9a-f]{14}$/)
+    expect(keyV1).toMatch(/^api:post:h:[0-9a-f]{14}:h$/)
     expect(keyV1).not.toBe(keyV2)
+    expect(parseCacheKey(keyV1)).toBeNull()
 
     // Oversized type: falls back to namespace-scoped prefix so namespace invalidation still matches
     const longTypeKey = generateCacheKey('ns', 't'.repeat(520), '123', 'v1')
     expect(encoder.encode(longTypeKey).length).toBeLessThanOrEqual(512)
     expect(longTypeKey).toMatch(/^ns:h:[0-9a-f]{14}$/)
+    expect(parseCacheKey(longTypeKey)).toBeNull()
 
     // Oversized multibyte namespace: falls back to pure ASCII digest <= 512 bytes
     const longNsKey = generateCacheKey('界'.repeat(200), 'post', '123', 'v1')
     expect(encoder.encode(longNsKey).length).toBeLessThanOrEqual(512)
     expect(longNsKey).toMatch(/^h:[0-9a-f]{14}$/)
+    expect(parseCacheKey(longNsKey)).toBeNull()
 
     // Verify namespace invalidation deletes fallback keys in both memory and KV
     const kvStore = new Map<string, string>()

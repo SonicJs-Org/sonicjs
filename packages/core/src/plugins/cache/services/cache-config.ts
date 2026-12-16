@@ -166,7 +166,8 @@ export function generateCacheKey(
   // Preserve the longest invalidation-compatible prefix within 512 UTF-8 bytes
   // while folding full (including version) into the digest so version bumps still bust.
   const digest = hashIdentifier(full)
-  const scoped = `${namespace}:${type}:h:${digest}`
+  // Keep 5 colon-separated parts so parseCacheKey() consistently returns null for hashed keys.
+  const scoped = `${namespace}:${type}:h:${digest}:h`
   if (utf8Encoder.encode(scoped).length <= KV_MAX_KEY_LENGTH) return scoped
   const nsScoped = `${namespace}:h:${digest}`
   if (utf8Encoder.encode(nsScoped).length <= KV_MAX_KEY_LENGTH) return nsScoped
@@ -184,6 +185,9 @@ export function parseCacheKey(key: string): {
 } | null {
   const parts = key.split(':')
   if (parts.length !== 4) {
+    return null
+  }
+  if (parts[2] === 'h' && /^[0-9a-f]{14}$/.test(parts[3] || '')) {
     return null
   }
 

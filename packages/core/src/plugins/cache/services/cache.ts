@@ -177,8 +177,8 @@ const KV_LIST_LAG_MS = 90_000
 /** Hard cap on tracked recent KV writes per isolate. */
 const MAX_RECENT_KV_WRITES = 500
 
-/** An invocation gets 1000 KV operations and a write makes up to three invalidate calls. */
-const KV_INVALIDATE_BUDGET = 200
+/** An invocation gets 1000 KV operations; a write clears two sets of API lists and needs some to spare. */
+const KV_INVALIDATE_BUDGET = 400
 
 /**
  * Main cache service with multi-tier support
@@ -444,7 +444,6 @@ export class CacheService {
             }
             this.forgetKvWrite(keys[i]!, marks[i])
             deleted.add(keys[i]!)
-            count++
           })
         }
 
@@ -460,7 +459,7 @@ export class CacheService {
             if (budget.ops <= 0) { budget.incomplete = true; break }
             budget.ops--
             const list = await kv.list({ prefix, cursor })
-            const matches = list.keys.map(k => k.name).filter(name => regex.test(name) && !deleted.has(name))
+            const matches = list.keys.map(k => k.name).filter(name => regex.test(name))
             const batch = matches.slice(0, budget.ops)
             await deleteKeys(batch)
             if (batch.length < matches.length) { budget.incomplete = true; break }
@@ -474,6 +473,7 @@ export class CacheService {
         // A read that started before the write may have cached its old result during the listing.
         if (this.config.memoryEnabled) count += this.memoryCache.invalidatePattern(pattern)
         await deleteKeys(recentMatches())
+        count += deleted.size
 
         if (budget.incomplete) {
           console.warn(`[Cache] invalidate(${pattern}) may have left KV entries; they expire by TTL`)

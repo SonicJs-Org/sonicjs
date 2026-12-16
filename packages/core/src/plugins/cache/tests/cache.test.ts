@@ -729,18 +729,20 @@ describe('CacheService - KV Operations', () => {
 
     await cache.invalidate('kv-test:post:*')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:fresh')
-    expect(mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length).toBeLessThanOrEqual(200)
+    const ops = mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length
+    expect(ops).toBeGreaterThan(390)
+    expect(ops).toBeLessThanOrEqual(400)
     expect(warn).toHaveBeenCalled()
     warn.mockRestore()
   })
 
   it('deletes every recently written key and takes the cost off the listing budget', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    for (let i = 0; i < 300; i++) await cache.set(`kv-test:post:${i}`, i)
+    for (let i = 0; i < 450; i++) await cache.set(`kv-test:post:${i}`, i)
     mockKv.list.mockResolvedValue({ keys: [], list_complete: true })
 
     await cache.invalidate('kv-test:post:*')
-    expect(mockKv.delete).toHaveBeenCalledTimes(300)
+    expect(mockKv.delete).toHaveBeenCalledTimes(450)
     expect(mockKv.list).not.toHaveBeenCalled()
     expect(warn).toHaveBeenCalled()
     warn.mockRestore()
@@ -1244,6 +1246,20 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('deletes a key again when the listing shows another isolate rewrote it', async () => {
+    const { kv, store } = laggingKv()
+    const cache = new CacheService(config, kv)
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    await cache.set(key, { data: ['old'] })
+    ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      store.set(key, JSON.stringify({ data: ['old'] }))
+      return { keys: [{ name: key }], list_complete: true }
+    })
+
+    expect(await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')).toBe(1)
+    expect(store.has(key)).toBe(false)
   })
 
   it('deletes from KV (not just untracks) keys evicted by the recentKvWrites cap', async () => {

@@ -159,6 +159,23 @@ export function generateCacheKey(
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
   if (utf8Encoder.encode(full).length <= KV_MAX_KEY_LENGTH) return full
+  // Preserve collection prefix on collection-content-filtered keys so wildcard
+  // invalidation (`api:collection-content-filtered:<collection>:*`) still matches.
+  if (type === 'collection-content-filtered') {
+    const colonIdx = identifier.indexOf(':')
+    if (colonIdx > 0) {
+      const collectionName = identifier.slice(0, colonIdx)
+      const rest = identifier.slice(colonIdx + 1)
+      const collectionScoped = `${namespace}:${type}:${collectionName}:h:${hashIdentifier(rest)}:${v}`
+      if (utf8Encoder.encode(collectionScoped).length <= KV_MAX_KEY_LENGTH) {
+        return collectionScoped
+      }
+      const collectionDigest = `${namespace}:${type}:${collectionName}:h:${hashIdentifier(full)}:h`
+      if (utf8Encoder.encode(collectionDigest).length <= KV_MAX_KEY_LENGTH) {
+        return collectionDigest
+      }
+    }
+  }
   // Full cache key exceeds KV 512-byte UTF-8 limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
   const hashed = `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`

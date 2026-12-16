@@ -60,6 +60,53 @@ describe('CacheConfig', () => {
     expect(multiByteKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
   })
 
+  it('should preserve collection prefix and invalidate hashed multibyte collection-filtered keys in memory and KV', async () => {
+    const encoder = new TextEncoder()
+    const multiByteFilter = `blog_post:${'漢'.repeat(200)}`
+    const key = generateCacheKey('api', 'collection-content-filtered', multiByteFilter, 'v1')
+    expect(encoder.encode(key).length).toBeLessThanOrEqual(512)
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+    expect(parseCacheKey(key)).toBeNull()
+
+    const kvStore = new Map<string, string>()
+    const assertKvKeyLimit = (k: string) => {
+      if (encoder.encode(k).length > 512) {
+        throw new Error(`KV key length exceeded 512 bytes: ${encoder.encode(k).length}`)
+      }
+    }
+    const mockKv = {
+      get: vi.fn(async (k: string, t?: string) => {
+        assertKvKeyLimit(k)
+        const v = kvStore.get(k)
+        return v === undefined ? null : t === 'json' ? JSON.parse(v) : v
+      }),
+      put: vi.fn(async (k: string, v: string) => {
+        assertKvKeyLimit(k)
+        kvStore.set(k, v)
+      }),
+      delete: vi.fn(async (k: string) => {
+        assertKvKeyLimit(k)
+        kvStore.delete(k)
+      }),
+      list: vi.fn(async ({ prefix }: { prefix?: string } = {}) => ({
+        keys: [...kvStore.keys()].filter(k => !prefix || k.startsWith(prefix)).map(name => ({ name })),
+        list_complete: true,
+      })),
+    } as unknown as KVNamespace
+
+    const svc = new CacheService(
+      { ttl: 300, kvEnabled: true, memoryEnabled: true, namespace: 'api', invalidateOn: [], version: 'v1' },
+      mockKv
+    )
+    await svc.set(key, { docs: ['post-1'] })
+    expect(kvStore.has(key)).toBe(true)
+    expect(await svc.get(key)).toEqual({ docs: ['post-1'] })
+
+    await svc.invalidate('api:collection-content-filtered:blog_post:*')
+    expect(kvStore.has(key)).toBe(false)
+    expect(await svc.get(key)).toBeNull()
+  })
+
   it('should enforce 512 UTF-8 byte limit and preserve invalidation prefix when metadata/version overflows', async () => {
     const encoder = new TextEncoder()
 

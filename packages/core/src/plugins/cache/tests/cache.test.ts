@@ -60,6 +60,52 @@ describe('CacheConfig', () => {
     expect(multiByteKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
   })
 
+  it('should enforce 512 UTF-8 byte limit and preserve invalidation prefix when metadata/version overflows', async () => {
+    const encoder = new TextEncoder()
+
+    // Multibyte version > 512 bytes: must stay <= 512 UTF-8 bytes and retain namespace:type prefix
+    const keyV1 = generateCacheKey('api', 'post', '123', '界'.repeat(500))
+    const keyV2 = generateCacheKey('api', 'post', '123', '界'.repeat(501))
+    expect(encoder.encode(keyV1).length).toBeLessThanOrEqual(512)
+    expect(encoder.encode(keyV2).length).toBeLessThanOrEqual(512)
+    expect(keyV1).toMatch(/^api:post:h:[0-9a-f]{14}$/)
+    expect(keyV1).not.toBe(keyV2)
+
+    // Oversized type: falls back to namespace-scoped prefix so namespace invalidation still matches
+    const longTypeKey = generateCacheKey('ns', 't'.repeat(520), '123', 'v1')
+    expect(encoder.encode(longTypeKey).length).toBeLessThanOrEqual(512)
+    expect(longTypeKey).toMatch(/^ns:h:[0-9a-f]{14}$/)
+
+    // Oversized multibyte namespace: falls back to pure ASCII digest <= 512 bytes
+    const longNsKey = generateCacheKey('界'.repeat(200), 'post', '123', 'v1')
+    expect(encoder.encode(longNsKey).length).toBeLessThanOrEqual(512)
+    expect(longNsKey).toMatch(/^h:[0-9a-f]{14}$/)
+
+    // Verify namespace invalidation deletes fallback keys in both memory and KV
+    const kvStore = new Map<string, string>()
+    const mockKv = {
+      get: vi.fn(async (k: string, t?: string) => {
+        const v = kvStore.get(k)
+        return v === undefined ? null : t === 'json' ? JSON.parse(v) : v
+      }),
+      put: vi.fn(async (k: string, v: string) => { kvStore.set(k, v) }),
+      delete: vi.fn(async (k: string) => { kvStore.delete(k) }),
+      list: vi.fn(async ({ prefix }: { prefix?: string } = {}) => ({
+        keys: [...kvStore.keys()].filter(k => !prefix || k.startsWith(prefix)).map(name => ({ name })),
+        list_complete: true,
+      })),
+    } as unknown as KVNamespace
+    const svc = new CacheService(
+      { ttl: 300, kvEnabled: true, memoryEnabled: true, namespace: 'ns', invalidateOn: [], version: 'v1' },
+      mockKv
+    )
+    await svc.set(longTypeKey, { stale: true })
+    expect(kvStore.has(longTypeKey)).toBe(true)
+    await svc.invalidate('ns:*')
+    expect(kvStore.has(longTypeKey)).toBe(false)
+    expect(await svc.get(longTypeKey)).toBeNull()
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)

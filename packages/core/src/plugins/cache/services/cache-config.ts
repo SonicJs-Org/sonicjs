@@ -163,7 +163,14 @@ export function generateCacheKey(
   // Short keys are unchanged so existing KV entries are not invalidated.
   const hashed = `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
   if (utf8Encoder.encode(hashed).length <= KV_MAX_KEY_LENGTH) return hashed
-  return `h:${hashIdentifier(full)}:${v}`.slice(0, KV_MAX_KEY_LENGTH)
+  // Preserve the longest invalidation-compatible prefix within 512 UTF-8 bytes
+  // while folding full (including version) into the digest so version bumps still bust.
+  const digest = hashIdentifier(full)
+  const scoped = `${namespace}:${type}:h:${digest}`
+  if (utf8Encoder.encode(scoped).length <= KV_MAX_KEY_LENGTH) return scoped
+  const nsScoped = `${namespace}:h:${digest}`
+  if (utf8Encoder.encode(nsScoped).length <= KV_MAX_KEY_LENGTH) return nsScoped
+  return `h:${digest}`
 }
 
 /**

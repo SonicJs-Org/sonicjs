@@ -193,6 +193,7 @@ test.describe("Source: 43-cache-plugin.spec.ts", () => {
 
       const data = await response.json();
       expect(data).toHaveProperty('success', true);
+      expect(data).toHaveProperty('complete', true);
       expect(data).toHaveProperty('pattern', 'content:*');
       expect(data).toHaveProperty('invalidated');
       expect(typeof data.invalidated).toBe('number');

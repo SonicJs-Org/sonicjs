@@ -13,7 +13,7 @@ import {
   getCacheService as getPluginCacheService,
   type CacheService as PluginCacheService,
 } from '../plugins/cache/services/cache'
-import type { CacheConfig as PluginCacheConfig } from '../plugins/cache/services/cache-config'
+import { cachePatternToRegExp, type CacheConfig as PluginCacheConfig } from '../plugins/cache/services/cache-config'
 
 export interface CacheConfig {
   ttl: number // Time to live in seconds
@@ -96,7 +96,7 @@ export class CacheService {
   async invalidate(pattern: string): Promise<void> {
     // Clear expiry tracking for invalidated keys
     if (pattern.includes('*') || pattern.includes('?')) {
-      const regex = new RegExp('^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+      const regex = cachePatternToRegExp(pattern)
       for (const k of this.keyExpiry.keys()) {
         if (regex.test(k)) this.keyExpiry.delete(k)
       }

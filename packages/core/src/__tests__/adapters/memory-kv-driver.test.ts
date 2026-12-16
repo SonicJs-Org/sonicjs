@@ -85,6 +85,24 @@ describe('memory KV driver — list', () => {
     expect(names).not.toContain('cache:something')
   })
 
+  it('pages through every key even when each page is deleted before the next is read', async () => {
+    for (let i = 0; i < 25; i++) await kv.put(`page:${i}`, 'x')
+    const seen: string[] = []
+    let cursor: string | undefined
+    let pages = 0
+    do {
+      const result = await kv.list({ prefix: 'page:', limit: 10, cursor })
+      for (const k of result.keys) {
+        seen.push(k.name)
+        await kv.delete(k.name)
+      }
+      cursor = result.list_complete ? undefined : result.cursor
+      pages++
+    } while (cursor)
+    expect(pages).toBe(3)
+    expect(new Set(seen).size).toBe(25)
+  })
+
   it('does not list expired keys', async () => {
     await kv.put('exp-key', 'v', { expirationTtl: 0.001 })
     await new Promise(r => setTimeout(r, 10))

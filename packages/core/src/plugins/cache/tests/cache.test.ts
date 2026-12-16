@@ -14,6 +14,7 @@ import {
 } from '../services/cache.js'
 import {
   CacheConfig,
+  KvBudget,
   CACHE_CONFIGS,
   getCacheConfig,
   generateCacheKey,
@@ -47,6 +48,41 @@ describe('CacheConfig', () => {
     expect(key).toBe('content:post:123:v1')
   })
 
+  it('keeps a leading name segment when hashing a key past the KV limit', () => {
+    const long = 'x'.repeat(600)
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog_post:${long}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+    expect(new RegExp('^api:collection-content-filtered:blog_post:.*$').test(key)).toBe(true)
+    expect(generateCacheKey('api', 'content-filtered', `{"filter":"${long}"}`, 'v1')).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('keeps a name segment longer than 64 characters', () => {
+    const name = 'n'.repeat(100)
+    const key = generateCacheKey('api', 'collection-content-filtered', `${name}:${'x'.repeat(600)}`, 'v1')
+    expect(key.startsWith(`api:collection-content-filtered:${name}:h:`)).toBe(true)
+  })
+
+  it('drops the name segment when keeping it would exceed the KV limit', () => {
+    const name = 'n'.repeat(500)
+    const key = generateCacheKey('api', 'collection-content-filtered', `${name}:${'x'.repeat(600)}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('keeps a dotted collection name in front of the hash', () => {
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog.post:${'x'.repeat(600)}`, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog\.post:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('measures the KV limit in bytes, not characters', () => {
+    const identifier = `blog_post:${'é'.repeat(300)}`
+    const full = `api:collection-content-filtered:${identifier}:v1`
+    expect(full.length).toBeLessThanOrEqual(512)
+    expect(new TextEncoder().encode(full).length).toBeGreaterThan(512)
+
+    const key = generateCacheKey('api', 'collection-content-filtered', identifier, 'v1')
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)
@@ -56,6 +92,13 @@ describe('CacheConfig', () => {
     expect(parsed?.type).toBe('post')
     expect(parsed?.identifier).toBe('123')
     expect(parsed?.version).toBe('v1')
+  })
+
+  it('parses hashed keys and identifiers that contain colons', () => {
+    const hashed = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'x'.repeat(600)}`, 'v1')
+    expect(parseCacheKey(hashed)).toMatchObject({ type: 'collection-content-filtered', version: 'v1' })
+    expect(parseCacheKey(hashed)?.identifier).toMatch(/^blog_post:h:[0-9a-f]{14}$/)
+    expect(parseCacheKey('api:list:faq:{"a":1}:v1')).toEqual({ namespace: 'api', type: 'list', identifier: 'faq:{"a":1}', version: 'v1' })
   })
 
   it('should return null for invalid cache key', () => {
@@ -305,6 +348,17 @@ describe('CacheService - Pattern Invalidation', () => {
     cache = createCacheService(CACHE_CONFIGS.content!)
   })
 
+  it('treats characters other than * and ? in a pattern literally', async () => {
+    await cache.set('content:a.b:1', 'dotted')
+    await cache.set('content:axb:1', 'other')
+    await cache.set('content:c(d:1', 'paren')
+
+    expect(await cache.invalidate('content:a.b:*')).toBe(1)
+    expect(await cache.get('content:axb:1')).toBe('other')
+    expect(await cache.invalidate('content:c(d:*')).toBe(1)
+    expect(await cache.get('content:c(d:1')).toBeNull()
+  })
+
   it('should invalidate entries matching pattern', async () => {
     await cache.set('content:post:1', 'value1')
     await cache.set('content:post:2', 'value2')
@@ -339,6 +393,18 @@ describe('CacheService - Pattern Invalidation', () => {
     const count = await cache.invalidate('user:*')
 
     expect(count).toBe(0)
+  })
+
+  it('clears a hashed list key with the collection pattern the write routes use', async () => {
+    const api = createCacheService(CACHE_CONFIGS.api!)
+    const key = api.generateKey('collection-content-filtered', `blog_post:${JSON.stringify({ q: 'x'.repeat(600) })}`)
+    const other = api.generateKey('collection-content-filtered', `pages:${JSON.stringify({ q: 'x'.repeat(600) })}`)
+    await api.set(key, 'stale')
+    await api.set(other, 'keep')
+
+    expect(await api.invalidate('api:collection-content-filtered:blog_post:*')).toBe(1)
+    expect(await api.get(key)).toBeNull()
+    expect(await api.get(other)).toBe('keep')
   })
 })
 
@@ -605,6 +671,25 @@ describe('CacheService - KV Operations', () => {
     consoleSpy.mockRestore()
   })
 
+  it('deletes a hashed list key from KV with the collection pattern', async () => {
+    const key = cache.generateKey('list', `blog_post:${'x'.repeat(600)}`)
+    mockKv.list.mockResolvedValue({ keys: [{ name: key }, { name: 'kv-test:list:pages:1:v1' }], list_complete: true })
+
+    expect(await cache.invalidate('kv-test:list:blog_post:*')).toBe(1)
+    expect(mockKv.delete).toHaveBeenCalledWith(key)
+    expect(mockKv.delete).not.toHaveBeenCalledWith('kv-test:list:pages:1:v1')
+  })
+
+  it('follows the KV list cursor past the first page', async () => {
+    mockKv.list
+      .mockResolvedValueOnce({ keys: [{ name: 'kv-test:post:1' }], list_complete: false, cursor: 'page-2' })
+      .mockResolvedValueOnce({ keys: [{ name: 'kv-test:post:2' }], list_complete: true })
+
+    expect(await cache.invalidate('kv-test:post:*')).toBe(2)
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:post:', cursor: 'page-2' })
+    expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
+  })
+
   it('should invalidate pattern in KV', async () => {
     mockKv.list.mockResolvedValue({
       keys: [
@@ -616,10 +701,80 @@ describe('CacheService - KV Operations', () => {
 
     const count = await cache.invalidate('kv-test:post:*')
 
-    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:' })
+    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:post:' })
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:1')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
     expect(count).toBeGreaterThanOrEqual(2)
+  })
+
+  it('lists from the namespace when the pattern starts with a wildcard or another namespace', async () => {
+    mockKv.list.mockResolvedValue({ keys: [{ name: 'kv-test:post:1' }], list_complete: true })
+
+    await cache.invalidate('*')
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: undefined })
+    await cache.invalidate('other:post:*')
+    expect(mockKv.list).toHaveBeenLastCalledWith({ prefix: 'kv-test:', cursor: undefined })
+    expect(mockKv.delete).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops listing at its KV operation budget and still deletes keys it wrote recently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await cache.set('kv-test:post:fresh', { data: 1 })
+    // Endless pages of matching keys, as with thousands of cached query variants.
+    let page = 0
+    mockKv.list.mockImplementation(async () => {
+      page++
+      return { keys: Array.from({ length: 50 }, (_, i) => ({ name: `kv-test:post:${page}-${i}` })), list_complete: false, cursor: String(page) }
+    })
+
+    await cache.invalidate('kv-test:post:*')
+    expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:fresh')
+    const ops = mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length
+    expect(ops).toBeGreaterThan(390)
+    expect(ops).toBeLessThanOrEqual(400)
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('deletes every recently written key and takes the cost off the listing budget', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (let i = 0; i < 450; i++) await cache.set(`kv-test:post:${i}`, i)
+    mockKv.list.mockResolvedValue({ keys: [], list_complete: true })
+
+    await cache.invalidate('kv-test:post:*')
+    expect(mockKv.delete).toHaveBeenCalledTimes(450)
+    expect(mockKv.list).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('shares a caller-supplied budget between calls and reports when it runs out', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const names = Array.from({ length: 300 }, (_, i) => ({ name: `kv-test:post:${i}` }))
+    mockKv.list.mockResolvedValue({ keys: names, list_complete: true })
+
+    const budget: KvBudget = { ops: 400 }
+    expect(await cache.invalidate('kv-test:post:*', budget)).toBe(300)
+    expect(budget).toEqual({ ops: 99 })
+    expect(await cache.invalidate('kv-test:post:*', budget)).toBe(98)
+    expect(budget).toEqual({ ops: 0, incomplete: true })
+    warn.mockRestore()
+  })
+
+  it.each([
+    ['a delete', () => mockKv.delete.mockRejectedValueOnce(new Error('kv down'))],
+    ['a listing', () => mockKv.list.mockRejectedValueOnce(new Error('kv down'))],
+  ])('reports an incomplete invalidation when %s fails', async (_what, fail) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    mockKv.list.mockResolvedValue({ keys: [{ name: 'kv-test:post:1' }, { name: 'kv-test:post:2' }], list_complete: true })
+    fail()
+
+    const budget: KvBudget = { ops: 100 }
+    await cache.invalidate('kv-test:post:*', budget)
+    expect(budget.incomplete).toBe(true)
+    warn.mockRestore()
+    error.mockRestore()
   })
 
   it('should handle KV invalidation errors gracefully', async () => {
@@ -1031,6 +1186,80 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
 
     expect(store.has(keep)).toBe(true)
+  })
+
+  it('still deletes recently written keys when a later list() page fails', async () => {
+    const { kv, store } = laggingKv()
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    ;(kv.list as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce({ keys: [], list_complete: false, cursor: 'page-2' })
+      .mockRejectedValueOnce(new Error('kv list down'))
+    const cache = new CacheService(config, kv)
+
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    await cache.set(key, { data: ['old'] })
+    await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+    expect(kv.list).toHaveBeenCalledTimes(2)
+    expect(errSpy).toHaveBeenCalledWith('KV cache invalidation error:', expect.objectContaining({ message: 'kv list down' }))
+    expect(store.has(key)).toBe(false)
+    errSpy.mockRestore()
+  })
+
+  it.each([
+    ['completes', async () => ({ keys: [], list_complete: true })],
+    ['fails', async () => { throw new Error('kv list down') }],
+  ])('deletes a stale list cached while a listing that %s is running', async (_outcome, finish) => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { kv, store } = laggingKv()
+    const cache = new CacheService({ ...config, memoryEnabled: true }, kv)
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      // A read that queried the database before the write finishes here.
+      await cache.set(key, { data: ['old'] })
+      return finish()
+    })
+
+    await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+    expect(store.has(key)).toBe(false)
+    expect(await cache.get(key)).toBeNull()
+    errSpy.mockRestore()
+  })
+
+  it('keeps write markers that age out while a long listing runs', async () => {
+    vi.useFakeTimers()
+    try {
+      const { kv, store } = laggingKv()
+      const cache = new CacheService(config, kv)
+      const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+      // The key is cached during the listing, which then outlasts the marker window and never shows it.
+      ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        await cache.set(key, { data: ['old'] })
+        vi.setSystemTime(Date.now() + 100_000)
+        return { keys: [], list_complete: true }
+      })
+      await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+      expect(kv.put).toHaveBeenCalledTimes(1)
+      expect(store.has(key)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('deletes a key again when the listing shows another isolate rewrote it', async () => {
+    const { kv, store } = laggingKv()
+    const cache = new CacheService(config, kv)
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    await cache.set(key, { data: ['old'] })
+    ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      store.set(key, JSON.stringify({ data: ['old'] }))
+      return { keys: [{ name: key }], list_complete: true }
+    })
+
+    expect(await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')).toBe(1)
+    expect(store.has(key)).toBe(false)
   })
 
   it('deletes from KV (not just untracks) keys evicted by the recentKvWrites cap', async () => {

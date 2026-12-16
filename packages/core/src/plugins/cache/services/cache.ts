@@ -7,7 +7,7 @@
  * 3. Database (fallback, source of truth)
  */
 
-import { CacheConfig, CacheStats, generateCacheKey } from './cache-config.js'
+import { CacheConfig, CacheStats, KvBudget, cachePatternToRegExp, generateCacheKey } from './cache-config.js'
 import { getCurrentTrace, redactKey } from '../../../utils/request-trace'
 import type { CacheOutcome } from '../../../utils/request-trace'
 
@@ -143,9 +143,7 @@ class MemoryCache {
    * Delete items matching a pattern
    */
   invalidatePattern(pattern: string): number {
-    const regex = new RegExp(
-      '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
-    )
+    const regex = cachePatternToRegExp(pattern)
 
     let count = 0
     for (const key of this.cache.keys()) {
@@ -178,6 +176,9 @@ const KV_LIST_LAG_MS = 90_000
 
 /** Hard cap on tracked recent KV writes per isolate. */
 const MAX_RECENT_KV_WRITES = 500
+
+/** An invocation gets 1000 KV operations; a write clears two sets of API lists and needs some to spare. */
+const KV_INVALIDATE_BUDGET = 400
 
 /**
  * Main cache service with multi-tier support
@@ -409,7 +410,7 @@ export class CacheService {
   /**
    * Invalidate cache entries matching a pattern
    */
-  async invalidate(pattern: string): Promise<number> {
+  async invalidate(pattern: string, budget: KvBudget = { ops: KV_INVALIDATE_BUDGET }): Promise<number> {
     let count = 0
 
     // Invalidate from memory (Tier 1)
@@ -422,37 +423,64 @@ export class CacheService {
     // This is expensive and should be used sparingly
     if (this.config.kvEnabled && this.kvNamespace) {
       try {
-        const regex = new RegExp(
-          '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
-        )
+        const regex = cachePatternToRegExp(pattern)
 
-        // List all keys with the namespace prefix
-        const prefix = this.config.namespace + ':'
-        const list = await this.kvNamespace.list({ prefix })
-
+        // List only keys starting with the pattern's text before its first wildcard (never less
+        // than the namespace), so a write doesn't page through the whole namespace.
+        const namespacePrefix = this.config.namespace + ':'
+        const wildcard = pattern.search(/[*?]/)
+        const literal = wildcard === -1 ? pattern : pattern.slice(0, wildcard)
+        const prefix = literal.startsWith(namespacePrefix) ? literal : namespacePrefix
+        const kv = this.kvNamespace
         const deleted = new Set<string>()
-        for (const key of list.keys) {
-          if (regex.test(key.name)) {
-            const writtenAt = this.recentKvWrites.get(key.name)
-            await this.kvNamespace.delete(key.name)
-            this.forgetKvWrite(key.name, writtenAt)
-            deleted.add(key.name)
-            count++
-          }
+        const deleteKeys = async (keys: string[]) => {
+          budget.ops -= keys.length
+          const marks = keys.map(k => this.recentKvWrites.get(k))
+          const results = await Promise.allSettled(keys.map(k => kv.delete(k)))
+          results.forEach((r, i) => {
+            if (r.status === 'rejected') {
+              budget.incomplete = true
+              return console.error('KV cache invalidation error:', r.reason)
+            }
+            this.forgetKvWrite(keys[i]!, marks[i])
+            deleted.add(keys[i]!)
+          })
         }
 
-        // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
-        // that the listing did not show. Without this, invalidating right after a cache fill
-        // (read list -> write item -> read list) leaves the stale entry in KV for the whole TTL.
-        await this.pruneRecentKvWrites()
-        for (const [key, writtenAt] of [...this.recentKvWrites]) {
-          if (!deleted.has(key) && regex.test(key)) {
-            await this.kvNamespace.delete(key)
-            this.forgetKvWrite(key, writtenAt)
-            count++
-          }
+        // `list()` lags behind `put()`, so first delete matching keys this isolate wrote recently:
+        // the listing may not show them yet, and a read right after this write is likely to hit them.
+        // These always run (at most MAX_RECENT_KV_WRITES); what they cost comes off the listing.
+        const recentMatches = () => [...this.recentKvWrites.keys()].filter(k => regex.test(k))
+        await deleteKeys(recentMatches())
+
+        let cursor: string | undefined
+        try {
+          do {
+            if (budget.ops <= 0) { budget.incomplete = true; break }
+            budget.ops--
+            const list = await kv.list({ prefix, cursor })
+            const matches = list.keys.map(k => k.name).filter(name => regex.test(name))
+            const batch = matches.slice(0, budget.ops)
+            await deleteKeys(batch)
+            if (batch.length < matches.length) { budget.incomplete = true; break }
+            cursor = list.list_complete ? undefined : list.cursor
+          } while (cursor)
+        } catch (error) {
+          budget.incomplete = true
+          console.error('KV cache invalidation error:', error)
         }
+
+        // A read that started before the write may have cached its old result during the listing.
+        if (this.config.memoryEnabled) count += this.memoryCache.invalidatePattern(pattern)
+        await deleteKeys(recentMatches())
+        count += deleted.size
+
+        if (budget.incomplete) {
+          console.warn(`[Cache] invalidate(${pattern}) may have left KV entries; they expire by TTL`)
+        }
+        await this.pruneRecentKvWrites()
       } catch (error) {
+        budget.incomplete = true
         console.error('KV cache invalidation error:', error)
       }
     }

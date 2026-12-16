@@ -166,7 +166,7 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
   }
 
   async function list(options: KVListOptions = {}): Promise<KVListResult> {
-    const { prefix = '', limit = 1000 } = options
+    const { prefix = '', limit = 1000, cursor } = options
     const now = Date.now()
     const keys: Array<{ name: string; expiration?: number }> = []
 
@@ -175,7 +175,7 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
         store.delete(k)
         continue
       }
-      if (k.startsWith(prefix)) {
+      if (k.startsWith(prefix) && (cursor === undefined || k > cursor)) {
         keys.push({
           name: k,
           expiration: entry.expiresAt != null ? Math.floor(entry.expiresAt / 1000) : undefined,
@@ -183,11 +183,12 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
       }
     }
 
+    // Sorted like Workers KV, and the cursor is the last name returned, so deleting a page
+    // before reading the next one doesn't skip keys.
+    keys.sort((a, b) => (a.name < b.name ? -1 : 1))
     const sliced = keys.slice(0, limit)
-    return {
-      keys: sliced,
-      list_complete: sliced.length === keys.length,
-    }
+    if (sliced.length === keys.length) return { keys: sliced, list_complete: true }
+    return { keys: sliced, list_complete: false, cursor: sliced[sliced.length - 1]?.name }
   }
 
   async function getWithMetadata<T>(key: string, type: string): Promise<KVGetWithMetadata<T>> {

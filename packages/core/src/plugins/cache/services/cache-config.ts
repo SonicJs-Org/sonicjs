@@ -156,14 +156,24 @@ export function generateCacheKey(
 ): string {
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
-  if (full.length <= KV_MAX_KEY_LENGTH) return full
+  if (byteLength(full) <= KV_MAX_KEY_LENGTH) return full
   // Identifier exceeds KV key limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
-  return `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`
+  // A leading `name:` segment (e.g. the collection) stays readable so `type:name:*` invalidation still matches.
+  const hashed = `h:${hashIdentifier(identifier)}:${v}`
+  const head = /^[^:"{]+:/.exec(identifier)?.[0] ?? ''
+  const withHead = `${namespace}:${type}:${head}${hashed}`
+  return byteLength(withHead) <= KV_MAX_KEY_LENGTH ? withHead : `${namespace}:${type}:${hashed}`
+}
+
+const encoder = new TextEncoder()
+
+function byteLength(s: string): number {
+  return encoder.encode(s).length
 }
 
 /**
- * Parse a cache key back into its components
+ * Parse a cache key back into its components. The identifier may itself contain `:`.
  */
 export function parseCacheKey(key: string): {
   namespace: string
@@ -172,15 +182,15 @@ export function parseCacheKey(key: string): {
   version: string
 } | null {
   const parts = key.split(':')
-  if (parts.length !== 4) {
+  if (parts.length < 4) {
     return null
   }
 
   return {
     namespace: parts[0] || '',
     type: parts[1] || '',
-    identifier: parts[2] || '',
-    version: parts[3] || ''
+    identifier: parts.slice(2, -1).join(':'),
+    version: parts[parts.length - 1] || ''
   }
 }
 
@@ -202,6 +212,27 @@ export function hashQueryParams(params: Record<string, any>): string {
 
   return Math.abs(hash).toString(36)
 }
+
+/**
+ * Turn an invalidation pattern (`*` = any run, `?` = one character) into a RegExp. Other characters
+ * match themselves, so a collection name with `.` or `(` neither over-matches nor throws.
+ */
+export function cachePatternToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  return new RegExp('^' + escaped.replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+}
+
+/**
+ * KV operations (lists and deletes) an `invalidate()` may still spend. Pass one object to several
+ * calls to share it; `incomplete` is set when matching keys may be left (budget spent or a KV error).
+ */
+export interface KvBudget {
+  ops: number
+  incomplete?: boolean
+}
+
+/** For a request that only clears caches, so it can use most of the invocation's allowance. */
+export const KV_ADMIN_INVALIDATE_BUDGET = 900
 
 /**
  * Create a pattern for cache invalidation

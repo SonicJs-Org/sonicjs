@@ -187,9 +187,6 @@ export function parseCacheKey(key: string): {
   if (parts.length !== 4) {
     return null
   }
-  if (parts[2] === 'h' && /^[0-9a-f]{14}$/.test(parts[3] || '')) {
-    return null
-  }
 
   return {
     namespace: parts[0] || '',

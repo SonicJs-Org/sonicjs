@@ -126,6 +126,17 @@ describe('CacheConfig', () => {
     expect(parsed).toBeNull()
   })
 
+  it('should round-trip valid four-part keys whose identifier is "h" and 14-hex version', () => {
+    const key = generateCacheKey('content', 'post', 'h', '0123456789abcd')
+    expect(key).toBe('content:post:h:0123456789abcd')
+    expect(parseCacheKey(key)).toEqual({
+      namespace: 'content',
+      type: 'post',
+      identifier: 'h',
+      version: '0123456789abcd',
+    })
+  })
+
   it('should hash query parameters consistently', () => {
     const params1 = { limit: 10, offset: 0, sort: 'asc' }
     const params2 = { offset: 0, limit: 10, sort: 'asc' }

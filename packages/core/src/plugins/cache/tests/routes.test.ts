@@ -241,7 +241,7 @@ describe('Cache Routes', () => {
       const budgets: any[] = []
       const invalidate = vi.fn(async (_pattern: string, budget: any) => {
         budgets.push(budget)
-        if (budgets.length === 2) budget.exhausted = true
+        if (budgets.length === 2) budget.incomplete = true
         return 1
       })
       vi.mocked(getCacheService).mockImplementation(() => ({ invalidate }) as any)
@@ -251,13 +251,16 @@ describe('Cache Routes', () => {
         body: JSON.stringify({ pattern: '*' })
       })
 
-      expect((await (await post()).json()).complete).toBe(false)
-      expect(budgets.length).toBeGreaterThan(1)
-      expect(new Set(budgets).size).toBe(1)
+      try {
+        expect((await (await post()).json()).complete).toBe(false)
+        expect(budgets.length).toBeGreaterThan(1)
+        expect(new Set(budgets).size).toBe(1)
 
-      invalidate.mockImplementation(async () => 1)
-      expect((await (await post()).json()).complete).toBe(true)
-      vi.mocked(getCacheService).mockImplementation(original)
+        invalidate.mockImplementation(async () => 1)
+        expect((await (await post()).json()).complete).toBe(true)
+      } finally {
+        vi.mocked(getCacheService).mockImplementation(original)
+      }
     })
 
     it('should return 400 when pattern is missing', async () => {

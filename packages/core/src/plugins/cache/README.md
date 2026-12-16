@@ -295,7 +295,7 @@ Invalidate cache entries matching a pattern.
 }
 ```
 
-`complete` is `false` when the request reached its limit of 900 KV operations with matching entries possibly left. Send it again to clear the rest; entries left behind expire by TTL.
+`complete` is `false` when matching entries may be left, because the request reached its limit of 900 KV operations or a KV call failed. Send it again to clear the rest; entries left behind expire by TTL.
 
 ## Cache Invalidation Patterns
 

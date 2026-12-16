@@ -224,11 +224,11 @@ export function cachePatternToRegExp(pattern: string): RegExp {
 
 /**
  * KV operations (lists and deletes) an `invalidate()` may still spend. Pass one object to several
- * calls to share it; `exhausted` is set when matching keys may have been left behind.
+ * calls to share it; `incomplete` is set when matching keys may be left (budget spent or a KV error).
  */
 export interface KvBudget {
   ops: number
-  exhausted?: boolean
+  incomplete?: boolean
 }
 
 /** For a request that only clears caches, so it can use most of the invocation's allowance. */

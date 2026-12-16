@@ -755,8 +755,24 @@ describe('CacheService - KV Operations', () => {
     expect(await cache.invalidate('kv-test:post:*', budget)).toBe(300)
     expect(budget).toEqual({ ops: 99 })
     expect(await cache.invalidate('kv-test:post:*', budget)).toBe(98)
-    expect(budget).toEqual({ ops: 0, exhausted: true })
+    expect(budget).toEqual({ ops: 0, incomplete: true })
     warn.mockRestore()
+  })
+
+  it.each([
+    ['a delete', () => mockKv.delete.mockRejectedValueOnce(new Error('kv down'))],
+    ['a listing', () => mockKv.list.mockRejectedValueOnce(new Error('kv down'))],
+  ])('reports an incomplete invalidation when %s fails', async (_what, fail) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    mockKv.list.mockResolvedValue({ keys: [{ name: 'kv-test:post:1' }, { name: 'kv-test:post:2' }], list_complete: true })
+    fail()
+
+    const budget: KvBudget = { ops: 100 }
+    await cache.invalidate('kv-test:post:*', budget)
+    expect(budget.incomplete).toBe(true)
+    warn.mockRestore()
+    error.mockRestore()
   })
 
   it('should handle KV invalidation errors gracefully', async () => {
@@ -1213,20 +1229,17 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     vi.useFakeTimers()
     try {
       const { kv, store } = laggingKv()
-      // The listing takes 30s and never shows the key.
+      const cache = new CacheService(config, kv)
+      const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+      // The key is cached during the listing, which then outlasts the marker window and never shows it.
       ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        vi.setSystemTime(Date.now() + 30_000)
+        await cache.set(key, { data: ['old'] })
+        vi.setSystemTime(Date.now() + 100_000)
         return { keys: [], list_complete: true }
       })
-      const cache = new CacheService(config, kv)
-
-      const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
-      await cache.set(key, { data: ['old'] })
-      vi.setSystemTime(Date.now() + 80_000)
-      const before = Date.now()
       await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
 
-      expect(Date.now() - before).toBeGreaterThanOrEqual(30_000)
+      expect(kv.put).toHaveBeenCalledTimes(1)
       expect(store.has(key)).toBe(false)
     } finally {
       vi.useRealTimers()

@@ -144,7 +144,7 @@ export class CachePlugin {
 
     return c.json({
       success: true,
-      complete: !budget.exhausted,
+      complete: !budget.incomplete,
       invalidated: totalInvalidated,
       pattern,
       namespace: _namespace || 'all',

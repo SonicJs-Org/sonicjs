@@ -438,7 +438,10 @@ export class CacheService {
           const marks = keys.map(k => this.recentKvWrites.get(k))
           const results = await Promise.allSettled(keys.map(k => kv.delete(k)))
           results.forEach((r, i) => {
-            if (r.status === 'rejected') return console.error('KV cache invalidation error:', r.reason)
+            if (r.status === 'rejected') {
+              budget.incomplete = true
+              return console.error('KV cache invalidation error:', r.reason)
+            }
             this.forgetKvWrite(keys[i]!, marks[i])
             deleted.add(keys[i]!)
             count++
@@ -454,16 +457,17 @@ export class CacheService {
         let cursor: string | undefined
         try {
           do {
-            if (budget.ops <= 0) { budget.exhausted = true; break }
+            if (budget.ops <= 0) { budget.incomplete = true; break }
             budget.ops--
             const list = await kv.list({ prefix, cursor })
             const matches = list.keys.map(k => k.name).filter(name => regex.test(name) && !deleted.has(name))
             const batch = matches.slice(0, budget.ops)
             await deleteKeys(batch)
-            if (batch.length < matches.length) { budget.exhausted = true; break }
+            if (batch.length < matches.length) { budget.incomplete = true; break }
             cursor = list.list_complete ? undefined : list.cursor
           } while (cursor)
         } catch (error) {
+          budget.incomplete = true
           console.error('KV cache invalidation error:', error)
         }
 
@@ -471,11 +475,12 @@ export class CacheService {
         if (this.config.memoryEnabled) count += this.memoryCache.invalidatePattern(pattern)
         await deleteKeys(recentMatches())
 
-        if (budget.exhausted) {
-          console.warn(`[Cache] invalidate(${pattern}) ran out of KV operations; remaining entries expire by TTL`)
+        if (budget.incomplete) {
+          console.warn(`[Cache] invalidate(${pattern}) may have left KV entries; they expire by TTL`)
         }
         await this.pruneRecentKvWrites()
       } catch (error) {
+        budget.incomplete = true
         console.error('KV cache invalidation error:', error)
       }
     }

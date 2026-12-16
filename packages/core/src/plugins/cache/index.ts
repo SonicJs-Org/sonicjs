@@ -10,7 +10,7 @@
 import type { Context } from 'hono'
 import type { PluginContext } from '@sonicjs-cms/core'
 import { getCacheService, clearAllCaches, getAllCacheStats } from './services/cache.js'
-import { CACHE_CONFIGS } from './services/cache-config.js'
+import { CACHE_CONFIGS, KV_ADMIN_INVALIDATE_BUDGET, type KvBudget } from './services/cache-config.js'
 import { setupCacheInvalidation } from './services/cache-invalidation.js'
 import cacheRoutes from './routes.js'
 
@@ -121,6 +121,7 @@ export class CachePlugin {
     }
 
     let totalInvalidated = 0
+    const budget: KvBudget = { ops: KV_ADMIN_INVALIDATE_BUDGET }
 
     if (_namespace) {
       // Invalidate from specific namespace
@@ -132,17 +133,18 @@ export class CachePlugin {
         invalidateOn: [],
         version: 'v1'
       })
-      totalInvalidated = await cache.invalidate(pattern)
+      totalInvalidated = await cache.invalidate(pattern, budget)
     } else {
       // Invalidate from all namespaces
       for (const config of Object.values(CACHE_CONFIGS)) {
         const cache = getCacheService(config)
-        totalInvalidated += await cache.invalidate(pattern)
+        totalInvalidated += await cache.invalidate(pattern, budget)
       }
     }
 
     return c.json({
       success: true,
+      complete: !budget.exhausted,
       invalidated: totalInvalidated,
       pattern,
       namespace: _namespace || 'all',

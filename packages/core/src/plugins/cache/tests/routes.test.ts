@@ -69,6 +69,7 @@ vi.mock('../services/cache-config.js', () => ({
     collections: { namespace: 'collections', ttl: 7200 },
     media: { namespace: 'media', ttl: 86400 }
   },
+  KV_ADMIN_INVALIDATE_BUDGET: 900,
   parseCacheKey: vi.fn((key: string) => {
     const parts = key.split(':')
     return { type: parts[0], id: parts[1] || null }
@@ -232,6 +233,31 @@ describe('Cache Routes', () => {
       expect(res.status).toBe(200)
       expect(json.success).toBe(true)
       expect(json.namespace).toBe('content')
+    })
+
+    it('shares one KV budget across namespaces and reports an incomplete clear', async () => {
+      const { getCacheService } = await import('../services/cache.js')
+      const original = vi.mocked(getCacheService).getMockImplementation()!
+      const budgets: any[] = []
+      const invalidate = vi.fn(async (_pattern: string, budget: any) => {
+        budgets.push(budget)
+        if (budgets.length === 2) budget.exhausted = true
+        return 1
+      })
+      vi.mocked(getCacheService).mockImplementation(() => ({ invalidate }) as any)
+      const post = () => app.request('/admin/cache/invalidate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pattern: '*' })
+      })
+
+      expect((await (await post()).json()).complete).toBe(false)
+      expect(budgets.length).toBeGreaterThan(1)
+      expect(new Set(budgets).size).toBe(1)
+
+      invalidate.mockImplementation(async () => 1)
+      expect((await (await post()).json()).complete).toBe(true)
+      vi.mocked(getCacheService).mockImplementation(original)
     })
 
     it('should return 400 when pattern is missing', async () => {

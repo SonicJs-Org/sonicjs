@@ -287,12 +287,15 @@ Invalidate cache entries matching a pattern.
 ```json
 {
   "success": true,
+  "complete": true,
   "invalidated": 23,
   "pattern": "content:post:*",
   "namespace": "content",
   "timestamp": "2025-01-02T12:00:00.000Z"
 }
 ```
+
+`complete` is `false` when the request reached its limit of 900 KV operations with matching entries possibly left. Send it again to clear the rest; entries left behind expire by TTL.
 
 ## Cache Invalidation Patterns
 

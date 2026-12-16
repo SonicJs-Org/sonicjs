@@ -173,7 +173,7 @@ function byteLength(s: string): number {
 }
 
 /**
- * Parse a cache key back into its components
+ * Parse a cache key back into its components. The identifier may itself contain `:`.
  */
 export function parseCacheKey(key: string): {
   namespace: string
@@ -182,15 +182,15 @@ export function parseCacheKey(key: string): {
   version: string
 } | null {
   const parts = key.split(':')
-  if (parts.length !== 4) {
+  if (parts.length < 4) {
     return null
   }
 
   return {
     namespace: parts[0] || '',
     type: parts[1] || '',
-    identifier: parts[2] || '',
-    version: parts[3] || ''
+    identifier: parts.slice(2, -1).join(':'),
+    version: parts[parts.length - 1] || ''
   }
 }
 
@@ -221,6 +221,18 @@ export function cachePatternToRegExp(pattern: string): RegExp {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&')
   return new RegExp('^' + escaped.replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
 }
+
+/**
+ * KV operations (lists and deletes) an `invalidate()` may still spend. Pass one object to several
+ * calls to share it; `exhausted` is set when matching keys may have been left behind.
+ */
+export interface KvBudget {
+  ops: number
+  exhausted?: boolean
+}
+
+/** For a request that only clears caches, so it can use most of the invocation's allowance. */
+export const KV_ADMIN_INVALIDATE_BUDGET = 900
 
 /**
  * Create a pattern for cache invalidation

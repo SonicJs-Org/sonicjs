@@ -7,7 +7,7 @@
  * 3. Database (fallback, source of truth)
  */
 
-import { CacheConfig, CacheStats, cachePatternToRegExp, generateCacheKey } from './cache-config.js'
+import { CacheConfig, CacheStats, KvBudget, cachePatternToRegExp, generateCacheKey } from './cache-config.js'
 import { getCurrentTrace, redactKey } from '../../../utils/request-trace'
 import type { CacheOutcome } from '../../../utils/request-trace'
 
@@ -177,12 +177,8 @@ const KV_LIST_LAG_MS = 90_000
 /** Hard cap on tracked recent KV writes per isolate. */
 const MAX_RECENT_KV_WRITES = 500
 
-/**
- * KV operations one `invalidate()` call may spend listing and deleting keys it found by listing.
- * An invocation gets 1000; a write makes two invalidate calls, and the recent-write deletes are
- * bounded by MAX_RECENT_KV_WRITES across all calls, so this leaves room for the rest of the request.
- */
-const KV_LIST_INVALIDATE_BUDGET = 200
+/** An invocation gets 1000 KV operations and a write makes up to three invalidate calls. */
+const KV_INVALIDATE_BUDGET = 200
 
 /**
  * Main cache service with multi-tier support
@@ -414,7 +410,7 @@ export class CacheService {
   /**
    * Invalidate cache entries matching a pattern
    */
-  async invalidate(pattern: string): Promise<number> {
+  async invalidate(pattern: string, budget: KvBudget = { ops: KV_INVALIDATE_BUDGET }): Promise<number> {
     let count = 0
 
     // Invalidate from memory (Tier 1)
@@ -438,6 +434,7 @@ export class CacheService {
         const kv = this.kvNamespace
         const deleted = new Set<string>()
         const deleteKeys = async (keys: string[]) => {
+          budget.ops -= keys.length
           const marks = keys.map(k => this.recentKvWrites.get(k))
           const results = await Promise.allSettled(keys.map(k => kv.delete(k)))
           results.forEach((r, i) => {
@@ -450,28 +447,32 @@ export class CacheService {
 
         // `list()` lags behind `put()`, so first delete matching keys this isolate wrote recently:
         // the listing may not show them yet, and a read right after this write is likely to hit them.
-        await deleteKeys([...this.recentKvWrites.keys()].filter(k => regex.test(k)))
+        // These always run (at most MAX_RECENT_KV_WRITES); what they cost comes off the listing.
+        const recentMatches = () => [...this.recentKvWrites.keys()].filter(k => regex.test(k))
+        await deleteKeys(recentMatches())
 
-        let ops = 0
-        let stopped = false
         let cursor: string | undefined
         try {
           do {
-            if (ops >= KV_LIST_INVALIDATE_BUDGET) { stopped = true; break }
+            if (budget.ops <= 0) { budget.exhausted = true; break }
+            budget.ops--
             const list = await kv.list({ prefix, cursor })
-            ops++
             const matches = list.keys.map(k => k.name).filter(name => regex.test(name) && !deleted.has(name))
-            const batch = matches.slice(0, KV_LIST_INVALIDATE_BUDGET - ops)
+            const batch = matches.slice(0, budget.ops)
             await deleteKeys(batch)
-            ops += batch.length
-            if (batch.length < matches.length) { stopped = true; break }
+            if (batch.length < matches.length) { budget.exhausted = true; break }
             cursor = list.list_complete ? undefined : list.cursor
           } while (cursor)
         } catch (error) {
           console.error('KV cache invalidation error:', error)
         }
-        if (stopped) {
-          console.warn(`[Cache] invalidate(${pattern}) stopped at ${KV_LIST_INVALIDATE_BUDGET} KV operations; remaining entries expire by TTL`)
+
+        // A read that started before the write may have cached its old result during the listing.
+        if (this.config.memoryEnabled) count += this.memoryCache.invalidatePattern(pattern)
+        await deleteKeys(recentMatches())
+
+        if (budget.exhausted) {
+          console.warn(`[Cache] invalidate(${pattern}) ran out of KV operations; remaining entries expire by TTL`)
         }
         await this.pruneRecentKvWrites()
       } catch (error) {

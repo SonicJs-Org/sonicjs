@@ -7,7 +7,7 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { getAllCacheStats, clearAllCaches, getCacheService } from './services/cache.js'
-import { CACHE_CONFIGS, parseCacheKey } from './services/cache-config.js'
+import { CACHE_CONFIGS, KV_ADMIN_INVALIDATE_BUDGET, parseCacheKey, type KvBudget } from './services/cache-config.js'
 import { getRecentInvalidations, getCacheInvalidationStats } from './services/cache-invalidation.js'
 import { warmCommonCaches, warmNamespace, prewarmFilterCombinations } from './services/cache-warming.js'
 import type { FilterDimension } from './services/cache-warming.js'
@@ -201,6 +201,7 @@ app.post('/invalidate', async (c: Context) => {
   }
 
   let totalInvalidated = 0
+  const budget: KvBudget = { ops: KV_ADMIN_INVALIDATE_BUDGET }
 
   if (namespace) {
     // Invalidate from specific namespace
@@ -213,17 +214,18 @@ app.post('/invalidate', async (c: Context) => {
     }
 
     const cache = getCacheService(config)
-    totalInvalidated = await cache.invalidate(pattern)
+    totalInvalidated = await cache.invalidate(pattern, budget)
   } else {
     // Invalidate from all namespaces
     for (const config of Object.values(CACHE_CONFIGS)) {
       const cache = getCacheService(config)
-      totalInvalidated += await cache.invalidate(pattern)
+      totalInvalidated += await cache.invalidate(pattern, budget)
     }
   }
 
   return c.json({
     success: true,
+    complete: !budget.exhausted,
     invalidated: totalInvalidated,
     pattern,
     namespace: namespace || 'all',

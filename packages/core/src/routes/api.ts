@@ -1079,7 +1079,7 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
     if (cacheEnabled) {
       const customTtl = typeof ccCollectionCache?.ttl === 'number' ? ccCollectionCache.ttl : undefined
       await cache.set(cacheKey, responseData, customTtl)
-      if (customTtl) c.header('X-Cache-TTL', customTtl.toString())
+      if (customTtl !== undefined) c.header('X-Cache-TTL', customTtl.toString())
     }
 
     return c.json(responseData)
@@ -1228,7 +1228,7 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
     if (cacheEnabled) {
       const customTtl = typeof collectionCache?.ttl === 'number' ? collectionCache.ttl : undefined
       await cache.set(cacheKey, responseData, customTtl)
-      if (customTtl) c.header('X-Cache-TTL', customTtl.toString())
+      if (customTtl !== undefined) c.header('X-Cache-TTL', customTtl.toString())
     }
     return c.json(responseData)
   } catch (error) {

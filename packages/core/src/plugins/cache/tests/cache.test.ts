@@ -14,6 +14,7 @@ import {
 } from '../services/cache.js'
 import {
   CacheConfig,
+  KvBudget,
   CACHE_CONFIGS,
   getCacheConfig,
   generateCacheKey,
@@ -91,6 +92,13 @@ describe('CacheConfig', () => {
     expect(parsed?.type).toBe('post')
     expect(parsed?.identifier).toBe('123')
     expect(parsed?.version).toBe('v1')
+  })
+
+  it('parses hashed keys and identifiers that contain colons', () => {
+    const hashed = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'x'.repeat(600)}`, 'v1')
+    expect(parseCacheKey(hashed)).toMatchObject({ type: 'collection-content-filtered', version: 'v1' })
+    expect(parseCacheKey(hashed)?.identifier).toMatch(/^blog_post:h:[0-9a-f]{14}$/)
+    expect(parseCacheKey('api:list:faq:{"a":1}:v1')).toEqual({ namespace: 'api', type: 'list', identifier: 'faq:{"a":1}', version: 'v1' })
   })
 
   it('should return null for invalid cache key', () => {
@@ -721,8 +729,33 @@ describe('CacheService - KV Operations', () => {
 
     await cache.invalidate('kv-test:post:*')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:fresh')
-    expect(mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length).toBeLessThanOrEqual(201)
+    expect(mockKv.list.mock.calls.length + mockKv.delete.mock.calls.length).toBeLessThanOrEqual(200)
     expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('deletes every recently written key and takes the cost off the listing budget', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (let i = 0; i < 300; i++) await cache.set(`kv-test:post:${i}`, i)
+    mockKv.list.mockResolvedValue({ keys: [], list_complete: true })
+
+    await cache.invalidate('kv-test:post:*')
+    expect(mockKv.delete).toHaveBeenCalledTimes(300)
+    expect(mockKv.list).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('shares a caller-supplied budget between calls and reports when it runs out', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const names = Array.from({ length: 300 }, (_, i) => ({ name: `kv-test:post:${i}` }))
+    mockKv.list.mockResolvedValue({ keys: names, list_complete: true })
+
+    const budget: KvBudget = { ops: 400 }
+    expect(await cache.invalidate('kv-test:post:*', budget)).toBe(300)
+    expect(budget).toEqual({ ops: 99 })
+    expect(await cache.invalidate('kv-test:post:*', budget)).toBe(98)
+    expect(budget).toEqual({ ops: 0, exhausted: true })
     warn.mockRestore()
   })
 
@@ -1149,7 +1182,30 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     await cache.set(key, { data: ['old'] })
     await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
 
+    expect(kv.list).toHaveBeenCalledTimes(2)
+    expect(errSpy).toHaveBeenCalledWith('KV cache invalidation error:', expect.objectContaining({ message: 'kv list down' }))
     expect(store.has(key)).toBe(false)
+    errSpy.mockRestore()
+  })
+
+  it.each([
+    ['completes', async () => ({ keys: [], list_complete: true })],
+    ['fails', async () => { throw new Error('kv list down') }],
+  ])('deletes a stale list cached while a listing that %s is running', async (_outcome, finish) => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { kv, store } = laggingKv()
+    const cache = new CacheService({ ...config, memoryEnabled: true }, kv)
+    const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
+    ;(kv.list as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      // A read that queried the database before the write finishes here.
+      await cache.set(key, { data: ['old'] })
+      return finish()
+    })
+
+    await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
+
+    expect(store.has(key)).toBe(false)
+    expect(await cache.get(key)).toBeNull()
     errSpy.mockRestore()
   })
 
@@ -1167,8 +1223,10 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
       const key = cache.generateKey('collection-content-filtered', 'blog_post:{}')
       await cache.set(key, { data: ['old'] })
       vi.setSystemTime(Date.now() + 80_000)
+      const before = Date.now()
       await cache.invalidate('lagtest:collection-content-filtered:blog_post:*')
 
+      expect(Date.now() - before).toBeGreaterThanOrEqual(30_000)
       expect(store.has(key)).toBe(false)
     } finally {
       vi.useRealTimers()

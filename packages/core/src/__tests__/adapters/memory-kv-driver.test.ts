@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createMemoryKVDriver } from '../../adapters/kv/memory-kv-driver'
 import type { KVDriver } from '../../adapters/kv/memory-kv-driver'
 
@@ -120,19 +120,42 @@ describe('memory KV driver — list', () => {
   })
 
   it('continues pagination cleanly when later keys expire between pages', async () => {
-    await kv.put('k:01', 'v1')
-    await kv.put('k:02', 'v2', { expirationTtl: 0.005 })
-    await kv.put('k:03', 'v3')
-    await kv.put('k:04', 'v4')
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+      await kv.put('k:01', 'v1')
+      await kv.put('k:02', 'v2', { expirationTtl: 10 })
+      await kv.put('k:03', 'v3')
+      await kv.put('k:04', 'v4')
 
-    const page1 = await kv.list({ prefix: 'k:', limit: 1 })
-    expect(page1.keys.map(k => k.name)).toEqual(['k:01'])
+      const page1 = await kv.list({ prefix: 'k:', limit: 1 })
+      expect(page1.keys.map(k => k.name)).toEqual(['k:01'])
+      expect(page1.list_complete).toBe(false)
+      // Prove k:02 was still alive during page 1 before advancing time past TTL
+      expect(await kv.get('k:02')).toBe('v2')
+
+      vi.advanceTimersByTime(11_000)
+
+      const page2 = await kv.list({ prefix: 'k:', limit: 2, cursor: page1.cursor })
+      expect(page2.keys.map(k => k.name)).toEqual(['k:03', 'k:04'])
+      expect(page2.list_complete).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('orders and paginates Unicode keys by UTF-8 bytes rather than UTF-16 code units', async () => {
+    // U+FF01 ('！') has UTF-8 [0xEF 0xBC 0x81] < U+1F600 ('😀') UTF-8 [0xF0 0x9F 0x98 0x80],
+    // whereas in UTF-16 the surrogate 0xD83D sorts before 0xFF01.
+    await kv.put('u:😀', 'emoji')
+    await kv.put('u:\uFF01', 'fullwidth-bang')
+
+    const page1 = await kv.list({ prefix: 'u:', limit: 1 })
+    expect(page1.keys.map(k => k.name)).toEqual(['u:\uFF01'])
     expect(page1.list_complete).toBe(false)
 
-    await new Promise(r => setTimeout(r, 15))
-
-    const page2 = await kv.list({ prefix: 'k:', limit: 2, cursor: page1.cursor })
-    expect(page2.keys.map(k => k.name)).toEqual(['k:03', 'k:04'])
+    const page2 = await kv.list({ prefix: 'u:', limit: 1, cursor: page1.cursor })
+    expect(page2.keys.map(k => k.name)).toEqual(['u:😀'])
     expect(page2.list_complete).toBe(true)
   })
 })

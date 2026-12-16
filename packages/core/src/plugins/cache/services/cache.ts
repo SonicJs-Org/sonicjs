@@ -421,18 +421,18 @@ export class CacheService {
     // Note: KV doesn't support pattern matching, so we need to list all keys
     // This is expensive and should be used sparingly
     if (this.config.kvEnabled && this.kvNamespace) {
-      try {
-        const regex = new RegExp(
-          '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
-        )
+      const regex = new RegExp(
+        '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
+      )
+      const deleted = new Set<string>()
 
+      try {
         // Use the pattern's literal prefix before the first wildcard when it stays
         // within this namespace, so scoped invalidations don't scan unrelated keys.
         const nsPrefix = this.config.namespace + ':'
         const wildcardIdx = pattern.search(/[*?]/)
         const literalPrefix = wildcardIdx === -1 ? pattern : pattern.slice(0, wildcardIdx)
         const prefix = literalPrefix.startsWith(nsPrefix) ? literalPrefix : nsPrefix
-        const deleted = new Set<string>()
         let cursor: string | undefined
         do {
           const list = await this.kvNamespace.list(cursor ? { prefix, cursor } : { prefix })
@@ -447,10 +447,14 @@ export class CacheService {
           }
           cursor = list.list_complete ? undefined : list.cursor
         } while (cursor)
+      } catch (error) {
+        console.error('KV cache invalidation error:', error)
+      }
 
-        // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
-        // that the listing did not show. Without this, invalidating right after a cache fill
-        // (read list -> write item -> read list) leaves the stale entry in KV for the whole TTL.
+      // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
+      // that the listing did not show. Run independently of `list()` pagination errors so a
+      // later-page failure never skips cleaning up tracked recent writes.
+      try {
         await this.pruneRecentKvWrites()
         for (const [key, writtenAt] of [...this.recentKvWrites]) {
           if (!deleted.has(key) && regex.test(key)) {

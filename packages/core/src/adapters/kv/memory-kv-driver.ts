@@ -76,6 +76,27 @@ export interface MemoryKVOptions {
 export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
   const { persistPath } = options
   const store = new Map<string, KVEntry>()
+  // Lazily built UTF-8-sorted key index so paginated list() avoids O(N^2 log N) re-sorting.
+  let sortedIndex: Array<{ key: string; bytes: Buffer }> | null = null
+
+  function lowerBoundUtf8(
+    entries: Array<{ key: string; bytes: Buffer }>,
+    target: Buffer,
+    strictlyGreater: boolean
+  ): number {
+    let lo = 0
+    let hi = entries.length
+    const threshold = strictlyGreater ? 1 : 0
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (Buffer.compare(entries[mid]!.bytes, target) < threshold) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    return lo
+  }
 
   // Load persisted entries from disk.
   if (persistPath && existsSync(persistPath)) {
@@ -156,12 +177,17 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
       expiresAt = options.expiration * 1000
     }
 
+    const isNew = !store.has(key)
     store.set(key, { value: stored, expiresAt })
+    if (isNew) sortedIndex = null
     persist()
   }
 
   async function del(key: string): Promise<void> {
     store.delete(key)
+    if (sortedIndex && sortedIndex.length > Math.max(256, store.size * 2)) {
+      sortedIndex = null
+    }
     persist()
   }
 
@@ -172,30 +198,46 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
     const now = Date.now()
     const keys: Array<{ name: string; expiration?: number }> = []
 
-    for (const [k, entry] of store) {
+    if (!sortedIndex) {
+      sortedIndex = Array.from(store.keys(), (key) => ({
+        key,
+        bytes: Buffer.from(key),
+      })).sort((a, b) => Buffer.compare(a.bytes, b.bytes))
+    }
+
+    const prefixStart = prefix ? lowerBoundUtf8(sortedIndex, Buffer.from(prefix), false) : 0
+    const cursorStart = afterKey !== undefined ? lowerBoundUtf8(sortedIndex, Buffer.from(afterKey), true) : 0
+    const startIdx = Math.max(prefixStart, cursorStart)
+
+    let hasMore = false
+    for (let i = startIdx; i < sortedIndex.length; i++) {
+      const k = sortedIndex[i]!.key
+      if (prefix && !k.startsWith(prefix)) break
+      const entry = store.get(k)
+      if (!entry) continue
       if (entry.expiresAt != null && entry.expiresAt <= now) {
         store.delete(k)
         continue
       }
-      if (k.startsWith(prefix) && (afterKey === undefined || k > afterKey)) {
-        keys.push({
-          name: k,
-          expiration: entry.expiresAt != null ? Math.floor(entry.expiresAt / 1000) : undefined,
-        })
+      if (keys.length === pageLimit) {
+        hasMore = true
+        break
       }
+      keys.push({
+        name: k,
+        expiration: entry.expiresAt != null ? Math.floor(entry.expiresAt / 1000) : undefined,
+      })
     }
 
-    // Sort lexicographically (matching Cloudflare KV) so keyset cursors remain
-    // stable even when earlier keys are deleted or expire between pages.
-    keys.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    if (sortedIndex.length > Math.max(256, store.size * 2)) {
+      sortedIndex = null
+    }
 
-    const sliced = keys.slice(0, pageLimit)
-    const isComplete = sliced.length === keys.length
-    const lastKey = sliced.at(-1)?.name
+    const lastKey = keys.at(-1)?.name
     return {
-      keys: sliced,
-      list_complete: isComplete,
-      ...(!isComplete && lastKey !== undefined ? { cursor: `after:${lastKey}` } : {}),
+      keys,
+      list_complete: !hasMore,
+      ...(hasMore && lastKey !== undefined ? { cursor: `after:${lastKey}` } : {}),
     }
   }
 

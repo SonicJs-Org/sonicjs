@@ -21,6 +21,7 @@ import {
   hashQueryParams,
   createCachePattern
 } from '../services/cache-config.js'
+import { createMemoryKVDriver } from '../../../adapters/kv/memory-kv-driver.js'
 
 describe('CacheConfig', () => {
   it('should have predefined cache configurations', () => {
@@ -1071,5 +1072,40 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     }
     expect(errSpy).toHaveBeenCalled()
     errSpy.mockRestore()
+  })
+})
+
+describe('CacheService.invalidate with createMemoryKVDriver pagination (>1000 keys)', () => {
+  it('deletes all matching keys across pages without skipping when using memory KV driver', async () => {
+    const kv = createMemoryKVDriver()
+    const totalMatching = 1050
+    for (let i = 0; i < totalMatching; i++) {
+      const key = `api:collection-content-filtered:blog_post:${String(i).padStart(4, '0')}:v1`
+      await kv.put(key, JSON.stringify({ data: [i] }))
+    }
+    await kv.put('api:collection-content-filtered:other:0001:v1', JSON.stringify({ data: ['keep'] }))
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:collection-content-filtered:blog_post:*')
+    expect(removed).toBe(totalMatching)
+
+    const remainingBlog = await kv.list({ prefix: 'api:collection-content-filtered:blog_post:' })
+    expect(remainingBlog.keys).toHaveLength(0)
+
+    const remainingOther = await kv.list({ prefix: 'api:collection-content-filtered:other:' })
+    expect(remainingOther.keys.map(k => k.name)).toEqual([
+      'api:collection-content-filtered:other:0001:v1',
+    ])
   })
 })

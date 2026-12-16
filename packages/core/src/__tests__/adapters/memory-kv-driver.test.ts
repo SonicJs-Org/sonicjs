@@ -91,6 +91,50 @@ describe('memory KV driver — list', () => {
     const result = await kv.list()
     expect(result.keys.map(k => k.name)).not.toContain('exp-key')
   })
+
+  it('paginates stably across cursors when each page is deleted before the next request', async () => {
+    // Insert out of sorted order to verify cursor continuation is independent of insertion order
+    const expected: string[] = []
+    for (let i = 24; i >= 0; i--) {
+      const name = `item:${String(i).padStart(2, '0')}`
+      expected.push(name)
+      await kv.put(name, `v-${i}`)
+    }
+    expected.sort()
+
+    const seen: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await kv.list({ prefix: 'item:', limit: 10, cursor })
+      for (const k of page.keys) {
+        seen.push(k.name)
+        await kv.delete(k.name)
+      }
+      cursor = page.list_complete ? undefined : page.cursor
+    } while (cursor)
+
+    expect(seen).toEqual(expected)
+    const remaining = await kv.list({ prefix: 'item:' })
+    expect(remaining.keys).toEqual([])
+    expect(remaining.list_complete).toBe(true)
+  })
+
+  it('continues pagination cleanly when later keys expire between pages', async () => {
+    await kv.put('k:01', 'v1')
+    await kv.put('k:02', 'v2', { expirationTtl: 0.005 })
+    await kv.put('k:03', 'v3')
+    await kv.put('k:04', 'v4')
+
+    const page1 = await kv.list({ prefix: 'k:', limit: 1 })
+    expect(page1.keys.map(k => k.name)).toEqual(['k:01'])
+    expect(page1.list_complete).toBe(false)
+
+    await new Promise(r => setTimeout(r, 15))
+
+    const page2 = await kv.list({ prefix: 'k:', limit: 2, cursor: page1.cursor })
+    expect(page2.keys.map(k => k.name)).toEqual(['k:03', 'k:04'])
+    expect(page2.list_complete).toBe(true)
+  })
 })
 
 describe('memory KV driver — getWithMetadata', () => {

@@ -167,7 +167,8 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
 
   async function list(options: KVListOptions = {}): Promise<KVListResult> {
     const { prefix = '', limit = 1000, cursor } = options
-    const offset = cursor ? Math.max(0, Number.parseInt(cursor, 10) || 0) : 0
+    const afterKey = cursor?.startsWith('after:') ? cursor.slice('after:'.length) : undefined
+    const pageLimit = Math.max(1, limit)
     const now = Date.now()
     const keys: Array<{ name: string; expiration?: number }> = []
 
@@ -176,7 +177,7 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
         store.delete(k)
         continue
       }
-      if (k.startsWith(prefix)) {
+      if (k.startsWith(prefix) && (afterKey === undefined || k > afterKey)) {
         keys.push({
           name: k,
           expiration: entry.expiresAt != null ? Math.floor(entry.expiresAt / 1000) : undefined,
@@ -184,13 +185,17 @@ export function createMemoryKVDriver(options: MemoryKVOptions = {}): KVDriver {
       }
     }
 
-    const sliced = keys.slice(offset, offset + limit)
-    const nextOffset = offset + sliced.length
-    const list_complete = nextOffset >= keys.length
+    // Sort lexicographically (matching Cloudflare KV) so keyset cursors remain
+    // stable even when earlier keys are deleted or expire between pages.
+    keys.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+
+    const sliced = keys.slice(0, pageLimit)
+    const isComplete = sliced.length === keys.length
+    const lastKey = sliced.at(-1)?.name
     return {
       keys: sliced,
-      list_complete,
-      ...(list_complete ? {} : { cursor: String(nextOffset) }),
+      list_complete: isComplete,
+      ...(!isComplete && lastKey !== undefined ? { cursor: `after:${lastKey}` } : {}),
     }
   }
 

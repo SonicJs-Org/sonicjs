@@ -13,6 +13,7 @@ import { setEmailService, resetEmailService } from '../../services/email/email-s
 import { createTestD1, type TestD1 } from '../utils/d1-sqlite'
 
 const SITE = 'https://sonic.test'
+const SERVED = 'https://cms.example.org'
 const EVIL = 'https://evil.example'
 const EMAIL = 'victim@reset.test'
 
@@ -29,8 +30,8 @@ function makeApp(env: Record<string, unknown>) {
   return app
 }
 
-function requestReset(app: Hono, url = `${SITE}/auth/request-password-reset`) {
-  return app.request(url, {
+function requestReset(app: Hono) {
+  return app.request(`${SERVED}/auth/request-password-reset`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: EVIL },
     body: new URLSearchParams({ email: EMAIL }),
@@ -65,7 +66,7 @@ afterEach(() => {
 })
 
 describe('password reset link origin', () => {
-  it('uses BETTER_AUTH_URL, not the Origin header', async () => {
+  it('uses BETTER_AUTH_URL, not the request URL or the Origin header', async () => {
     const res = await requestReset(makeApp({ BETTER_AUTH_URL: `${SITE}/` }))
     expect(res.status).toBe(200)
     const link = sentLink()
@@ -74,22 +75,22 @@ describe('password reset link origin', () => {
   })
 
   it('falls back to the URL the request was served on, not the Origin header', async () => {
-    const res = await requestReset(makeApp({}), 'https://cms.example.org/auth/request-password-reset')
+    const res = await requestReset(makeApp({}))
     expect(res.status).toBe(200)
     const link = sentLink()
-    expect(link.startsWith('https://cms.example.org/auth/reset-password?token=')).toBe(true)
+    expect(link.startsWith(`${SERVED}/auth/reset-password?token=`)).toBe(true)
     expect(link).not.toContain('evil.example')
   })
 
   it.each(['not a url', 'localhost:8787'])('falls back to the request URL when BETTER_AUTH_URL is %j', async (configured) => {
-    const res = await requestReset(makeApp({ BETTER_AUTH_URL: configured }), 'https://cms.example.org/auth/request-password-reset')
+    const res = await requestReset(makeApp({ BETTER_AUTH_URL: configured }))
     expect(res.status).toBe(200)
-    expect(sentLink().startsWith('https://cms.example.org/auth/reset-password?token=')).toBe(true)
+    expect(sentLink().startsWith(`${SERVED}/auth/reset-password?token=`)).toBe(true)
   })
 })
 
 describe('invitation link origin', () => {
-  it('admin invite and resend links use BETTER_AUTH_URL, not the Origin header', async () => {
+  it('admin invite and resend links use BETTER_AUTH_URL, not the request URL or the Origin header', async () => {
     const app = new Hono()
     app.use('*', async (c, next) => {
       c.env = { DB: db, BETTER_AUTH_URL: SITE } as never
@@ -98,7 +99,7 @@ describe('invitation link origin', () => {
     })
     app.route('/admin', adminUserRoutes)
     const headers = { 'Content-Type': 'application/x-www-form-urlencoded', Origin: EVIL }
-    const invited = await app.request(`${SITE}/admin/invite-user`, {
+    const invited = await app.request(`${SERVED}/admin/invite-user`, {
       method: 'POST',
       headers,
       body: new URLSearchParams({ email: 'new@reset.test', first_name: 'New', last_name: 'User', role: 'viewer' }),
@@ -107,7 +108,7 @@ describe('invitation link origin', () => {
     const body = (await invited.json()) as { invitation_link: string; user: { id: string } }
     expect(body.invitation_link.startsWith(`${SITE}/auth/accept-invitation?token=`)).toBe(true)
 
-    const resent = await app.request(`${SITE}/admin/resend-invitation/${body.user.id}`, { method: 'POST', headers })
+    const resent = await app.request(`${SERVED}/admin/resend-invitation/${body.user.id}`, { method: 'POST', headers })
     expect(resent.status).toBe(200)
     const again = (await resent.json()) as { invitation_link: string }
     expect(again.invitation_link.startsWith(`${SITE}/auth/accept-invitation?token=`)).toBe(true)

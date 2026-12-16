@@ -513,9 +513,10 @@ test.describe('Invitation links use the site URL @auth', () => {
       expect(body.invitation_link).not.toContain('evil.example')
       expect(body.invitation_link.startsWith(`${new URL(TEST_ORIGIN).origin}/auth/accept-invitation?token=`)).toBe(true)
     } finally {
-      await page.request.delete(`/admin/cancel-invitation/${body.user.id}`, {
+      const cancelled = await page.request.delete(`/admin/cancel-invitation/${body.user.id}`, {
         headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
       })
+      expect.soft(cancelled.status()).toBe(200)
     }
   })
 })

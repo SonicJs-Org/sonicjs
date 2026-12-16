@@ -13,6 +13,7 @@ vi.mock('../../../../middleware/auth', async (importOriginal) => ({
 }))
 
 const SITE = 'https://sonic.test'
+const TENANT = 'https://acme.example.org'
 const EVIL = 'https://evil.example'
 
 let db: TestD1
@@ -50,17 +51,17 @@ afterEach(() => {
 })
 
 describe('tenant invitation link origin', () => {
-  it('invite and resend emails use BETTER_AUTH_URL, not the Origin header', async () => {
+  it('invite and resend emails use BETTER_AUTH_URL, not the request URL or the Origin header', async () => {
     const app = makeApp()
     const headers = { 'Content-Type': 'application/x-www-form-urlencoded', Origin: EVIL }
-    const invited = await app.request(`${SITE}/admin/tenants/acme/invitations`, {
+    const invited = await app.request(`${TENANT}/admin/tenants/acme/invitations`, {
       method: 'POST',
       headers,
       body: new URLSearchParams({ email: 'new@acme.test', role: 'viewer' }),
     })
     expect(invited.status).toBe(302)
     const { id } = db.raw.prepare('SELECT id FROM auth_tenant_invitation').get() as { id: string }
-    const resent = await app.request(`${SITE}/admin/tenants/acme/invitations/${id}/resend`, { method: 'POST', headers })
+    const resent = await app.request(`${TENANT}/admin/tenants/acme/invitations/${id}/resend`, { method: 'POST', headers })
     expect(resent.status).toBe(302)
     expect(sent).toHaveLength(2)
     for (const { text } of sent) {

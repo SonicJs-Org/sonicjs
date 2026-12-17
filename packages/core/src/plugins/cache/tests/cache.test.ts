@@ -47,6 +47,131 @@ describe('CacheConfig', () => {
     expect(key).toBe('content:post:123:v1')
   })
 
+  it('should hash cache key when UTF-8 byte length exceeds 512 bytes', () => {
+    const longAscii = 'a'.repeat(520)
+    const asciiKey = generateCacheKey('api', 'content-filtered', longAscii, 'v1')
+    expect(new TextEncoder().encode(asciiKey).length).toBeLessThanOrEqual(512)
+    expect(asciiKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+
+    // 200 CJK characters = 200 UTF-16 code units (<= 512) but 600 UTF-8 bytes (> 512)
+    const multiByte = '漢'.repeat(200)
+    const multiByteKey = generateCacheKey('api', 'content-filtered', multiByte, 'v1')
+    expect(new TextEncoder().encode(multiByteKey).length).toBeLessThanOrEqual(512)
+    expect(multiByteKey).toMatch(/^api:content-filtered:h:[0-9a-f]{14}:v1$/)
+  })
+
+  it('should preserve collection prefix and invalidate hashed multibyte collection-filtered keys in memory and KV', async () => {
+    const encoder = new TextEncoder()
+    const multiByteFilter = `blog_post:${'漢'.repeat(200)}`
+    const key = generateCacheKey('api', 'collection-content-filtered', multiByteFilter, 'v1')
+    expect(encoder.encode(key).length).toBeLessThanOrEqual(512)
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
+    expect(parseCacheKey(key)).toBeNull()
+
+    const kvStore = new Map<string, string>()
+    const assertKvKeyLimit = (k: string) => {
+      if (encoder.encode(k).length > 512) {
+        throw new Error(`KV key length exceeded 512 bytes: ${encoder.encode(k).length}`)
+      }
+    }
+    const mockKv = {
+      get: vi.fn(async (k: string, t?: string) => {
+        assertKvKeyLimit(k)
+        const v = kvStore.get(k)
+        return v === undefined ? null : t === 'json' ? JSON.parse(v) : v
+      }),
+      put: vi.fn(async (k: string, v: string) => {
+        assertKvKeyLimit(k)
+        kvStore.set(k, v)
+      }),
+      delete: vi.fn(async (k: string) => {
+        assertKvKeyLimit(k)
+        kvStore.delete(k)
+      }),
+      list: vi.fn(async ({ prefix }: { prefix?: string } = {}) => ({
+        keys: [...kvStore.keys()].filter(k => !prefix || k.startsWith(prefix)).map(name => ({ name })),
+        list_complete: true,
+      })),
+    } as unknown as KVNamespace
+
+    const svc = new CacheService(
+      { ttl: 300, kvEnabled: true, memoryEnabled: true, namespace: 'api', invalidateOn: [], version: 'v1' },
+      mockKv
+    )
+    await svc.set(key, { docs: ['post-1'] })
+    expect(kvStore.has(key)).toBe(true)
+    expect(await svc.get(key)).toEqual({ docs: ['post-1'] })
+
+    await svc.invalidate('api:collection-content-filtered:blog_post:*')
+    expect(kvStore.has(key)).toBe(false)
+    expect(await svc.get(key)).toBeNull()
+  })
+
+  it('should enforce 512 UTF-8 byte limit and preserve invalidation prefix when metadata/version overflows', async () => {
+    const encoder = new TextEncoder()
+
+    // Multibyte version > 512 bytes: must stay <= 512 UTF-8 bytes, retain namespace:type prefix,
+    // and remain distinguishable from unhashed keys in parseCacheKey().
+    const keyV1 = generateCacheKey('api', 'post', '123', '界'.repeat(500))
+    const keyV2 = generateCacheKey('api', 'post', '123', '界'.repeat(501))
+    expect(encoder.encode(keyV1).length).toBeLessThanOrEqual(512)
+    expect(encoder.encode(keyV2).length).toBeLessThanOrEqual(512)
+    expect(keyV1).toMatch(/^api:post:h:[0-9a-f]{14}:h$/)
+    expect(keyV1).not.toBe(keyV2)
+    expect(parseCacheKey(keyV1)).toBeNull()
+
+    // Oversized type: falls back to namespace-scoped prefix so namespace invalidation still matches
+    const longTypeKey = generateCacheKey('ns', 't'.repeat(520), '123', 'v1')
+    expect(encoder.encode(longTypeKey).length).toBeLessThanOrEqual(512)
+    expect(longTypeKey).toMatch(/^ns:h:[0-9a-f]{14}:h:h$/)
+
+    // Custom namespace containing ':' must still have >= 5 parts so parseCacheKey() returns null
+    const colonNsLongTypeKey = generateCacheKey('a:b', 't'.repeat(520), '123', 'v1')
+    expect(encoder.encode(colonNsLongTypeKey).length).toBeLessThanOrEqual(512)
+    expect(colonNsLongTypeKey).toMatch(/^a:b:h:[0-9a-f]{14}:h:h$/)
+    expect(parseCacheKey(colonNsLongTypeKey)).toBeNull()
+
+    // Long collection-content-filtered identifier + oversized version overflows collectionScoped
+    // and must fall back to collectionDigest with the :h suffix while preserving collection prefix
+    const colDigestV1 = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'漢'.repeat(200)}`, 'v'.repeat(500))
+    const colDigestV2 = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'漢'.repeat(200)}`, 'w'.repeat(500))
+    expect(encoder.encode(colDigestV1).length).toBeLessThanOrEqual(512)
+    expect(colDigestV1).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:h$/)
+    expect(colDigestV1).not.toBe(colDigestV2)
+    expect(parseCacheKey(colDigestV1)).toBeNull()
+    expect(parseCacheKey(longTypeKey)).toBeNull()
+
+    // Oversized multibyte namespace: falls back to pure ASCII digest <= 512 bytes
+    const longNsKey = generateCacheKey('界'.repeat(200), 'post', '123', 'v1')
+    expect(encoder.encode(longNsKey).length).toBeLessThanOrEqual(512)
+    expect(longNsKey).toMatch(/^h:[0-9a-f]{14}$/)
+    expect(parseCacheKey(longNsKey)).toBeNull()
+
+    // Verify namespace invalidation deletes fallback keys in both memory and KV
+    const kvStore = new Map<string, string>()
+    const mockKv = {
+      get: vi.fn(async (k: string, t?: string) => {
+        const v = kvStore.get(k)
+        return v === undefined ? null : t === 'json' ? JSON.parse(v) : v
+      }),
+      put: vi.fn(async (k: string, v: string) => { kvStore.set(k, v) }),
+      delete: vi.fn(async (k: string) => { kvStore.delete(k) }),
+      list: vi.fn(async ({ prefix }: { prefix?: string } = {}) => ({
+        keys: [...kvStore.keys()].filter(k => !prefix || k.startsWith(prefix)).map(name => ({ name })),
+        list_complete: true,
+      })),
+    } as unknown as KVNamespace
+    const svc = new CacheService(
+      { ttl: 300, kvEnabled: true, memoryEnabled: true, namespace: 'ns', invalidateOn: [], version: 'v1' },
+      mockKv
+    )
+    await svc.set(longTypeKey, { stale: true })
+    expect(kvStore.has(longTypeKey)).toBe(true)
+    await svc.invalidate('ns:*')
+    expect(kvStore.has(longTypeKey)).toBe(false)
+    expect(await svc.get(longTypeKey)).toBeNull()
+  })
+
   it('should parse cache key correctly', () => {
     const key = 'content:post:123:v1'
     const parsed = parseCacheKey(key)
@@ -61,6 +186,17 @@ describe('CacheConfig', () => {
   it('should return null for invalid cache key', () => {
     const parsed = parseCacheKey('invalid:key')
     expect(parsed).toBeNull()
+  })
+
+  it('should round-trip valid four-part keys whose identifier is "h" and 14-hex version', () => {
+    const key = generateCacheKey('content', 'post', 'h', '0123456789abcd')
+    expect(key).toBe('content:post:h:0123456789abcd')
+    expect(parseCacheKey(key)).toEqual({
+      namespace: 'content',
+      type: 'post',
+      identifier: 'h',
+      version: '0123456789abcd',
+    })
   })
 
   it('should hash query parameters consistently', () => {

@@ -55,6 +55,7 @@ import { stripePlugin } from './plugins/core-plugins/stripe-plugin'
 import { formsPlugin } from './plugins/core-plugins/forms-plugin'
 import { requireAuth, requireRole, requireRbac, AuthManager } from './middleware/auth'
 import { createAuth } from './auth/config'
+import { isActiveAccount } from './auth/account-status'
 import { guardPasswordlessSecondFactor } from './auth/passwordless-second-factor-guard'
 import { adminRbacRoutes } from './routes/admin-rbac'
 import { pluginMenuMiddleware } from './middleware/plugin-menu'
@@ -548,7 +549,10 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
       const requestBaseURL = `${reqUrl.protocol}//${reqUrl.host}`
       const auth = createAuth(c.env, config.auth?.extendBetterAuth, requestBaseURL)
       const session = await auth.api.getSession({ headers: c.req.raw.headers })
-      if (session?.user) {
+      if (session?.user && !(await isActiveAccount(c.env.DB, session.user.id))) {
+        // Better Auth's own /auth/* endpoints read the session themselves, so end it as well as ignoring it.
+        await (await auth.$context).internalAdapter.deleteUserSessions(session.user.id)
+      } else if (session?.user) {
         const u = session.user as { id: string; email: string; role?: string; isSuperAdmin?: boolean }
         const s = session.session as {
           id: string; userId: string; token: string
@@ -595,7 +599,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
         try {
           const secret = (c.env as any)?.JWT_SECRET
           const payload = await AuthManager.verifyToken(token, secret)
-          if (payload) {
+          if (payload && (await isActiveAccount(c.env.DB, payload.userId))) {
             c.set('user', {
               userId: payload.userId,
               email: payload.email,

@@ -14,6 +14,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
 import { ensureTwoFactorRequiredColumn } from '../services/migrations'
+import { endUserSessions } from '../auth/account-status'
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -1100,6 +1101,10 @@ userRoutes.put('/users/:id', async (c) => {
       sanitizedCustom = sanitized
     }
 
+    if (userId === user!.userId && !isActive) {
+      return c.html(renderAlert({ type: 'error', message: 'You cannot deactivate your own account.', dismissible: true }))
+    }
+
     // Validate required fields
     if (!email) {
       return c.html(renderAlert({
@@ -1164,14 +1169,17 @@ userRoutes.put('/users/:id', async (c) => {
       UPDATE auth_user SET
         first_name = ?, last_name = ?, email = ?,
         phone = ?, role = ?, is_active = ?, email_verified = ?,
-        updated_at = ?
+        updated_at = ?,
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE invitation_token END
       WHERE id = ?
     `)
 
     await updateStmt.bind(
       firstName, lastName, email,
       phone, role, isActive ? 1 : 0, emailVerified ? 1 : 0,
-      Date.now(), userId
+      Date.now(),
+      isActive ? 1 : 0, // only a pending invitee who stays inactive keeps their invitation
+      userId
     ).run()
 
     // Update password if provided (and the credential row Better Auth signs in with)
@@ -1184,6 +1192,8 @@ userRoutes.put('/users/:id', async (c) => {
         ...syncCredentialPassword(db, userId, passwordHash),
       ])
     }
+
+    if (!isActive) await endUserSessions(c.env, userId, new URL(c.req.url).origin)
 
     // Check if any profile field has data
     const hasProfileData = profileDisplayName
@@ -1250,9 +1260,10 @@ userRoutes.post('/users/:id/toggle', async (c) => {
 
     // Toggle user status
     const toggleStmt = db.prepare(`
-      UPDATE auth_user SET is_active = ?, updated_at = ? WHERE id = ?
+      UPDATE auth_user SET is_active = ?, invitation_token = NULL, updated_at = ? WHERE id = ?
     `)
     await toggleStmt.bind(active ? 1 : 0, Date.now(), userId).run()
+    if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin)
 
     // Log the activity
     await logActivity(
@@ -1323,9 +1334,10 @@ userRoutes.delete('/users/:id', async (c) => {
     } else {
       // Soft delete - deactivate by setting is_active = 0
       const deleteStmt = db.prepare(`
-        UPDATE auth_user SET is_active = 0, updated_at = ? WHERE id = ?
+        UPDATE auth_user SET is_active = 0, invitation_token = NULL, updated_at = ? WHERE id = ?
       `)
       await deleteStmt.bind(Date.now(), userId).run()
+      await endUserSessions(c.env, userId, new URL(c.req.url).origin)
 
       // Log the activity
       await logActivity(

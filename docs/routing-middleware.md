@@ -100,7 +100,8 @@ const payload = await AuthManager.verifyToken(token, c.env.JWT_SECRET)
 // Returns: { userId, email, role, exp, iat } or null
 
 // Or, from inside a Hono handler, let the helper extract the token
-// (Authorization header / auth_token cookie) and secret for you:
+// (Authorization header / auth_token cookie) and secret for you. It also returns
+// null once the account is deactivated or deleted, which verifyToken does not check:
 const payload = await AuthManager.verifyAuthRequest(c)
 
 // Hash password

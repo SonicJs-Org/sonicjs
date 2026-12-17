@@ -1,7 +1,9 @@
 import { sign, verify } from 'hono/jwt'
 import { Context, Next } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
+import type { D1Database } from '@cloudflare/workers-types'
 import { RbacService } from '../services/rbac'
+import { isActiveAccount } from '../auth/account-status'
 
 type JWTPayload = {
   userId: string
@@ -254,7 +256,7 @@ export class AuthManager {
    * binding from `c.env`. Reads the token from the `Authorization: Bearer …`
    * header first, then falls back to the `auth_token` cookie. Returns the
    * decoded payload, or null when the token is missing, malformed, expired,
-   * or signed with a different secret.
+   * signed with a different secret, or its account is deactivated or deleted.
    *
    * Use this from custom Hono routes mounted alongside SonicJS — it
    * resolves the secret the same way `requireAuth()` does, without forcing
@@ -266,8 +268,10 @@ export class AuthManager {
       token = getCookie(c, 'auth_token')
     }
     if (!token) return null
-    const secret = (c.env as any)?.JWT_SECRET
-    return await AuthManager.verifyToken(token, secret)
+    const { JWT_SECRET, DB } = ((c.env as any) ?? {}) as { JWT_SECRET?: string; DB?: D1Database }
+    const payload = await AuthManager.verifyToken(token, JWT_SECRET)
+    if (payload && DB && !(await isActiveAccount(DB, payload.userId).catch(() => false))) return null
+    return payload
   }
 
   static async hashPassword(password: string): Promise<string> {

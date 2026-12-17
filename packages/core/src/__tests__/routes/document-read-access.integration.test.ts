@@ -14,6 +14,7 @@ import { createDocumentReadAccess } from '../../services/document-read-access'
 import apiDocumentsRoutes from '../../routes/api-documents'
 import { execList, execGet } from '../../plugins/core-plugins/mcp-plugin/tools/documents'
 import { AISearchService } from '../../plugins/core-plugins/ai-search-plugin/services/ai-search'
+import { FTS_SETTINGS_KEY } from '../../plugins/core-plugins/ai-search-plugin/services/fts-settings.service'
 import siteSettings from '../../collections/site-settings.collection'
 
 describe('document reads use every held RBAC role', () => {
@@ -325,6 +326,18 @@ describe('document reads use every held RBAC role', () => {
       expect(r.results.length).toBe(100)
       expect(queries).toBeLessThan(20)
     }
+  })
+
+  it('search: only anonymous results are shared through the cache', async () => {
+    const store = new Map([[FTS_SETTINGS_KEY, JSON.stringify({ cacheTtlSeconds: 60 })]])
+    const kv = { get: async (k: string) => store.get(k) ?? null, put: async (k: string, v: string) => void store.set(k, v) }
+    const count = async (principalSet: any[]) =>
+      (await new AISearchService(db, undefined, undefined, 'default', kv as any)
+        .searchKeyword({ query: 'Note one', mode: 'keyword' }, { enabled: true, selected_collections: [], results_limit: 20 }, principalSet)).results.length
+    expect(await count(principals('Multi'))).toBe(1)
+    expect(await count(anon)).toBe(0)
+    expect(store.size).toBe(2) // the settings and the anonymous result
+    expect(await count(principals('Multi'))).toBe(1)
   })
 
   it('search: a repeated collection filter stays under D1\'s 100 binds', async () => {

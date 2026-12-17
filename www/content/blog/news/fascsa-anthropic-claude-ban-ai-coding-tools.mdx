@@ -1,0 +1,78 @@
+---
+title: "The Anthropic Claude Ban: What FASCSA Means for Teams Using AI Coding Tools"
+description: "The Department of War excluded Anthropic's Claude under FASCSA, and a D.C. Circuit ruling upheld it. Here's what the order actually covers, and which AI coding and code review tools it reaches beyond Claude Code itself."
+keywords:
+  - "FASCSA Anthropic"
+  - "Claude banned government"
+  - "Department of War AI ban"
+  - "Anthropic FASCSA exclusion"
+  - "Claude Code government"
+category: "news"
+tags:
+  - "ai-code-review"
+  - "government"
+  - "anthropic"
+  - "policy"
+publishedAt: "2026-12-02"
+updatedAt: "2026-12-02"
+author:
+  name: "SonicJS Team"
+  twitter: "sonicjs"
+  github: "lane711/sonicjs"
+featuredImage:
+  url: "/images/blog/fascsa-anthropic-claude-ban-ai-coding-tools/hero.png"
+  alt: "A digital gate blocking an abstract AI chat icon, representing a policy exclusion"
+  width: 1536
+  height: 1024
+structuredData:
+  type: "TechArticle"
+  faqItems:
+    - question: "What is FASCSA?"
+      answer: "The Federal Acquisition Supply Chain Security Act, the authority the Department of War's Secretary used to determine that using Anthropic's Claude in department systems is a significant supply-chain risk."
+    - question: "When did the Department of War exclude Anthropic's Claude?"
+      answer: "The Secretary of War made the determination on March 3, 2026. The department's CIO ordered Anthropic products removed from department systems within 180 days and barred contractors from using them in department work on March 6, 2026. The D.C. Circuit upheld the exclusion 2-1 on September 25, 2026; Anthropic's petition for rehearing en banc was still pending as of this writing."
+    - question: "Does the Claude exclusion only affect Claude Code?"
+      answer: "No. Greptile's self-hosted build requires Claude to function, and at least ten other tools' hosted services may route code to Claude as part of normal operation, per their own documentation. Whether that routing counts as 'using Claude' under the order is a question for each contracting officer, not something the order itself resolves."
+---
+
+# The Anthropic Claude Ban: What FASCSA Means for Teams Using AI Coding Tools
+
+If your team uses AI coding or code review tools and touches any Department of War contract, there's a ruling from earlier this year you need to understand — and it reaches further than "don't use Claude Code." Here's what actually happened, what it covers, and where the open questions still are.
+
+## What actually happened
+
+On March 3, 2026, the Secretary of War made a determination under the Federal Acquisition Supply Chain Security Act (FASCSA) that using Anthropic's Claude models in department systems is a significant supply-chain risk. Three days later, on March 6, the department's Chief Information Officer ordered Anthropic products removed from department systems within 180 days, and barred contractors from using them in their work for the department.
+
+Anthropic challenged the exclusion. On September 25, 2026, the D.C. Circuit upheld it in a 2-1 ruling. Anthropic's petition for rehearing en banc was still pending as of this writing, so the legal question isn't fully closed, but the exclusion itself is currently in effect.
+
+Separately — and worth flagging on its own — AWS removed DoD IL4/IL5 compliance scope from every Claude model on Bedrock sometime between its October 1 and November 13, 2026 compliance lists. That's an independent data point suggesting the practical effect of the exclusion is already showing up in cloud infrastructure compliance scoping, not just department policy.
+
+## What FASCSA actually requires, mechanically
+
+One detail that matters for contract managers: under FAR 52.204-30(b)(4), an order like this only reaches an *existing* contract through a solicitation amendment or a contract modification. It doesn't retroactively void contracts automatically. If you're managing a contract that predates March 2026, check whether the order has actually been incorporated into your specific contract yet, rather than assuming blanket applicability.
+
+## It's not just Claude Code
+
+The part of this that's easy to miss: the exclusion is about the Claude model, not a specific product name. That reaches a surprising number of tools once you trace where code actually goes:
+
+- **Is Claude, directly:** Claude Code.
+- **Requires Claude to function, even self-hosted:** Greptile's self-hosted build needs Claude through Anthropic or Bedrock to run at all.
+- **Hosted service may route code to Claude**, per each vendor's own documentation: Bito, CodeRabbit, cubic, Cursor Bugbot, Graphite, Amazon Q Developer, Atlassian Rovo Code Reviewer, Augment Code, Cognition Devin Review, and GitHub Copilot.
+- **Can avoid Claude if self-hosted with your own model:** Qodo, Sourcery, GitLab Duo, Tabnine.
+- **No Claude exposure documented, or unpublished:** Gemini Code Assist and OpenAI Codex document no Claude path; CodeAnt AI doesn't publish which models it uses at all.
+
+That middle category — "hosted service may route code to Claude" — is the one that actually needs a legal read, not a technical one. A vendor whose product isn't named "Claude" and doesn't market itself as an Anthropic wrapper can still, under the hood, send your code to a Claude model as part of its normal review pipeline. Whether using that vendor's hosted service counts as "using Claude" under the department's order is a contracting-officer-level question, and it's not one any vendor's compliance page is incentivized to answer loudly.
+
+## What to actually do about it
+
+If you manage or work on Department of War contracts and use any AI coding or code review tool:
+
+1. **Check whether your contract has actually incorporated the order yet** via a modification or solicitation amendment — it isn't automatic for pre-existing contracts.
+2. **Ask every vendor on your approved tool list, directly, whether their hosted service can route code to Claude**, even if "Claude" doesn't appear anywhere in their marketing. The ten tools listed above all have this exposure per their own published documentation.
+3. **For Greptile specifically**, know that self-hosting doesn't get you out of this — its self-hosted build requires Claude to operate at all, so self-hosting doesn't remove the FASCSA exposure the way it does for comparable tools.
+4. **Treat "self-hosted with a model you control" as the only clean path** if you need certainty here — tools like OpenAI Codex, GitLab Duo, Qodo, and Tabnine support configurations with no Claude dependency at all.
+5. **Watch the en banc petition.** The legal question isn't settled; a reversal would change the calculus, though the AWS Bedrock compliance-scope change suggests the practical effects are already spreading independent of the final legal outcome.
+
+For the full scoring of all 19 major AI code review tools against this and other government-buying criteria — FedRAMP status, Impact Level fit, data terms — see [our government buying guide](/blog/best-ai-code-review-tools-for-government-fedramp). If you're evaluating these tools purely on how well they catch bugs, separate from any compliance question, see [CodeRabbit vs Cubic vs Greptile vs Qodo](/blog/coderabbit-vs-cubic-vs-greptile-vs-qodo).
+
+*This is reporting on a legal and policy development, not legal advice. Talk to your contracting officer and counsel before making a procurement decision based on this.*

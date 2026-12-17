@@ -1,0 +1,107 @@
+---
+title: "Best AI Code Review Tools for Government Work: FedRAMP and DoD Impact Level Guide (IL2-IL6)"
+description: "A tool-by-tool guide to which AI code review products you can actually use on government and regulated code, scored on FedRAMP status, DoD Impact Level fit, and data-handling terms."
+keywords:
+  - "FedRAMP AI code review"
+  - "AI coding tools government"
+  - "DoD impact level AI tools"
+  - "self-hosted AI code review government"
+  - "AI code review CUI"
+category: "guides"
+tags:
+  - "ai-code-review"
+  - "government"
+  - "fedramp"
+  - "compliance"
+publishedAt: "2026-12-02"
+updatedAt: "2026-12-02"
+author:
+  name: "SonicJS Team"
+  twitter: "sonicjs"
+  github: "lane711/sonicjs"
+featuredImage:
+  url: "/images/blog/best-ai-code-review-tools-for-government-fedramp/hero.png"
+  alt: "A secure government data center with a shield and lock icon over a code review interface"
+  width: 1536
+  height: 1024
+structuredData:
+  type: "TechArticle"
+  faqItems:
+    - question: "Is any AI code review tool authorized at DISA Impact Level 4 or above?"
+      answer: "No AI code review tool's review feature holds its own DISA Impact Level authorization as of this writing. Above IL2, the viable path is a self-hosted tool that sends code only to a model you run, or to a model service separately authorized at that level (such as GPT on Amazon Bedrock in AWS GovCloud)."
+    - question: "Can CodeRabbit be used for government or CUI data?"
+      answer: "No. CodeRabbit's terms of service explicitly bar uploading CUI, covered defense information, or other government data, regardless of hosting model."
+    - question: "Does the Anthropic Claude exclusion affect tools other than Claude Code?"
+      answer: "Yes. Several AI code review tools either are Claude (Claude Code), require Claude to self-host (Greptile), or route code to Claude as part of a hosted service (including Bito, CodeRabbit, cubic, Cursor Bugbot, Graphite, Amazon Q Developer, and others). Whether that routing counts as 'using Claude' under the Department of War's order is a question for your contracting officer."
+---
+
+# Best AI Code Review Tools for Government Work: FedRAMP and DoD Impact Level Guide (IL2-IL6)
+
+Picking an AI code review tool for a government contract or regulated environment is a different exercise than picking one for a startup. "Catches the most bugs" stops being the first filter; "is this vendor, and this specific feature, legally and technically allowed to touch this code" is. We scored 19 major AI code review tools against that question, covering origin, FedRAMP status, Impact Level fit, and contract terms.
+
+The short version: of 19 tools, 9 are fully US-made, 7 are partly US-made (a US company with meaningful foreign ownership, founders, or core engineering — or a foreign product a US company has acquired), and 3 are not US-made at all. No tool's AI review feature currently holds its own DISA Impact Level authorization.
+
+## How to read Impact Level fit
+
+A few ground rules before the tables, because this is where most buying mistakes happen:
+
+- **An authorization belongs to a specific hosted feature, not to a vendor.** Several vendors hold a real FedRAMP authorization for their platform that explicitly excludes the AI review feature. GitLab's FedRAMP boundary leaves out Duo Code Review. Atlassian's leaves out its Code Reviewer. OpenAI's leaves out the managed Codex GitHub review. Always check the authorization's boundary, not just whether the vendor name appears in the FedRAMP Marketplace.
+- **IL2** means the review feature itself sits inside a FedRAMP boundary (Class C or D).
+- **IL4 and IL5** require either a DISA provisional authorization at that level (none exists here for a review feature specifically) or a self-hosted deployment inside your own IL4/IL5 environment, sending code only to a model you run or one separately authorized at that level — for example, GPT models on Amazon Bedrock in AWS GovCloud.
+- **IL6** is classified-environment territory. This analysis only counts a fully offline deployment with a model hosted inside the enclave; DISA separately authorizes some cloud services at IL6, which is a different, narrower path than what's scored here.
+
+## Shortlist by Impact Level
+
+- **IL2 — vendor-hosted, US-made:** Cognition Devin Review (in process, FedRAMP High); GitHub Copilot (pending agency ATO, FedRAMP certification pending).
+- **IL2 — self-hosted, US-made:** OpenAI Codex (the Codex CLI run in your own CI — not the managed GitHub review, which sits outside FedRAMP).
+- **IL4/IL5 — self-hosted, US-made:** OpenAI Codex (Codex CLI with a model on Bedrock GovCloud, which AWS lists at IL4/IL5). No vendor-hosted option exists at these levels today.
+- **IL6 — fully offline:** OpenAI Codex (Codex CLI paired with a local open-weight model you host). This is the only option in this analysis that clears the bar for a fully air-gapped deployment.
+- **Partly US-made, self-host options worth knowing about:** GitLab Duo and Tabnine both support self-hosting with a model you control, up through air-gapped IL6-style deployments — but both carry deductions (GitLab Duo consolidates a Chinese joint venture that sells GitLab in mainland China; Tabnine's CI pull-request review CLI is being deprecated).
+
+## Trust score: how far you can trust each tool with your code
+
+We built a scoring rubric (0-100) covering origin (US-made status), federal vetting (FedRAMP/DISA presence), code control (how locked-down the deployment can be), data terms, and government track record — then applied deductions for things like foreign-adversary ties, Claude exposure under the FASCSA exclusion, or terms that bar government data outright.
+
+| Tool | Made in US | Score | Rating |
+| --- | --- | ---: | --- |
+| OpenAI Codex | yes | 84 | High |
+| GitHub Copilot | yes | 65 | Moderate |
+| Claude Code | yes | 56 | Excluded (FASCSA) |
+| GitLab Duo | partly | 56 | Low |
+| Gemini Code Assist | yes | 52 | Low |
+| Amazon Q Developer | yes | 51 | Low |
+| Tabnine | partly | 50 | Low |
+| Cognition Devin Review | yes | 48 | Low |
+| Cursor Bugbot | yes | 45 | Low |
+| Graphite | yes | 45 | Low |
+| Greptile | yes | 42 | Excluded (FASCSA) |
+| Qodo | no | 40 | Excluded: not US-made |
+| CodeAnt AI | partly | 36 | Very low |
+| CodeRabbit | partly | 32 | Excluded (CUI terms) |
+| Sourcery | no | 32 | Excluded: not US-made |
+| Atlassian Rovo Code Reviewer | partly | 31 | Very low |
+| Bito | partly | 26 | Very low |
+| Augment Code | partly | 21 | Very low |
+| cubic | no | 0 | Excluded: not US-made |
+
+Three findings override the numeric band entirely and force an "Excluded" rating regardless of score: not being US-made at all (Qodo, Sourcery, cubic); requiring or being Claude under the Department of War's FASCSA exclusion (Claude Code, Greptile); and terms of service that outright bar CUI or other government data (CodeRabbit). See [our full writeup on the FASCSA exclusion](/blog/fascsa-anthropic-claude-ban-ai-coding-tools) for what that specific ruling means and which tools it actually touches — it's more than just Claude Code.
+
+## The tools that look fine until you read the fine print
+
+A handful of specific issues came up repeatedly in the research that are easy to miss from a vendor's marketing page alone:
+
+- **"Self-hosted" doesn't always mean your code stays with you.** Several self-hosted builds still call out to a vendor-chosen or third-party model by default. Confirm the model path, not just the deployment location.
+- **FedRAMP authorization and AI-feature authorization are not the same thing**, as noted above — GitLab, Atlassian, and OpenAI all have real FedRAMP packages that explicitly exclude the AI review product in question.
+- **"Partly US-made" covers a wide range.** It includes companies like GitLab (no single headquarters, staff across ~60 countries, consolidates a Chinese joint venture for its China-market product) and Tabnine (Israeli product company now owned by an Austin-headquartered parent). Read the specific deduction reasons, not just the label.
+- **Claude exposure is indirect for most of the affected tools.** Bito, CodeRabbit, cubic, Cursor Bugbot, Graphite, Amazon Q Developer, Atlassian Rovo Code Reviewer, Augment Code, Cognition Devin Review, and GitHub Copilot can all, per their own documentation, route code to Claude as part of a hosted service. Whether that constitutes "using Claude" under the Department of War's order is a question for your contracting officer, not something a vendor's compliance page will resolve for you.
+
+## What to actually do with this
+
+1. **Identify your required Impact Level first**, not your preferred feature set. It eliminates most of the list immediately.
+2. **Ask the vendor for the exact FedRAMP package boundary**, not just whether they appear in the Marketplace — request the specific product/feature name in the authorization.
+3. **For anything above IL2, assume self-hosting with a model you control** is the only realistic path today, since no review feature here holds a DISA PA at IL4+.
+4. **If your work touches Department of War contracts, get a contracting officer's read on Claude exposure** before adopting any tool on the "hosted service may send code to Claude" list above — don't assume a vendor's own compliance page has already resolved that question in your favor.
+
+Pricing for the tools that do clear your compliance bar is in [AI code review tools pricing compared](/blog/ai-code-review-tools-pricing-compared-2026). For how these same tools perform on actually catching bugs — a separate and secondary question once compliance has narrowed your list — see [CodeRabbit vs Cubic vs Greptile vs Qodo](/blog/coderabbit-vs-cubic-vs-greptile-vs-qodo).
+
+*This is not an authorization decision. Vendor claims about self-hosting, air-gapping, and Impact Level fit are reported as the vendor states them; your authorizing official makes the actual call. Status, pricing, and ownership in this space change often — verify directly with the vendor and FedRAMP's Marketplace before relying on anything here.*

@@ -1,0 +1,128 @@
+---
+title: "CodeRabbit vs Cubic vs Greptile vs Qodo: We Measured 1,177 Findings Across 43 Real PRs"
+description: "We ran four AI code review bots against the same 43 pull requests on a real codebase and tracked every finding to a fix or a decline. Here's what actually gets caught, and what doesn't."
+keywords:
+  - "coderabbit vs qodo"
+  - "ai code review bot comparison"
+  - "best ai pr review tool"
+  - "cubic vs coderabbit"
+  - "greptile review"
+category: "comparisons"
+tags:
+  - "ai-code-review"
+  - "coderabbit"
+  - "qodo"
+  - "comparison"
+publishedAt: "2026-12-02"
+updatedAt: "2026-12-02"
+author:
+  name: "SonicJS Team"
+  twitter: "sonicjs"
+  github: "lane711/sonicjs"
+featuredImage:
+  url: "/images/blog/coderabbit-vs-cubic-vs-greptile-vs-qodo/hero.png"
+  alt: "Four AI robot assistants reviewing code side by side in a split-screen comparison"
+  width: 1536
+  height: 1024
+structuredData:
+  type: "TechArticle"
+  faqItems:
+    - question: "Which AI code review tool catches the most bugs?"
+      answer: "In our 43-PR cohort, Cubic covered the widest share of fixed issues (64%), while Qodo caught the most high-impact issues (79% of fixed high-impact issues). No single tool caught everything; running three tools together caught 95% of fixed issues."
+    - question: "Do AI code review bots agree with each other?"
+      answer: "Rarely. In our sample, 62% of the 611 distinct issues found were raised by only one of the four bots, and only 6% were raised by all four."
+    - question: "Does a bot's severity label predict whether an issue gets fixed?"
+      answer: "Weakly at best. Cubic's own confidence score ran backwards in our sample: findings it scored 9-10 were fixed only 37% of the time, versus 74% for findings it scored 6 or lower."
+---
+
+# CodeRabbit vs Cubic vs Greptile vs Qodo: We Measured 1,177 Findings Across 43 Real PRs
+
+Every AI code review vendor claims to catch what the others miss. We tested that claim directly: four bots — CodeRabbit, Cubic, Greptile, and Qodo — reviewing the same 43 pull requests on a real, actively maintained open source TypeScript project, over a four-week window. Every finding was tracked to one of: fixed, deferred, declined by the author, or left open.
+
+The bots posted 1,177 findings total. After grouping duplicates and near-duplicates by root cause (same bug, flagged twice, counts once), that's 611 distinct issues. Of those, 263 were eventually fixed.
+
+## The scorecard
+
+| Metric (43-PR cohort) | CodeRabbit | Cubic | Greptile | Qodo |
+| --- | ---: | ---: | ---: | ---: |
+| Findings posted | 178 | 390 | 142 | 467 |
+| Distinct issues | 172 | 379 | 133 | 289 |
+| Issues fixed | 97 | 169 | 73 | 120 |
+| Fix rate (of issues it raised) | 60% | 48% | 63% | 44% |
+| Declined by the author | 0 | 2 | 3 | 1 |
+| High-impact issues raised | 19 | 28 | 14 | 33 |
+| High-impact issues fixed | 14 | 14 | 9 | 22 |
+| Share of all 263 fixed issues | 37% | 64% | 28% | 46% |
+| Share of the 28 high-impact fixed issues | 50% | 50% | 32% | 79% |
+| Median time to first review | 6.4 min | 6.7 min | 3.6 min | 2.5 min |
+| Median text posted per PR | 27.9 KB | 11.6 KB | 3.8 KB | 21.8 KB |
+
+A few things jump out immediately. Cubic posts the most findings and covers the widest share of what eventually gets fixed — 64% of all fixed issues passed through Cubic at some point. Qodo is both the fastest to respond and the best at catching the issues that matter most: 79% of the high-impact issues that got fixed were ones Qodo raised. CodeRabbit and Greptile have the best *fix rates* (the percentage of their own findings that get acted on) but the narrowest *coverage* (the percentage of all fixed issues they're responsible for).
+
+Fix rate and coverage are not the same axis, and vendor marketing tends to quote whichever one looks better.
+
+## The bots barely agree with each other
+
+This is the finding that should change how you think about "picking a winner." Of the 611 distinct issues raised across all four bots:
+
+- **379 (62%) were raised by exactly one bot.**
+- Only **37 (6%)** were raised by all four.
+
+| Bot | Only this bot | +1 other | +2 others | All four |
+| --- | ---: | ---: | ---: | ---: |
+| CodeRabbit | 48 | 48 | 39 | 37 |
+| Cubic | 182 | 110 | 50 | 37 |
+| Greptile | 32 | 32 | 32 | 37 |
+| Qodo | 117 | 88 | 47 | 37 |
+
+Cubic alone found 182 issues none of the other three bots noticed — and 72 of those were real enough to get fixed. If you ran only CodeRabbit, you'd be blind to the majority of what Cubic (and Qodo, and Greptile) see. There is no bot here that functions as a superset of the others.
+
+## Severity labels predict less than you'd think
+
+Every one of these tools tags findings High/Medium/Low or P0-P3. You'd expect that label to track with whether the author actually fixes it. It mostly doesn't.
+
+| Bot | Own label | Findings | Fixed |
+| --- | --- | ---: | ---: |
+| CodeRabbit | Major | 60 | 35% |
+| CodeRabbit | Minor | 70 | 53% |
+| Cubic | P1 | 38 | 45% |
+| Cubic | P2 | 194 | 38% |
+| Cubic | P3 | 63 | 62% |
+| Qodo | High | 72 | 50% |
+| Qodo | Medium | 168 | 21% |
+| Qodo | Low | 59 | 36% |
+
+Notice the inversions: CodeRabbit's "Minor" findings get fixed *more* often than its "Major" ones. Cubic's own confidence score (not shown in this table, but tracked separately) ran backwards too — findings scored 9-10 by Cubic were fixed only 37% of the time, while findings it scored 6 or lower were fixed 74% of the time. The likely explanation is mundane: cheap, obvious fixes get done regardless of label, and a "major" architectural flag that requires real work gets deferred regardless of how loudly the bot labels it.
+
+Practical takeaway: don't configure your workflow to only surface "High"/"P0" findings and silence the rest. You'll filter out a chunk of what actually gets fixed.
+
+## Two findings, checked against the actual code
+
+Numbers like "fix rate" and "coverage" can mask a basic question: were the findings even *right*? We spot-checked two.
+
+**Real, and still unfixed.** Cubic flagged (P2) that an analytics router was mounted after a catch-all API router, meaning its routes could never be reached — the generic router would always answer first. We confirmed this against the actual code: the analytics routes do return 404/401 from the generic handler instead of their own logic. The fix is a one-line reordering. Nobody acted on it.
+
+**A confident false positive.** Qodo flagged (High severity) that aliasing a full-text-search table would break `MATCH` and `bm25()` queries, meaning every keyword search would silently fail. We tested the actual SQL against SQLite directly — it works fine; the alias doesn't break anything. The author was right to ignore this one, and did.
+
+That's the uncomfortable part of "no action recorded" as a metric: it mixes real misses the author should have caught with false positives the author was right to dismiss. Fix rate alone can't tell you which is which — you have to actually read a sample.
+
+## Outages happened, and only to some bots
+
+Outside the main cohort, CodeRabbit failed to post a review on two PRs and was rate-limited on a third. Cubic silently skipped two PRs entirely. Greptile and Qodo had no recorded outages in the same window. If you're relying on one bot as your only review gate, build in a check that it actually ran — a silent skip looks identical to "no issues found."
+
+## What this means for picking a bot
+
+There's no universal winner here, and treating this as a leaderboard misses the point. What the data supports:
+
+- **If you can only run one bot and want maximum coverage of what eventually gets fixed, Cubic wins** on raw numbers (64% of all fixed issues).
+- **If you care most about catching the handful of high-impact bugs, Qodo is disproportionately good at that** (79% of fixed high-impact issues), even though it's noisier overall (467 findings for 289 issues — it repeats itself).
+- **Greptile is the fastest and most concise**, posting a fraction of the text of the others, but it also covers the least (28% of fixed issues) and had the most declines.
+- **Running more than one bot closes the gap fast.** Three bots together caught 95% of everything that got fixed. We break that tradeoff down fully in [Should You Run Multiple AI Code Review Bots?](/blog/stacking-ai-code-review-bots-coverage-data)
+
+If any of this code touches regulated or government data, coverage and fix rate aren't the first question — see [the government buying guide](/blog/best-ai-code-review-tools-for-government-fedramp) before picking a tool on technical merit alone.
+
+## Method, briefly
+
+Data came from the GitHub REST and GraphQL APIs for all 43 PRs (reviews, inline comments, issue comments, thread state, and commit history). An issue counts as "fixed" when a bot verifies the change itself or the author replies confirming a fix with a commit. Findings were grouped into issues by root cause using a model-based clustering pass with hand-checked spot samples (12 random cross-bot merges and 14 random near-duplicate pairs, both clean). Impact ratings (High/Medium/Low) are the bots' own judgment calls on the finding text, not independently re-verified except for the two cases spot-checked above.
+
+One caveat worth being upfront about: 42 of the 43 PRs came from the same author, who replied "Fixed in ..." to almost everything and rarely declined. That means "fixed" here measures what one author found worth accepting, not an objective measure of correctness. Treat the relative comparison between bots as the reliable part of this data, and the absolute fix-rate numbers as specific to this author's habits.

@@ -9,6 +9,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [tailwindcss(), react()],
+    define: {
+      // Stamp the build date so the footer can display it
+      'import.meta.env.VITE_BUILD_DATE': JSON.stringify(new Date().toISOString()),
+    },
     resolve: {
       alias: {
         '@sonicjs-cms/sdk': resolve(__dirname, '../../packages/sdk/src/index.ts'),
@@ -26,6 +30,7 @@ export default defineConfig(({ mode }) => {
         ...(backendUrl ? {
           '/api': { target: backendUrl, changeOrigin: true },
           '/v1':  { target: backendUrl, changeOrigin: true },
+          '/health': { target: backendUrl, changeOrigin: true },
         } : {}),
       },
     },

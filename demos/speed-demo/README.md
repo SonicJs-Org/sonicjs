@@ -59,6 +59,24 @@ Automatically deployed on every push to `main` that touches `demos/speed-demo/**
 
 The backend (`sonicjs-client-backend`) is deployed separately via `.github/workflows/deploy-client-backend-cms.yml` on changes to `packages/core/**` or `my-sonicjs-app/**`.
 
+## Tests page
+
+The **Tests** button (right of *How it works*, or `#tests`) opens a live data-source test runner. Each test makes real requests, checks the data is correct, and compares the measured time with an expected budget. Tests show **PASS**, **FAIL** (with the reason, e.g. `timing: 812ms > 300ms` or a failed check) or **SKIPPED**. Run one test with its ▶ button, or **Run all**. Tests run one at a time so they don't skew each other, results stream in live, and **Stop** aborts mid-run.
+
+| Group | What it checks |
+|---|---|
+| Connectivity | `/health`, Payload reachable, cache headers readable cross-origin |
+| SonicJS caching | Cold read (`Cache-Control: no-cache` → D1), warm reads are cache HITs, cache key varies by query, latency outliers, cache-vs-origin speedup |
+| Query correctness | SDK list, deep pagination, department/region filters, phone sort, empty result, single record, 404, response shape |
+| Payload + parity | Payload list/filter, same 10 people in the same order on both backends |
+| Head-to-head & load | SonicJS vs Payload race (median of 5 rounds), 10-request concurrent burst |
+
+- **Budgets** live in `src/tests/budgets.ts` (one table); scenarios in `src/tests/scenarios.ts`; pure pass/fail logic in `src/tests/evaluate.ts`.
+- Warm tests use 1 unmeasured warm-up + the median (or p95) of several runs so a single slow request doesn't flip the result.
+- **Mock mode** (no `VITE_CMS_URL`): timings aren't enforced and tests that need a live backend are skipped.
+- **Running locally against the live backend:** `/health` and preflighted requests (the `no-cache` ones) only allow the origins in the backend's `CORS_ORIGINS`, so A1/B1/B5 fail on `localhost` with a CORS message. Use the proxy setup from *Local development* (`VITE_DEV_BACKEND=… VITE_CMS_URL=http://localhost:5199`) — functional checks then pass, but timings include the proxy hop.
+- DevTools **Disable cache** makes the browser send `Cache-Control: no-cache`, which bypasses SonicJS's cache — turn it off before running the caching tests.
+
 ## Tuning the cache
 
 Edit `my-sonicjs-app/wrangler.client-backend.toml` to adjust KV TTLs and caching behaviour. The KV namespace (`fa15ce6927af43af9149e926631d7ad5`) is isolated from `demo.sonicjs.com`, so changes here don't affect the main demo.

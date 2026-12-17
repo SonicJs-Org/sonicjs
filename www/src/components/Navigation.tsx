@@ -300,6 +300,7 @@ export const navigation: Array<NavGroup> = [
     title: 'Resources',
     links: [
       { title: 'Blog', href: '/blog' },
+      { title: 'Showcase', href: '/showcase' },
       { title: 'Compare', href: '/compare' },
       { title: 'Roadmap', href: '/roadmap' },
       { title: 'Examples', href: '/examples' },

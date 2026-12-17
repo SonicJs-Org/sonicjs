@@ -1,4 +1,5 @@
 import { renderAdminLayoutCatalyst, AdminLayoutCatalystData } from '../../../../templates/layouts/admin-layout-catalyst.template'
+import { escapeHtml } from '../../../../utils/sanitize'
 import type { SecurityStats, TopIP, HourlyBucket, SecurityEvent } from '../types'
 
 interface BaseUser {
@@ -191,8 +192,8 @@ export function renderSecurityDashboard(data: SecurityDashboardData): string {
               <tbody>
                 ${topIPs.map(ip => `
                   <tr class="border-b border-zinc-50 dark:border-zinc-800/50 hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
-                    <td class="px-5 py-3 text-sm font-mono text-zinc-900 dark:text-zinc-100">${ip.ipAddress}</td>
-                    <td class="px-5 py-3 text-sm text-zinc-600 dark:text-zinc-400">${ip.countryCode || '-'}</td>
+                    <td class="px-5 py-3 text-sm font-mono text-zinc-900 dark:text-zinc-100">${escapeHtml(ip.ipAddress)}</td>
+                    <td class="px-5 py-3 text-sm text-zinc-600 dark:text-zinc-400">${escapeHtml(ip.countryCode || '-')}</td>
                     <td class="px-5 py-3 text-sm text-right font-semibold ${ip.failedAttempts >= 10 ? 'text-red-600 dark:text-red-400' : 'text-zinc-900 dark:text-zinc-100'}">${ip.failedAttempts}</td>
                     <td class="px-5 py-3 text-sm text-right">
                       ${ip.locked
@@ -225,8 +226,8 @@ export function renderSecurityDashboard(data: SecurityDashboardData): string {
                     <span class="text-xs text-zinc-400">${formatTimestamp(event.createdAt)}</span>
                   </div>
                   <div class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                    ${event.ipAddress ? `IP: ${event.ipAddress}` : ''}
-                    ${event.email ? ` | ${event.email}` : ''}
+                    ${event.ipAddress ? `IP: ${escapeHtml(event.ipAddress)}` : ''}
+                    ${event.email ? ` | ${escapeHtml(event.email)}` : ''}
                   </div>
                 </div>
               `).join('')}

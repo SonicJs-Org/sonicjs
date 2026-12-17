@@ -1,6 +1,7 @@
 import { MetadataRoute } from 'next'
 import { getAllPosts } from '@/lib/blog'
 import { BLOG_CATEGORIES } from '@/types/blog'
+import { getAllShowcases } from '@/lib/showcases'
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const baseUrl = 'https://sonicjs.com'
@@ -42,6 +43,9 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 
     // Examples and guides
     { url: '/examples', priority: 0.7, changeFrequency: 'weekly' as const },
+
+    // Customer showcases
+    { url: '/showcase', priority: 0.8, changeFrequency: 'weekly' as const },
 
     // Comparison / evaluation - high priority (search-intent landing page)
     { url: '/compare', priority: 0.8, changeFrequency: 'monthly' as const },
@@ -90,6 +94,17 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     changeFrequency: 'weekly' as const,
   }))
 
+  // Get all showcases
+  const showcases = await getAllShowcases()
+
+  // Individual showcase detail pages
+  const showcasePages = showcases.map((showcase) => ({
+    url: `/showcase/${showcase.slug}`,
+    lastModified: showcase.updatedAt || showcase.publishedAt,
+    changeFrequency: 'monthly' as const,
+    priority: 0.7,
+  }))
+
   // Combine all pages
   const allPages = [
     ...docPages.map((page) => ({
@@ -113,6 +128,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ...categoryPages.map((page) => ({
       url: `${baseUrl}${page.url}`,
       lastModified: currentDate,
+      changeFrequency: page.changeFrequency,
+      priority: page.priority,
+    })),
+    ...showcasePages.map((page) => ({
+      url: `${baseUrl}${page.url}`,
+      lastModified: page.lastModified,
       changeFrequency: page.changeFrequency,
       priority: page.priority,
     })),

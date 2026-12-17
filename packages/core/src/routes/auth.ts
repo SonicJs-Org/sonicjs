@@ -17,6 +17,7 @@ import { getUserProfileConfig, getRegistrationFields, getProfileFieldDefaults, s
 import { dispatchHookEvent } from '../plugins/hooks/dispatch-event'
 import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
+import { siteOrigin } from '../utils/site-origin'
 import { bootstrapDocumentTypes } from '../services/document-types-seed'
 import { isDemoModeActive } from '../services/demo-mode'
 
@@ -1245,7 +1246,7 @@ authRoutes.post('/request-password-reset',
 
     // Send the reset link via email. The link is NEVER returned in the API
     // response — doing so previously leaked a valid reset token to any caller.
-    const resetLink = `${c.req.header('origin') || 'http://localhost:8787'}/auth/reset-password?token=${resetToken}`
+    const resetLink = `${siteOrigin(c)}/auth/reset-password?token=${resetToken}`
 
     if (hasEmailService()) {
       try {

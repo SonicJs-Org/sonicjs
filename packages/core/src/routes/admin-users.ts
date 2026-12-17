@@ -13,6 +13,7 @@ import { TenantService, VALID_MEMBER_ROLES } from '../plugins/core-plugins/multi
 import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
+import { siteOrigin } from '../utils/site-origin'
 import { ensureTwoFactorRequiredColumn } from '../services/migrations'
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -1414,7 +1415,7 @@ userRoutes.post('/invite-user', async (c) => {
 
     // In a real implementation, you would send an email here
     // For now, we'll return the invitation link
-    const invitationLink = `${c.req.header('origin') || 'http://localhost:8787'}/auth/accept-invitation?token=${invitationToken}`
+    const invitationLink = `${siteOrigin(c)}/auth/accept-invitation?token=${invitationToken}`
 
     return c.json({
       success: true,
@@ -1484,7 +1485,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
     )
 
     // Generate new invitation link
-    const invitationLink = `${c.req.header('origin') || 'http://localhost:8787'}/auth/accept-invitation?token=${newInvitationToken}`
+    const invitationLink = `${siteOrigin(c)}/auth/accept-invitation?token=${newInvitationToken}`
 
     return c.json({
       success: true,

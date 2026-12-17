@@ -19,6 +19,7 @@ import { renderUserMemberships } from '../templates/user-memberships.template'
 import { renderRoleUsage } from '../templates/role-usage.template'
 import { getEmailService, hasEmailService } from '../../../../services/email/email-service-singleton'
 import { escapeHtml } from '../../../../utils/sanitize'
+import { siteOrigin } from '../../../../utils/site-origin'
 
 type Bindings = { DB: D1Database; KV: KVNamespace }
 type Variables = {
@@ -465,7 +466,7 @@ export function createTenantAdminRoutes(): Hono<{ Bindings: Bindings; Variables:
 
       // Best-effort email delivery of the accept link. The link is also shown in the UI, so a
       // missing/failed mailer never blocks the invite (mirrors the password-reset flow).
-      const origin = c.req.header('origin') || new URL(c.req.url).origin
+      const origin = siteOrigin(c)
       const acceptUrl = `${origin}/join/invite?token=${encodeURIComponent(token)}`
       let note: string
       let noteType = ''
@@ -517,7 +518,7 @@ export function createTenantAdminRoutes(): Hono<{ Bindings: Bindings; Variables:
       const hasRealProvider = !!svc2 && svc2.getProviderName() !== 'console'
       if (!hasRealProvider) throw new Error('No email plugin active')
 
-      const origin = c.req.header('origin') || new URL(c.req.url).origin
+      const origin = siteOrigin(c)
       const acceptUrl = `${origin}/join/invite?token=${encodeURIComponent(inv.id)}`
       const result = await svc2!.send({
         to: inv.email,

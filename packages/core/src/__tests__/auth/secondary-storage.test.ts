@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { KVNamespace } from '@cloudflare/workers-types'
 import { createSecondaryStorage } from '../../auth/secondary-storage'
 
@@ -69,5 +69,52 @@ describe('createSecondaryStorage', () => {
     const { kv } = fakeKv()
     const s = createSecondaryStorage(kv)!
     await expect(s.increment!('rl', 60)).rejects.toThrow(/rateLimit\.storage/)
+  })
+
+  describe('KV write limit', () => {
+    const tooMany = () => new Error('KV PUT failed: 429 Too Many Requests')
+
+    beforeEach(() => void vi.useFakeTimers())
+    afterEach(() => void vi.useRealTimers())
+
+    it.each(['set', 'set with ttl', 'set with zero ttl', 'delete', 'getAndDelete'])('%s waits and tries again after a 429', async (op) => {
+      const { kv, data } = fakeKv()
+      data.set('k', 'old')
+      const method = op === 'set' || op === 'set with ttl' ? 'put' : 'delete'
+      const write = vi.spyOn(kv, method as 'put').mockRejectedValueOnce(tooMany())
+      const s = createSecondaryStorage(kv)!
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      const done = {
+        set: () => s.set('k', 'new'),
+        'set with ttl': () => s.set('k', 'new', 600),
+        'set with zero ttl': () => s.set('k', 'new', 0),
+        delete: () => s.delete('k'),
+        getAndDelete: () => s.getAndDelete!('k'),
+      }[op]!()
+      await vi.advanceTimersByTimeAsync(999)
+      expect(write).toHaveBeenCalledTimes(1)
+      await vi.runAllTimersAsync()
+      await done
+
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(data.get('k')).toBe(method === 'put' ? 'new' : undefined)
+    })
+
+    it('gives up after three retries and reports the error', async () => {
+      const { kv } = fakeKv()
+      const put = vi.spyOn(kv, 'put').mockRejectedValue(tooMany())
+      const result = expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/429/)
+      await vi.runAllTimersAsync()
+      await result
+      expect(put).toHaveBeenCalledTimes(4)
+    })
+
+    it('does not retry other errors', async () => {
+      const { kv } = fakeKv()
+      const put = vi.spyOn(kv, 'put').mockRejectedValue(new Error('KV PUT failed: 500 Internal Server Error'))
+      await expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/500/)
+      expect(put).toHaveBeenCalledTimes(1)
+    })
   })
 })

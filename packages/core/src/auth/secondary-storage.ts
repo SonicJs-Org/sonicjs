@@ -32,6 +32,24 @@ type SecondaryStorage = NonNullable<BetterAuthOptions['secondaryStorage']>
 /** KV rejects an `expirationTtl` below 60 seconds. */
 const KV_MIN_TTL_SECONDS = 60
 
+const KV_WRITE_RETRIES = 3
+
+/**
+ * Run a KV write, waiting out the one-write-per-second-per-key limit. Every sign-in and sign-out
+ * rewrites the user's session list under one key, so two close together get a 429, which would
+ * otherwise fail the sign-in. The jitter keeps concurrent writers from colliding again.
+ */
+async function writeWithRetry(write: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await write()
+    } catch (error) {
+      if (attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
+      await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
+    }
+  }
+}
+
 /**
  * Build the secondary storage Better Auth uses for session caching — or `undefined` when there
  * is no KV binding, in which case Better Auth keeps sessions in D1 only.
@@ -49,21 +67,21 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
 
     set: async (key, value, ttl) => {
       if (ttl === undefined) {
-        await kv.put(key, value)
+        await writeWithRetry(() => kv.put(key, value))
         return
       }
       if (ttl <= 0) {
-        await kv.delete(key)
+        await writeWithRetry(() => kv.delete(key))
         return
       }
       // Clamp rather than fail: KV rejects a sub-60s TTL outright. A value that outlives its
       // window is still rejected on read, because Better Auth checks the `expiresAt` it stores
       // inside the payload.
-      await kv.put(key, value, { expirationTtl: Math.max(ttl, KV_MIN_TTL_SECONDS) })
+      await writeWithRetry(() => kv.put(key, value, { expirationTtl: Math.max(ttl, KV_MIN_TTL_SECONDS) }))
     },
 
     delete: async (key) => {
-      await kv.delete(key)
+      await writeWithRetry(() => kv.delete(key))
     },
 
     /**
@@ -85,7 +103,7 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
         )
       }
       const value = await kv.get(key)
-      if (value !== null) await kv.delete(key)
+      if (value !== null) await writeWithRetry(() => kv.delete(key))
       return value
     },
 

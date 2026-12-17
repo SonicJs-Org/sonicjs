@@ -433,11 +433,17 @@ export class CacheService {
       const deleted = new Set<string>()
 
       try {
-        // Use the pattern's literal prefix before the first wildcard when it stays
-        // within this namespace, so scoped invalidations don't scan unrelated keys.
+        // Use the pattern's literal prefix before the first regex metacharacter when it stays
+        // within this namespace, so scoped invalidations don't scan unrelated keys without
+        // missing entries matched by regex characters such as `.` or `+`.
         const nsPrefix = this.config.namespace + ':'
-        const wildcardIdx = pattern.search(/[*?]/)
-        const literalPrefix = wildcardIdx === -1 ? pattern : pattern.slice(0, wildcardIdx)
+        const metaIdx = pattern.search(/[*?.+^${}()|[\]\\]/)
+        const literalPrefix =
+          pattern.includes('|') || pattern.includes('{')
+            ? ''
+            : metaIdx === -1
+              ? pattern
+              : pattern.slice(0, metaIdx)
         const prefix = literalPrefix.startsWith(nsPrefix) ? literalPrefix : nsPrefix
         let cursor: string | undefined
         do {

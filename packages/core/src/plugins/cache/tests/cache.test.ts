@@ -1132,4 +1132,29 @@ describe('CacheService.invalidate with createMemoryKVDriver pagination (>1000 ke
     expect(await kv.get('api:collection-content-filtered:blog_post:1:v1')).not.toBeNull()
     errSpy.mockRestore()
   })
+
+  it('stops KV prefix narrowing before regex metacharacters like dot so matching KV keys are not skipped', async () => {
+    const kv = createMemoryKVDriver()
+    await kv.put('api:foo.bar:1', JSON.stringify({ data: 'dot' }))
+    await kv.put('api:fooXbar:1', JSON.stringify({ data: 'wild' }))
+    await kv.put('api:other:1', JSON.stringify({ data: 'keep' }))
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:foo.bar:*')
+    expect(removed).toBe(2)
+    expect(await kv.get('api:foo.bar:1')).toBeNull()
+    expect(await kv.get('api:fooXbar:1')).toBeNull()
+    expect(await kv.get('api:other:1')).not.toBeNull()
+  })
 })

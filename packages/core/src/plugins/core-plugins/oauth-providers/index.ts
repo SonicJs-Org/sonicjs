@@ -24,6 +24,7 @@ import {
 import { AuthManager } from '../../../middleware'
 import { getJwtExpirySecondsFromDb } from '../../../middleware/auth'
 import { hasVerifiedSecondFactor } from '../../../auth/second-factor-guard'
+import { recordLogin } from '../../../auth/last-login'
 
 const STATE_COOKIE_NAME = 'oauth_state'
 const STATE_COOKIE_MAX_AGE = 600 // 10 minutes
@@ -226,6 +227,7 @@ function buildOauthApi(): Hono {
           user.id, user.email, user.role,
           (c.env as any).JWT_SECRET, tokenTtl
         )
+        await recordLogin((c.env as any).DB, user.id)
 
         AuthManager.setAuthCookie(c, jwt, { sameSite: 'Lax', maxAge: tokenTtl })
         return c.redirect('/admin')
@@ -271,6 +273,7 @@ function buildOauthApi(): Hono {
           existingUser.id, existingUser.email, existingUser.role,
           (c.env as any).JWT_SECRET, tokenTtl
         )
+        await recordLogin((c.env as any).DB, existingUser.id)
 
         AuthManager.setAuthCookie(c, jwt, { sameSite: 'Lax', maxAge: tokenTtl })
         return c.redirect('/admin')
@@ -294,6 +297,7 @@ function buildOauthApi(): Hono {
         newUserId, profile.email.toLowerCase(), 'viewer',
         (c.env as any).JWT_SECRET, tokenTtl
       )
+      await recordLogin((c.env as any).DB, newUserId)
 
       AuthManager.setAuthCookie(c, jwt, { sameSite: 'Lax', maxAge: tokenTtl })
       return c.redirect('/admin')

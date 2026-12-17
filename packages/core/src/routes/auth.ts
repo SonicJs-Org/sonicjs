@@ -5,6 +5,7 @@ import { getCookie, setCookie } from 'hono/cookie'
 import { html } from 'hono/html'
 import { AuthManager, requireAuth, generateCsrfToken, rateLimit } from '../middleware'
 import { getJwtExpirySecondsFromDb, getJwtRefreshGraceSecondsFromDb } from '../middleware/auth'
+import { recordLogin } from '../auth/last-login'
 import { renderLoginPage, LoginPageData } from '../templates/pages/auth-login.template'
 import { renderRegisterPage, RegisterPageData } from '../templates/pages/auth-register.template'
 import { getCacheService, CACHE_CONFIGS } from '../services'
@@ -236,6 +237,7 @@ authRoutes.post('/register',
       // Generate JWT token
       const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
       const token = await AuthManager.generateToken(userId, normalizedEmail, 'viewer', c.env.JWT_SECRET, tokenTtl)
+      await recordLogin(db, userId)
 
       // Set HTTP-only cookie
       setCookie(c, 'auth_token', token, {
@@ -672,6 +674,7 @@ authRoutes.post('/register/form',
     // Generate JWT token
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const token = await AuthManager.generateToken(userId, normalizedEmail, role, c.env.JWT_SECRET, tokenTtl)
+    await recordLogin(db, userId)
 
     // Set HTTP-only cookie
     setCookie(c, 'auth_token', token, {
@@ -1154,6 +1157,7 @@ authRoutes.post('/accept-invitation', async (c) => {
     // Generate JWT token for auto-login
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const authToken = await AuthManager.generateToken(invitedUser.id, invitedUser.email, invitedUser.role, c.env.JWT_SECRET, tokenTtl)
+    await recordLogin(db, invitedUser.id)
 
     // Set HTTP-only cookie
     setCookie(c, 'auth_token', authToken, {

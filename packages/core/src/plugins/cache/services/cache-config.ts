@@ -148,6 +148,8 @@ function hashIdentifier(str: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0')
 }
 
+const utf8Encoder = new TextEncoder()
+
 export function generateCacheKey(
   namespace: string,
   type: string,
@@ -156,7 +158,18 @@ export function generateCacheKey(
 ): string {
   const v = version || getCacheConfig(namespace).version || 'v1'
   const full = `${namespace}:${type}:${identifier}:${v}`
-  if (full.length <= KV_MAX_KEY_LENGTH) return full
+  if (utf8Encoder.encode(full).length <= KV_MAX_KEY_LENGTH) return full
+  // Preserve collection prefix on collection-content-filtered keys so wildcard
+  // invalidation (`api:collection-content-filtered:<collection>:*`) still matches.
+  if (type === 'collection-content-filtered') {
+    const colonIdx = identifier.indexOf(':')
+    if (colonIdx > 0) {
+      const collectionName = identifier.slice(0, colonIdx)
+      const rest = identifier.slice(colonIdx + 1)
+      const scoped = `${namespace}:${type}:${collectionName}:h:${hashIdentifier(rest)}:${v}`
+      if (utf8Encoder.encode(scoped).length <= KV_MAX_KEY_LENGTH) return scoped
+    }
+  }
   // Identifier exceeds KV key limit — hash it to a 14-hex-char digest.
   // Short keys are unchanged so existing KV entries are not invalidated.
   return `${namespace}:${type}:h:${hashIdentifier(identifier)}:${v}`

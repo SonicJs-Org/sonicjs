@@ -21,6 +21,7 @@ import {
   hashQueryParams,
   createCachePattern
 } from '../services/cache-config.js'
+import { createMemoryKVDriver } from '../../../adapters/kv/memory-kv-driver.js'
 
 describe('CacheConfig', () => {
   it('should have predefined cache configurations', () => {
@@ -45,6 +46,13 @@ describe('CacheConfig', () => {
   it('should generate cache key with correct format', () => {
     const key = generateCacheKey('content', 'post', '123', 'v1')
     expect(key).toBe('content:post:123:v1')
+  })
+
+  it('should preserve collection prefix when hashing long collection-content-filtered keys', () => {
+    const longFilter = JSON.stringify({ where: { slug: 'a'.repeat(600) } })
+    const key = generateCacheKey('api', 'collection-content-filtered', `blog_post:${longFilter}`, 'v1')
+    expect(new TextEncoder().encode(key).length).toBeLessThanOrEqual(512)
+    expect(key).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:v1$/)
   })
 
   it('should parse cache key correctly', () => {
@@ -616,7 +624,7 @@ describe('CacheService - KV Operations', () => {
 
     const count = await cache.invalidate('kv-test:post:*')
 
-    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:' })
+    expect(mockKv.list).toHaveBeenCalledWith({ prefix: 'kv-test:post:' })
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:1')
     expect(mockKv.delete).toHaveBeenCalledWith('kv-test:post:2')
     expect(count).toBeGreaterThanOrEqual(2)
@@ -1064,5 +1072,89 @@ describe('CacheService.invalidate with a lagging KV list()', () => {
     }
     expect(errSpy).toHaveBeenCalled()
     errSpy.mockRestore()
+  })
+})
+
+describe('CacheService.invalidate with createMemoryKVDriver pagination (>1000 keys)', () => {
+  it('deletes all matching keys across pages without skipping when using memory KV driver', async () => {
+    const kv = createMemoryKVDriver()
+    const totalMatching = 1050
+    for (let i = 0; i < totalMatching; i++) {
+      const key = `api:collection-content-filtered:blog_post:${String(i).padStart(4, '0')}:v1`
+      await kv.put(key, JSON.stringify({ data: [i] }))
+    }
+    await kv.put('api:collection-content-filtered:other:0001:v1', JSON.stringify({ data: ['keep'] }))
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:collection-content-filtered:blog_post:*')
+    expect(removed).toBe(totalMatching)
+
+    const remainingBlog = await kv.list({ prefix: 'api:collection-content-filtered:blog_post:' })
+    expect(remainingBlog.keys).toHaveLength(0)
+
+    const remainingOther = await kv.list({ prefix: 'api:collection-content-filtered:other:' })
+    expect(remainingOther.keys.map(k => k.name)).toEqual([
+      'api:collection-content-filtered:other:0001:v1',
+    ])
+  })
+
+  it('logs and returns without throwing when invalidation pattern is invalid regex and memory tier is disabled', async () => {
+    const kv = createMemoryKVDriver()
+    await kv.put('api:collection-content-filtered:blog_post:1:v1', JSON.stringify({ data: [1] }))
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:collection-content-filtered:[')
+    expect(removed).toBe(0)
+    expect(errSpy).toHaveBeenCalled()
+    expect(await kv.get('api:collection-content-filtered:blog_post:1:v1')).not.toBeNull()
+    errSpy.mockRestore()
+  })
+
+  it('stops KV prefix narrowing before regex metacharacters like dot so matching KV keys are not skipped', async () => {
+    const kv = createMemoryKVDriver()
+    await kv.put('api:foo.bar:1', JSON.stringify({ data: 'dot' }))
+    await kv.put('api:fooXbar:1', JSON.stringify({ data: 'wild' }))
+    await kv.put('api:other:1', JSON.stringify({ data: 'keep' }))
+
+    const cache = new CacheService(
+      {
+        ttl: 300,
+        kvEnabled: true,
+        memoryEnabled: false,
+        namespace: 'api',
+        version: 'v1',
+        invalidateOn: [],
+      },
+      kv as unknown as KVNamespace
+    )
+
+    const removed = await cache.invalidate('api:foo.bar:*')
+    expect(removed).toBe(2)
+    expect(await kv.get('api:foo.bar:1')).toBeNull()
+    expect(await kv.get('api:fooXbar:1')).toBeNull()
+    expect(await kv.get('api:other:1')).not.toBeNull()
   })
 })

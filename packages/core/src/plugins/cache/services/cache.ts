@@ -421,29 +421,52 @@ export class CacheService {
     // Note: KV doesn't support pattern matching, so we need to list all keys
     // This is expensive and should be used sparingly
     if (this.config.kvEnabled && this.kvNamespace) {
+      let regex: RegExp
       try {
-        const regex = new RegExp(
+        regex = new RegExp(
           '^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$'
         )
+      } catch (error) {
+        console.error('KV cache invalidation error:', error)
+        return count
+      }
+      const deleted = new Set<string>()
 
-        // List all keys with the namespace prefix
-        const prefix = this.config.namespace + ':'
-        const list = await this.kvNamespace.list({ prefix })
-
-        const deleted = new Set<string>()
-        for (const key of list.keys) {
-          if (regex.test(key.name)) {
-            const writtenAt = this.recentKvWrites.get(key.name)
-            await this.kvNamespace.delete(key.name)
-            this.forgetKvWrite(key.name, writtenAt)
-            deleted.add(key.name)
-            count++
+      try {
+        // Use the pattern's literal prefix before the first regex metacharacter when it stays
+        // within this namespace, so scoped invalidations don't scan unrelated keys without
+        // missing entries matched by regex characters such as `.` or `+`.
+        const nsPrefix = this.config.namespace + ':'
+        const metaIdx = pattern.search(/[*?.+^${}()|[\]\\]/)
+        const literalPrefix =
+          pattern.includes('|') || pattern.includes('{')
+            ? ''
+            : metaIdx === -1
+              ? pattern
+              : pattern.slice(0, metaIdx)
+        const prefix = literalPrefix.startsWith(nsPrefix) ? literalPrefix : nsPrefix
+        let cursor: string | undefined
+        do {
+          const list = await this.kvNamespace.list(cursor ? { prefix, cursor } : { prefix })
+          for (const key of list.keys) {
+            if (regex.test(key.name)) {
+              const writtenAt = this.recentKvWrites.get(key.name)
+              await this.kvNamespace.delete(key.name)
+              this.forgetKvWrite(key.name, writtenAt)
+              deleted.add(key.name)
+              count++
+            }
           }
-        }
+          cursor = list.list_complete ? undefined : list.cursor
+        } while (cursor)
+      } catch (error) {
+        console.error('KV cache invalidation error:', error)
+      }
 
-        // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
-        // that the listing did not show. Without this, invalidating right after a cache fill
-        // (read list -> write item -> read list) leaves the stale entry in KV for the whole TTL.
+      // `list()` lags behind `put()`, so also delete matching keys this isolate wrote recently
+      // that the listing did not show. Run independently of `list()` pagination errors so a
+      // later-page failure never skips cleaning up tracked recent writes.
+      try {
         await this.pruneRecentKvWrites()
         for (const [key, writtenAt] of [...this.recentKvWrites]) {
           if (!deleted.has(key) && regex.test(key)) {

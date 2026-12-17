@@ -938,7 +938,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const collIdByName = new Map<string, string>()
-    collIdByName.set(collection!, record.id)
+    collIdByName.set(record.name, record.id)
 
     // Parse the user filter, re-target to documents scoped to this collection's type + visibility.
     // type_id == the collection name; one row per root via is_published / is_current_draft.
@@ -957,7 +957,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     }
 
     const filter: QueryFilter = QueryFilterBuilder.parseFromQuery(queryParams)
-    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: collection, role })
+    const normalizedFilter = augmentFilterForDocuments(filter, { typeId: record.name, role })
 
     if (!normalizedFilter.limit) {
       normalizedFilter.limit = 50
@@ -981,7 +981,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !ccNeedsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     // Only check cache if plugin is enabled
     if (cacheEnabled) {
@@ -1007,7 +1007,7 @@ apiRoutes.get('/collections/:collection/content', optionalAuth(), async (c) => {
           }, executionStart)
         }
 
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json(dataWithMeta)
       }
@@ -1017,12 +1017,12 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
       if (swrData) {
         c.header('X-Cache-Status', 'STALE')
         c.header('X-Cache-Source', 'swr')
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...(swrData as any), meta: addTimingMeta(c, { ...(swrData as any).meta, cache: { hit: true, source: 'swr', stale: true } }, executionStart) })
       }
 
-      recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
+      recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
     }
 
@@ -1150,7 +1150,7 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
     const cacheEnabled = c.get('cacheEnabled') && !collectionCacheDisabled && projFields.length === 0 && !needsAcl
     const cache = getCacheService(CACHE_CONFIGS.api!)
     const includeCollection = queryParams.include?.split(',').map(s => s.trim()).includes('collection')
-    const cacheKey = cache.generateKey('collection-content-filtered', `${collection}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
+    const cacheKey = cache.generateKey('collection-content-filtered', `${record.name}:${JSON.stringify({ filter: normalizedFilter, query: queryResult.sql, includeCollection })}`)
 
     if (cacheEnabled) {
       // Note: caches.open() Worker Cache removed — it stored acao:* which CF Cache Rule
@@ -1162,7 +1162,7 @@ apiRoutes.get('/:collection', optionalAuth(), async (c) => {
         c.header('X-Cache-Status', 'HIT')
         c.header('X-Cache-Source', cacheResult.source)
         if (cacheResult.ttl) c.header('X-Cache-TTL', Math.floor(cacheResult.ttl).toString())
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: cacheResult.source as 'memory' | 'kv' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...cacheResult.data, meta: addTimingMeta(c, { ...cacheResult.data.meta, cache: { hit: true, source: cacheResult.source, ttl: cacheResult.ttl ? Math.floor(cacheResult.ttl) : undefined } }, executionStart) })
       }
@@ -1172,12 +1172,12 @@ scheduleKvWrite(cacheKey, () => c.executionCtx)
       if (swrData) {
         c.header('X-Cache-Status', 'STALE')
         c.header('X-Cache-Source', 'swr')
-        recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
+        recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'swr' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
         return c.json({ ...(swrData as any), meta: addTimingMeta(c, { ...(swrData as any).meta, cache: { hit: true, source: 'swr', stale: true } }, executionStart) })
       }
 
-      recordCatalogRequest({ cacheKey, collection: collection ?? null, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
+      recordCatalogRequest({ cacheKey, collection: record.name, path: c.req.path, queryString: c.req.raw.url.split('?')[1] ?? '', source: 'miss' })
 scheduleKvWrite(cacheKey, () => c.executionCtx)
     }
 

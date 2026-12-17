@@ -29,16 +29,26 @@ const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../../my-so
  * retry had to be added six times or it protected only the file it was written in.
  */
 export function d1Exec(sql: string) {
+  d1Run(sql, []);
+}
+
+/** Like `d1Exec`, but returns the rows of a SELECT. */
+export function d1Query<T = Record<string, unknown>>(sql: string): T[] {
+  const output = d1Run(sql, ['--json']);
+  return JSON.parse(output)[0].results as T[];
+}
+
+function d1Run(sql: string, extra: string[]): string {
   const ATTEMPTS = 5;
   for (let attempt = 1; ; attempt++) {
     try {
-      execFileSync('npx', ['wrangler', 'd1', 'execute', 'DB', '--local',
+      return execFileSync('npx', ['wrangler', 'd1', 'execute', 'DB', '--local',
         ...(process.env.E2E_PERSIST_DIR ? ['--persist-to', process.env.E2E_PERSIST_DIR] : []),
-        '--command', sql], {
+        ...extra, '--command', sql], {
         cwd: APP_DIR,
         stdio: 'pipe',
+        encoding: 'utf8',
       });
-      return;
     } catch (error) {
       const output = `${(error as { stderr?: Buffer }).stderr ?? ''}${(error as Error).message ?? ''}`;
       if (attempt === ATTEMPTS || !/SQLITE_BUSY|database is locked/i.test(output)) throw error;

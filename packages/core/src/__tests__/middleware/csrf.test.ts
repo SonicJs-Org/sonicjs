@@ -147,6 +147,30 @@ describe('csrfProtection middleware', () => {
       expect(setCookieHeader).toContain('Path=/')
     })
 
+    it('should keep cookies set on a Response the handler returns', async () => {
+      const app = new Hono()
+      // Reading c.res first is what other middleware does; it makes Hono merge headers on return.
+      app.use('*', async (c, next) => { void c.res; await next() })
+      app.use('*', csrfProtection())
+      app.get('/auth/callback', () => new Response(null, { status: 302, headers: { Location: '/admin', 'Set-Cookie': 'session=abc; Path=/' } }))
+      const res = await app.request('/auth/callback', {}, { JWT_SECRET: TEST_SECRET })
+      const cookies = res.headers.getSetCookie()
+      expect(cookies).toHaveLength(2)
+      expect(cookies).toContain('session=abc; Path=/')
+      expect(cookies.some((cookie) => cookie.startsWith('csrf_token='))).toBe(true)
+    })
+
+    it('should not add a token when the handler sets or clears csrf_token itself', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      app.get('/auth/logout', (c) => {
+        c.header('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/', { append: true })
+        return c.redirect('/auth/login')
+      })
+      const res = await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })
+      expect(res.headers.getSetCookie()).toEqual(['csrf_token=; Max-Age=0; Path=/'])
+    })
+
     it('should allow HEAD requests through', async () => {
       const app = createApp()
       const res = await app.request(

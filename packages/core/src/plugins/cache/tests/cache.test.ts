@@ -123,7 +123,22 @@ describe('CacheConfig', () => {
     // Oversized type: falls back to namespace-scoped prefix so namespace invalidation still matches
     const longTypeKey = generateCacheKey('ns', 't'.repeat(520), '123', 'v1')
     expect(encoder.encode(longTypeKey).length).toBeLessThanOrEqual(512)
-    expect(longTypeKey).toMatch(/^ns:h:[0-9a-f]{14}$/)
+    expect(longTypeKey).toMatch(/^ns:h:[0-9a-f]{14}:h:h$/)
+
+    // Custom namespace containing ':' must still have >= 5 parts so parseCacheKey() returns null
+    const colonNsLongTypeKey = generateCacheKey('a:b', 't'.repeat(520), '123', 'v1')
+    expect(encoder.encode(colonNsLongTypeKey).length).toBeLessThanOrEqual(512)
+    expect(colonNsLongTypeKey).toMatch(/^a:b:h:[0-9a-f]{14}:h:h$/)
+    expect(parseCacheKey(colonNsLongTypeKey)).toBeNull()
+
+    // Long collection-content-filtered identifier + oversized version overflows collectionScoped
+    // and must fall back to collectionDigest with the :h suffix while preserving collection prefix
+    const colDigestV1 = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'漢'.repeat(200)}`, 'v'.repeat(500))
+    const colDigestV2 = generateCacheKey('api', 'collection-content-filtered', `blog_post:${'漢'.repeat(200)}`, 'w'.repeat(500))
+    expect(encoder.encode(colDigestV1).length).toBeLessThanOrEqual(512)
+    expect(colDigestV1).toMatch(/^api:collection-content-filtered:blog_post:h:[0-9a-f]{14}:h$/)
+    expect(colDigestV1).not.toBe(colDigestV2)
+    expect(parseCacheKey(colDigestV1)).toBeNull()
     expect(parseCacheKey(longTypeKey)).toBeNull()
 
     // Oversized multibyte namespace: falls back to pure ASCII digest <= 512 bytes

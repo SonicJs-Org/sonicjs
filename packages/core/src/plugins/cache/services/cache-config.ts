@@ -186,7 +186,7 @@ export function generateCacheKey(
   // Keep 5 colon-separated parts so parseCacheKey() consistently returns null for hashed keys.
   const scoped = `${namespace}:${type}:h:${digest}:h`
   if (utf8Encoder.encode(scoped).length <= KV_MAX_KEY_LENGTH) return scoped
-  const nsScoped = `${namespace}:h:${digest}`
+  const nsScoped = `${namespace}:h:${digest}:h:h`
   if (utf8Encoder.encode(nsScoped).length <= KV_MAX_KEY_LENGTH) return nsScoped
   return `h:${digest}`
 }

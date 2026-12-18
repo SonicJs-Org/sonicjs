@@ -44,9 +44,11 @@ test.describe('Magic link in a fresh browser @auth @lock-auth-registration', () 
     const send = await request.post('/auth/sign-in/magic-link', { headers, data: { email, callbackURL: '/admin' } })
     expect(send.status()).toBe(200)
     const [row] = d1Query<{ identifier: string }>(
-      `SELECT identifier FROM auth_verification WHERE json_extract(value, '$.email') = '${email}' ORDER BY created_at DESC LIMIT 1`,
+      // Other rows (password resets) hold plain text, which json_extract rejects.
+      `SELECT identifier FROM auth_verification WHERE CASE WHEN json_valid(value) THEN json_extract(value, '$.email') END = '${email}' ORDER BY created_at DESC LIMIT 1`,
     )
-    const token = row!.identifier.replace(/^magic-link:/, '')
+    if (!row) throw new Error(`No magic link verification row for ${email}`)
+    const token = row.identifier.replace(/^magic-link:/, '')
 
     const fresh = await browser.newContext()
     try {

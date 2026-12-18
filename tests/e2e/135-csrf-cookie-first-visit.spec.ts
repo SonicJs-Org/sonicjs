@@ -44,7 +44,7 @@ test.describe('Magic link in a fresh browser @auth @lock-auth-registration', () 
     const send = await request.post('/auth/sign-in/magic-link', { headers, data: { email, callbackURL: '/admin' } })
     expect(send.status()).toBe(200)
     const [row] = d1Query<{ identifier: string }>(
-      `SELECT identifier FROM auth_verification WHERE value LIKE '%"${email}"%' ORDER BY created_at DESC LIMIT 1`,
+      `SELECT identifier FROM auth_verification WHERE json_extract(value, '$.email') = '${email}' ORDER BY created_at DESC LIMIT 1`,
     )
     const token = row!.identifier.replace(/^magic-link:/, '')
 

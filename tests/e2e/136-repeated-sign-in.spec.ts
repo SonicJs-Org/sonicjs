@@ -4,9 +4,8 @@ import { TEST_ORIGIN } from './utils/test-helpers'
 // Each sign-in rewrites one KV key for the user, and KV takes about one write per second per key.
 // Local KV has no such limit, so this only bites against a deployed preview.
 test.describe('Repeated sign-in @auth @lock-auth-registration', () => {
-  test('one user can sign in several times in a row', async ({ request }) => {
-    const unique = Date.now()
-    const credentials = { email: `repeat-${unique}@example.com`, password: `Repeat${unique}!` }
+  test('one user can sign in several times in a row', async ({ request, resourceId }) => {
+    const credentials = { email: `repeat-${resourceId}@example.com`, password: `Repeat-${resourceId}!` }
     const headers = { Origin: TEST_ORIGIN }
 
     const signUp = await request.post('/auth/sign-up/email', { data: { ...credentials, name: 'Repeat User' }, headers })

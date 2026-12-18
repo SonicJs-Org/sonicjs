@@ -34,20 +34,31 @@ const KV_MIN_TTL_SECONDS = 60
 
 const KV_WRITE_RETRIES = 3
 
-/**
- * Run a KV write, waiting out the one-write-per-second-per-key limit. Every sign-in and sign-out
- * rewrites the user's session list under one key, so two close together get a 429, which would
- * otherwise fail the sign-in. The jitter keeps concurrent writers from colliding again.
- */
-async function writeWithRetry(write: () => Promise<void>): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await write()
-    } catch (error) {
-      if (attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
-      await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
-    }
+type SessionRef = { token: string; expiresAt: number }
+
+function parseSessionList(raw: string | null | undefined): SessionRef[] {
+  try {
+    const list: unknown = raw ? JSON.parse(raw) : []
+    return Array.isArray(list) ? (list as SessionRef[]) : []
+  } catch {
+    return []
   }
+}
+
+/**
+ * The session list this request meant to write, re-applied on top of `latest`: drop what it
+ * removed, add or update what it changed, keep what another request added meanwhile.
+ */
+function mergeSessionLists(before: string | null, ours: string | null, latest: string | null): SessionRef[] {
+  const was = new Map(parseSessionList(before).map((s) => [s.token, s.expiresAt]))
+  const want = parseSessionList(ours)
+  const wanted = new Set(want.map((s) => s.token))
+  const changed = want.filter((s) => was.get(s.token) !== s.expiresAt)
+  const replaced = new Set([...[...was.keys()].filter((t) => !wanted.has(t)), ...changed.map((s) => s.token)])
+  const now = Date.now()
+  return [...parseSessionList(latest).filter((s) => !replaced.has(s.token)), ...changed]
+    .filter((s) => s.expiresAt > now)
+    .sort((a, b) => a.expiresAt - b.expiresAt)
 }
 
 /**
@@ -61,28 +72,60 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
   // reaches the path, and keeps mutable state out of the module (an isolate would otherwise
   // carry it between unrelated requests).
   let warnedNonAtomicConsume = false
+  // What this request last read per key: a retried write is re-applied to the latest value.
+  const reads = new Map<string, string | null>()
+
+  // Clamp rather than fail: KV rejects a sub-60s TTL outright. A value that outlives its
+  // window is still rejected on read, because Better Auth checks the `expiresAt` it stores
+  // inside the payload.
+  const put = (key: string, value: string | null, ttl?: number) =>
+    value === null
+      ? kv.delete(key)
+      : kv.put(key, value, ttl === undefined ? undefined : { expirationTtl: Math.max(ttl, KV_MIN_TTL_SECONDS) })
+
+  /**
+   * Write, waiting out KV's one-write-per-second-per-key limit. Every sign-in and sign-out
+   * rewrites the user's session list under one key, so two close together get a 429, which
+   * would otherwise fail the sign-in. A 429 means another request just wrote this key, so the
+   * retry applies this request's change to what that request wrote instead of overwriting it.
+   */
+  const write = async (key: string, ours: string | null, ourTtl?: number): Promise<void> => {
+    const before = reads.get(key)
+    let value = ours
+    let ttl = ourTtl
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await put(key, value, ttl)
+      } catch (error) {
+        if (attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
+        // The jitter keeps concurrent writers from colliding again.
+        await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
+        if (before === undefined) continue
+        const latest = await kv.get(key)
+        if (key.startsWith('active-sessions-')) {
+          const merged = mergeSessionLists(before, ours, latest)
+          value = merged.length ? JSON.stringify(merged) : null
+          ttl = merged.length ? Math.ceil((merged.at(-1)!.expiresAt - Date.now()) / 1000) : undefined
+        } else if (key.startsWith('revoked-sessions-before-') && ours !== null) {
+          value = String(Math.max(Number(ours) || 0, Number(latest) || 0))
+        } else if (before !== null && ours !== null && latest === null) {
+          // A session refreshed while another request signed it out stays signed out.
+          return
+        }
+      }
+    }
+  }
 
   return {
-    get: async (key) => kv.get(key),
-
-    set: async (key, value, ttl) => {
-      if (ttl === undefined) {
-        await writeWithRetry(() => kv.put(key, value))
-        return
-      }
-      if (ttl <= 0) {
-        await writeWithRetry(() => kv.delete(key))
-        return
-      }
-      // Clamp rather than fail: KV rejects a sub-60s TTL outright. A value that outlives its
-      // window is still rejected on read, because Better Auth checks the `expiresAt` it stores
-      // inside the payload.
-      await writeWithRetry(() => kv.put(key, value, { expirationTtl: Math.max(ttl, KV_MIN_TTL_SECONDS) }))
+    get: async (key) => {
+      const value = await kv.get(key)
+      reads.set(key, value)
+      return value
     },
 
-    delete: async (key) => {
-      await writeWithRetry(() => kv.delete(key))
-    },
+    set: async (key, value, ttl) => write(key, ttl !== undefined && ttl <= 0 ? null : value, ttl),
+
+    delete: async (key) => write(key, null),
 
     /**
      * NOT atomic — KV has no primitive that makes it so. A concurrent reader can observe the
@@ -103,7 +146,7 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
         )
       }
       const value = await kv.get(key)
-      if (value !== null) await writeWithRetry(() => kv.delete(key))
+      if (value !== null) await write(key, null)
       return value
     },
 

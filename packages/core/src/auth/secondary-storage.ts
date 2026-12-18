@@ -36,10 +36,13 @@ const KV_WRITE_RETRIES = 3
 
 type SessionRef = { token: string; expiresAt: number }
 
+const isSessionRef = (s: unknown): s is SessionRef =>
+  typeof (s as SessionRef | null)?.token === 'string' && typeof (s as SessionRef | null)?.expiresAt === 'number'
+
 function parseSessionList(raw: string | null | undefined): SessionRef[] {
   try {
     const list: unknown = raw ? JSON.parse(raw) : []
-    return Array.isArray(list) ? (list as SessionRef[]) : []
+    return Array.isArray(list) ? list.filter(isSessionRef) : []
   } catch {
     return []
   }
@@ -51,12 +54,15 @@ function parseSessionList(raw: string | null | undefined): SessionRef[] {
  */
 function mergeSessionLists(before: string | null, ours: string | null, latest: string | null): SessionRef[] {
   const was = new Map(parseSessionList(before).map((s) => [s.token, s.expiresAt]))
+  const current = parseSessionList(latest)
+  const present = new Set(current.map((s) => s.token))
   const want = parseSessionList(ours)
   const wanted = new Set(want.map((s) => s.token))
-  const changed = want.filter((s) => was.get(s.token) !== s.expiresAt)
+  // A session this request refreshed but another request removed meanwhile stays removed.
+  const changed = want.filter((s) => was.get(s.token) !== s.expiresAt && (!was.has(s.token) || present.has(s.token)))
   const replaced = new Set([...[...was.keys()].filter((t) => !wanted.has(t)), ...changed.map((s) => s.token)])
   const now = Date.now()
-  return [...parseSessionList(latest).filter((s) => !replaced.has(s.token)), ...changed]
+  return [...current.filter((s) => !replaced.has(s.token)), ...changed]
     .filter((s) => s.expiresAt > now)
     .sort((a, b) => a.expiresAt - b.expiresAt)
 }
@@ -88,6 +94,7 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
    * rewrites the user's session list under one key, so two close together get a 429, which
    * would otherwise fail the sign-in. A 429 means another request just wrote this key, so the
    * retry applies this request's change to what that request wrote instead of overwriting it.
+   * KV reads can lag a write made elsewhere, so this narrows the race; it cannot close it.
    */
   const write = async (key: string, ours: string | null, ourTtl?: number): Promise<void> => {
     const before = reads.get(key)
@@ -100,14 +107,16 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
         if (attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
         // The jitter keeps concurrent writers from colliding again.
         await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
+        if (key.startsWith('revoked-sessions-before-') && ours !== null) {
+          value = String(Math.max(Number(ours) || 0, Number(await kv.get(key)) || 0))
+          continue
+        }
         if (before === undefined) continue
         const latest = await kv.get(key)
         if (key.startsWith('active-sessions-')) {
           const merged = mergeSessionLists(before, ours, latest)
           value = merged.length ? JSON.stringify(merged) : null
           ttl = merged.length ? Math.ceil((merged.at(-1)!.expiresAt - Date.now()) / 1000) : undefined
-        } else if (key.startsWith('revoked-sessions-before-') && ours !== null) {
-          value = String(Math.max(Number(ours) || 0, Number(latest) || 0))
         } else if (before !== null && ours !== null && latest === null) {
           // A session refreshed while another request signed it out stays signed out.
           return

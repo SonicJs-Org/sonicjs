@@ -169,6 +169,19 @@ describe('createSecondaryStorage', () => {
         expect(tokens(data.get(key)).sort()).toEqual(['b', 's0'])
       })
 
+      it('does not put back a session another request removed while this one refreshed it', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later], ['t', later]), list(['s0', later]), (s) => s!.set(key, list(['s0', later], ['t', later + 1000]), 600))
+        expect(tokens(data.get(key))).toEqual(['s0'])
+      })
+
+      it('skips entries in the latest list that are not sessions', async () => {
+        const key = 'active-sessions-u1'
+        const theirs = JSON.stringify([null, 7, { token: 'a' }, { token: 'b', expiresAt: later }])
+        const data = await race(key, list(['s0', later]), theirs, (s) => s!.set(key, list(['s0', later], ['c', later]), 600))
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 'c'])
+      })
+
       it('does not bring back a session that was signed out meanwhile', async () => {
         const data = await race('token-1', '{"session":{}}', null, (s) => s!.set('token-1', '{"session":{"refreshed":true}}', 600))
         expect(data.has('token-1')).toBe(false)
@@ -177,6 +190,17 @@ describe('createSecondaryStorage', () => {
       it('keeps the later of two revocation times', async () => {
         const key = 'revoked-sessions-before-u1'
         const data = await race(key, '100', '300', (s) => s!.set(key, '200', 600))
+        expect(data.get(key)).toBe('300')
+      })
+
+      it('keeps the later revocation time even without reading it first', async () => {
+        const key = 'revoked-sessions-before-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, '300')
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        const done = createSecondaryStorage(kv)!.set(key, '200', 600)
+        await vi.runAllTimersAsync()
+        await done
         expect(data.get(key)).toBe('300')
       })
     })

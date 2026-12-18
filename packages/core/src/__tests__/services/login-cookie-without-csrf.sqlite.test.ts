@@ -6,6 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSonicJSApp } from '../../app'
 import { createTestD1, type TestD1 } from '../utils/d1-sqlite'
+import { resetEmailService } from '../../services/email/email-service-singleton'
 
 const ORIGIN = 'https://sonic.test'
 let db: TestD1
@@ -71,6 +72,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  // The app keeps its EmailService, and its database, for the life of the process.
+  resetEmailService()
   db.close()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()

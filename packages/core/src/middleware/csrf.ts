@@ -203,7 +203,7 @@ export function csrfProtection(options: CsrfOptions = {}) {
       await next()
       // Set after the handler: Hono lets a cookie queued before it replace every cookie on a
       // Response the handler returns, which dropped Better Auth's session cookie.
-      if (token && !c.res.headers.getSetCookie().some((cookie) => cookie.startsWith('csrf_token='))) {
+      if (token && !/(^|,\s*)csrf_token=/.test(c.res.headers.get('set-cookie') ?? '')) {
         setCsrfCookie(c, token)
       }
       return

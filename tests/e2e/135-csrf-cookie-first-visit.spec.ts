@@ -33,9 +33,9 @@ test.describe('Magic link in a fresh browser @auth @lock-auth-registration', () 
   const featureAvailable = !IS_REMOTE_DEPLOYMENT
   const headers = { 'Content-Type': 'application/json', Origin: TEST_ORIGIN }
 
-  test('signs the user in', async ({ request, browser }) => {
+  test('signs the user in', async ({ request, browser, resourceId }) => {
     test.skip(!featureAvailable, 'Needs the local database to read the magic link')
-    const email = `magic-fresh-${Date.now()}@example.com`
+    const email = `magic-fresh-${resourceId}@example.com`
     const signUp = await request.post('/auth/sign-up/email', {
       headers,
       data: { email, password: 'correct-horse-battery-staple', name: 'Magic Fresh' },

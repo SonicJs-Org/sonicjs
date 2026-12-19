@@ -53,16 +53,22 @@ function parseSessionList(raw: string | null | undefined): SessionRef[] {
 /**
  * The session list this request meant to write, re-applied on top of `latest`: drop what it
  * removed, add or update what it changed, keep what another request added meanwhile.
+ * `seen` is every copy of the list this request read. A session counts as removed only if every
+ * copy had it, so one read cannot mistake a session that arrived after another read for a removal.
  */
-function mergeSessionLists(before: string | null, ours: string | null, latest: string | null): SessionRef[] {
-  const was = new Map(parseSessionList(before).map((s) => [s.token, s.expiresAt]))
+function mergeSessionLists(seen: (string | null)[], ours: string | null, latest: string | null): SessionRef[] {
+  const copies = seen.map(parseSessionList)
+  const inEvery = (token: string) => copies.every((copy) => copy.some((s) => s.token === token))
+  const inAny = (token: string, expiresAt?: number) =>
+    copies.some((copy) => copy.some((s) => s.token === token && (expiresAt === undefined || s.expiresAt === expiresAt)))
   const current = parseSessionList(latest)
   const present = new Set(current.map((s) => s.token))
   const want = parseSessionList(ours)
   const wanted = new Set(want.map((s) => s.token))
   // A session this request refreshed but another request removed meanwhile stays removed.
-  const changed = want.filter((s) => was.get(s.token) !== s.expiresAt && (!was.has(s.token) || present.has(s.token)))
-  const replaced = new Set([...[...was.keys()].filter((t) => !wanted.has(t)), ...changed.map((s) => s.token)])
+  const changed = want.filter((s) => !inAny(s.token, s.expiresAt) && (!inAny(s.token) || present.has(s.token)))
+  const removed = copies.flat().map((s) => s.token).filter((t) => !wanted.has(t) && inEvery(t))
+  const replaced = new Set([...removed, ...changed.map((s) => s.token)])
   const now = Date.now()
   return [...current.filter((s) => !replaced.has(s.token)), ...changed]
     .filter((s) => s.expiresAt > now)
@@ -80,8 +86,8 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
   // reaches the path, and keeps mutable state out of the module (an isolate would otherwise
   // carry it between unrelated requests).
   let warnedNonAtomicConsume = false
-  // What this request last read per key: a retried write is re-applied to the latest value.
-  const reads = new Map<string, string | null>()
+  // What this request read per key: a retried write is re-applied to the latest value.
+  const reads = new Map<string, (string | null)[]>()
 
   // Clamp rather than fail: KV rejects a sub-60s TTL outright. A value that outlives its
   // window is still rejected on read, because Better Auth checks the `expiresAt` it stores
@@ -102,7 +108,7 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
    * session record or revocation time means reading it back, and a stale read could undo a sign-out.
    */
   const write = async (key: string, ours: string | null, ourTtl?: number): Promise<void> => {
-    const before = reads.get(key)
+    const seen = reads.get(key)
     let value = ours
     let ttl = ourTtl
     for (let attempt = 0; ; attempt++) {
@@ -112,8 +118,8 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
         if (!key.startsWith('active-sessions-') || attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
         // The jitter makes concurrent writers less likely to collide again.
         await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
-        if (before === undefined) continue
-        const merged = mergeSessionLists(before, ours, await kv.get(key))
+        if (seen === undefined) continue
+        const merged = mergeSessionLists(seen, ours, await kv.get(key))
         value = merged.length ? JSON.stringify(merged) : null
         ttl = merged.length ? Math.ceil((merged.at(-1)!.expiresAt - Date.now()) / 1000) : undefined
       }
@@ -123,7 +129,7 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
   return {
     get: async (key) => {
       const value = await kv.get(key)
-      reads.set(key, value)
+      reads.set(key, [...(reads.get(key) ?? []), value])
       return value
     },
 

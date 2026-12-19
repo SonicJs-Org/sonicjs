@@ -181,6 +181,22 @@ describe('createSecondaryStorage', () => {
         expect(tokens(data.get(key)).sort()).toEqual(['b', 's0'])
       })
 
+      it('keeps a session that arrived between two reads of the list in one request', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['s0', later], ['a', later], ['b', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        data.set(key, list(['s0', later], ['a', later], ['b', later], ['c', later]))
+        await s.get(key)
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        // Written from the first read: `a` signed out.
+        const done = s.set(key, list(['s0', later], ['b', later]), 600)
+        await vi.runAllTimersAsync()
+        await done
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 'c', 's0'])
+      })
+
       it('does not put back a session another request removed while this one refreshed it', async () => {
         const key = 'active-sessions-u1'
         const data = await race(key, list(['s0', later], ['t', later]), list(['s0', later]), (s) => s!.set(key, list(['s0', later], ['t', later + 1000]), 600))

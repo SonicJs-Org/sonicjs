@@ -32,7 +32,9 @@ type SecondaryStorage = NonNullable<BetterAuthOptions['secondaryStorage']>
 /** KV rejects an `expirationTtl` below 60 seconds. */
 const KV_MIN_TTL_SECONDS = 60
 
-const KV_WRITE_RETRIES = 3
+// Better Auth signs out each other session with its own list write, all at once: enough
+// retries for about eight of them to take turns.
+const KV_WRITE_RETRIES = 8
 
 type SessionRef = { token: string; expiresAt: number }
 
@@ -95,6 +97,9 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
    * would otherwise fail the sign-in. A 429 means another request just wrote this key, so the
    * retry applies this request's change to what that request wrote instead of overwriting it.
    * KV reads can lag a write made elsewhere, so this narrows the race; it cannot close it.
+   *
+   * Only the list is retried: it is the key written often enough to hit the limit. Retrying a
+   * session record or revocation time means reading it back, and a stale read could undo a sign-out.
    */
   const write = async (key: string, ours: string | null, ourTtl?: number): Promise<void> => {
     const before = reads.get(key)
@@ -104,23 +109,13 @@ export function createSecondaryStorage(kv: KVNamespace | undefined): SecondarySt
       try {
         return await put(key, value, ttl)
       } catch (error) {
-        if (attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
-        // The jitter keeps concurrent writers from colliding again.
+        if (!key.startsWith('active-sessions-') || attempt >= KV_WRITE_RETRIES || !/\b429\b/.test(String(error))) throw error
+        // The jitter makes concurrent writers less likely to collide again.
         await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500))
-        if (key.startsWith('revoked-sessions-before-') && ours !== null) {
-          value = String(Math.max(Number(ours) || 0, Number(await kv.get(key)) || 0))
-          continue
-        }
         if (before === undefined) continue
-        const latest = await kv.get(key)
-        if (key.startsWith('active-sessions-')) {
-          const merged = mergeSessionLists(before, ours, latest)
-          value = merged.length ? JSON.stringify(merged) : null
-          ttl = merged.length ? Math.ceil((merged.at(-1)!.expiresAt - Date.now()) / 1000) : undefined
-        } else if (before !== null && ours !== null && latest === null) {
-          // A session refreshed while another request signed it out stays signed out.
-          return
-        }
+        const merged = mergeSessionLists(before, ours, await kv.get(key))
+        value = merged.length ? JSON.stringify(merged) : null
+        ttl = merged.length ? Math.ceil((merged.at(-1)!.expiresAt - Date.now()) / 1000) : undefined
       }
     }
   }

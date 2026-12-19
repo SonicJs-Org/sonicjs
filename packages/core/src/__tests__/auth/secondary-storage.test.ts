@@ -77,20 +77,22 @@ describe('createSecondaryStorage', () => {
     beforeEach(() => void vi.useFakeTimers())
     afterEach(() => void vi.useRealTimers())
 
-    it.each(['set', 'set with ttl', 'set with zero ttl', 'delete', 'getAndDelete'])('%s waits and tries again after a 429', async (op) => {
+    const LIST = 'active-sessions-u1'
+
+    it.each(['set', 'set with ttl', 'set with zero ttl', 'delete', 'getAndDelete'])('%s of the session list waits and tries again after a 429', async (op) => {
       const { kv, data } = fakeKv()
-      data.set('k', 'old')
+      data.set(LIST, 'old')
       const method = op === 'set' || op === 'set with ttl' ? 'put' : 'delete'
       const write = vi.spyOn(kv, method as 'put').mockRejectedValueOnce(tooMany())
       const s = createSecondaryStorage(kv)!
       vi.spyOn(console, 'warn').mockImplementation(() => {})
 
       const done = {
-        set: () => s.set('k', 'new'),
-        'set with ttl': () => s.set('k', 'new', 600),
-        'set with zero ttl': () => s.set('k', 'new', 0),
-        delete: () => s.delete('k'),
-        getAndDelete: () => s.getAndDelete!('k'),
+        set: () => s.set(LIST, 'new'),
+        'set with ttl': () => s.set(LIST, 'new', 600),
+        'set with zero ttl': () => s.set(LIST, 'new', 0),
+        delete: () => s.delete(LIST),
+        getAndDelete: () => s.getAndDelete!(LIST),
       }[op]!()
       await vi.advanceTimersByTimeAsync(999)
       expect(write).toHaveBeenCalledTimes(1)
@@ -98,16 +100,26 @@ describe('createSecondaryStorage', () => {
       await done
 
       expect(write).toHaveBeenCalledTimes(2)
-      expect(data.get('k')).toBe(method === 'put' ? 'new' : undefined)
+      expect(data.get(LIST)).toBe(method === 'put' ? 'new' : undefined)
     })
 
-    it('gives up after three retries and reports the error', async () => {
+    // A retry would read these back first, and a stale read could undo a sign-out.
+    it.each(['token-1', 'revoked-sessions-before-u1'])('does not retry a write to %s', async (key) => {
       const { kv } = fakeKv()
       const put = vi.spyOn(kv, 'put').mockRejectedValue(tooMany())
-      const result = expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/429/)
+      const result = expect(createSecondaryStorage(kv)!.set(key, '200', 600)).rejects.toThrow(/429/)
       await vi.runAllTimersAsync()
       await result
-      expect(put).toHaveBeenCalledTimes(4)
+      expect(put).toHaveBeenCalledTimes(1)
+    })
+
+    it('gives up after eight retries and reports the error', async () => {
+      const { kv } = fakeKv()
+      const put = vi.spyOn(kv, 'put').mockRejectedValue(tooMany())
+      const result = expect(createSecondaryStorage(kv)!.set(LIST, 'v')).rejects.toThrow(/429/)
+      await vi.runAllTimersAsync()
+      await result
+      expect(put).toHaveBeenCalledTimes(9)
     })
 
     describe('a retry applies the change to the latest value', () => {
@@ -175,40 +187,40 @@ describe('createSecondaryStorage', () => {
         expect(tokens(data.get(key))).toEqual(['s0'])
       })
 
+      it('writes the merged list with a TTL in seconds that outlasts its last session', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['s0', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        data.set(key, list(['s0', later], ['a', later + 60_000]))
+        const put = vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        const done = s.set(key, list(['s0', later], ['b', later]), 600)
+        await vi.runAllTimersAsync()
+        await done
+        const ttl = (put.mock.calls[1][2] as { expirationTtl: number }).expirationTtl
+        expect(ttl).toBeGreaterThanOrEqual((later + 60_000 - Date.now()) / 1000)
+        expect(ttl).toBeLessThan((later + 61_000 - Date.now()) / 1000)
+      })
+
+      it('drops expired sessions from the latest list', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later]), list(['s0', later], ['old', Date.now() - 1]), (s) => s!.set(key, list(['s0', later], ['b', later]), 600))
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 's0'])
+      })
+
       it('skips entries in the latest list that are not sessions', async () => {
         const key = 'active-sessions-u1'
         const theirs = JSON.stringify([null, 7, { token: 'a' }, { token: 'b', expiresAt: later }])
         const data = await race(key, list(['s0', later]), theirs, (s) => s!.set(key, list(['s0', later], ['c', later]), 600))
         expect(tokens(data.get(key)).sort()).toEqual(['b', 'c'])
       })
-
-      it('does not bring back a session that was signed out meanwhile', async () => {
-        const data = await race('token-1', '{"session":{}}', null, (s) => s!.set('token-1', '{"session":{"refreshed":true}}', 600))
-        expect(data.has('token-1')).toBe(false)
-      })
-
-      it('keeps the later of two revocation times', async () => {
-        const key = 'revoked-sessions-before-u1'
-        const data = await race(key, '100', '300', (s) => s!.set(key, '200', 600))
-        expect(data.get(key)).toBe('300')
-      })
-
-      it('keeps the later revocation time even without reading it first', async () => {
-        const key = 'revoked-sessions-before-u1'
-        const { kv, data } = fakeKv()
-        data.set(key, '300')
-        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
-        const done = createSecondaryStorage(kv)!.set(key, '200', 600)
-        await vi.runAllTimersAsync()
-        await done
-        expect(data.get(key)).toBe('300')
-      })
     })
 
     it('does not retry other errors', async () => {
       const { kv } = fakeKv()
       const put = vi.spyOn(kv, 'put').mockRejectedValue(new Error('KV PUT failed: 500 Internal Server Error'))
-      await expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/500/)
+      await expect(createSecondaryStorage(kv)!.set(LIST, 'v')).rejects.toThrow(/500/)
       expect(put).toHaveBeenCalledTimes(1)
     })
   })

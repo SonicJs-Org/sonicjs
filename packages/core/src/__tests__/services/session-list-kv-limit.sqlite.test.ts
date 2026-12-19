@@ -73,7 +73,7 @@ beforeEach(() => {
 
 afterEach(() => db.close())
 
-describe('session list under the KV write limit', { timeout: 30_000 }, () => {
+describe('session list under the KV write limit', { timeout: 60_000 }, () => {
   it('keeps both of two simultaneous sign-ins in the list', async () => {
     const email = 'twice@sonic.test'
     expect((await call('POST', '/sign-up/email', { email, password: PASSWORD, name: 'T' })).status).toBe(200)
@@ -88,5 +88,26 @@ describe('session list under the KV write limit', { timeout: 30_000 }, () => {
 
     const sessions = (await (await call('GET', '/list-sessions', undefined, a.cookie)).json()) as unknown[]
     expect(sessions).toHaveLength(3)
+  })
+
+  // Better Auth removes each other session from the list at once, so every removal but one gets a 429.
+  it('signs out six other sessions at once', async () => {
+    const email = 'many@sonic.test'
+    expect((await call('POST', '/sign-up/email', { email, password: PASSWORD, name: 'M' })).status).toBe(200)
+    const cookies: string[] = []
+    for (let i = 0; i < 7; i++) {
+      await pause(1100)
+      const signIn = await call('POST', '/sign-in/email', { email, password: PASSWORD })
+      expect(signIn.status).toBe(200)
+      cookies.push(signIn.cookie!)
+    }
+    await pause(1100)
+
+    expect((await call('POST', '/revoke-other-sessions', {}, cookies[0])).status).toBe(200)
+    for (const cookie of cookies.slice(1)) {
+      expect(await (await call('GET', '/get-session', undefined, cookie)).json()).toBeNull()
+    }
+    const sessions = (await (await call('GET', '/list-sessions', undefined, cookies[0])).json()) as unknown[]
+    expect(sessions).toHaveLength(1)
   })
 })

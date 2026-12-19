@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { KVNamespace } from '@cloudflare/workers-types'
 import { createSecondaryStorage } from '../../auth/secondary-storage'
 
@@ -69,5 +69,147 @@ describe('createSecondaryStorage', () => {
     const { kv } = fakeKv()
     const s = createSecondaryStorage(kv)!
     await expect(s.increment!('rl', 60)).rejects.toThrow(/rateLimit\.storage/)
+  })
+
+  describe('KV write limit', () => {
+    const tooMany = () => new Error('KV PUT failed: 429 Too Many Requests')
+
+    beforeEach(() => void vi.useFakeTimers())
+    afterEach(() => void vi.useRealTimers())
+
+    it.each(['set', 'set with ttl', 'set with zero ttl', 'delete', 'getAndDelete'])('%s waits and tries again after a 429', async (op) => {
+      const { kv, data } = fakeKv()
+      data.set('k', 'old')
+      const method = op === 'set' || op === 'set with ttl' ? 'put' : 'delete'
+      const write = vi.spyOn(kv, method as 'put').mockRejectedValueOnce(tooMany())
+      const s = createSecondaryStorage(kv)!
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      const done = {
+        set: () => s.set('k', 'new'),
+        'set with ttl': () => s.set('k', 'new', 600),
+        'set with zero ttl': () => s.set('k', 'new', 0),
+        delete: () => s.delete('k'),
+        getAndDelete: () => s.getAndDelete!('k'),
+      }[op]!()
+      await vi.advanceTimersByTimeAsync(999)
+      expect(write).toHaveBeenCalledTimes(1)
+      await vi.runAllTimersAsync()
+      await done
+
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(data.get('k')).toBe(method === 'put' ? 'new' : undefined)
+    })
+
+    it('gives up after three retries and reports the error', async () => {
+      const { kv } = fakeKv()
+      const put = vi.spyOn(kv, 'put').mockRejectedValue(tooMany())
+      const result = expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/429/)
+      await vi.runAllTimersAsync()
+      await result
+      expect(put).toHaveBeenCalledTimes(4)
+    })
+
+    describe('a retry applies the change to the latest value', () => {
+      const list = (...tokens: [string, number][]) => JSON.stringify(tokens.map(([token, expiresAt]) => ({ token, expiresAt })))
+      const tokens = (raw: string | undefined) => (raw ? (JSON.parse(raw) as { token: string }[]).map((s) => s.token) : [])
+      const later = Date.now() + 86_400_000
+
+      // Reads `key`, lets another request write `theirs` (which makes our write a 429), then writes `ours`.
+      async function race(key: string, before: string, theirs: string | null, write: (s: ReturnType<typeof createSecondaryStorage>) => Promise<void>) {
+        const { kv, data } = fakeKv()
+        data.set(key, before)
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        if (theirs === null) data.delete(key)
+        else data.set(key, theirs)
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        vi.spyOn(kv, 'delete').mockRejectedValueOnce(tooMany())
+        const done = write(s)
+        await vi.runAllTimersAsync()
+        await done
+        return data
+      }
+
+      it('keeps a session another request added to the list', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later]), list(['s0', later], ['a', later]), (s) => s!.set(key, list(['s0', later], ['b', later]), 600))
+        expect(tokens(data.get(key)).sort()).toEqual(['a', 'b', 's0'])
+      })
+
+      it('still removes the session it removed', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later], ['a', later]), list(['s0', later], ['a', later], ['b', later]), (s) => s!.set(key, list(['s0', later]), 600))
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 's0'])
+      })
+
+      it('does not delete a list another request has added to', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later]), list(['s0', later], ['b', later]), (s) => s!.delete(key))
+        expect(tokens(data.get(key))).toEqual(['b'])
+      })
+
+      it('merges each retry against the latest list, not its own earlier merge', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['s0', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        const put = vi.spyOn(kv, 'put')
+        // Someone adds `a`; our write is refused. Then `a` signs out; our second write is refused too.
+        data.set(key, list(['s0', later], ['a', later]))
+        put.mockRejectedValueOnce(tooMany())
+        put.mockImplementationOnce(async () => {
+          data.set(key, list(['s0', later]))
+          throw tooMany()
+        })
+        const done = s.set(key, list(['s0', later], ['b', later]), 600)
+        await vi.runAllTimersAsync()
+        await done
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 's0'])
+      })
+
+      it('does not put back a session another request removed while this one refreshed it', async () => {
+        const key = 'active-sessions-u1'
+        const data = await race(key, list(['s0', later], ['t', later]), list(['s0', later]), (s) => s!.set(key, list(['s0', later], ['t', later + 1000]), 600))
+        expect(tokens(data.get(key))).toEqual(['s0'])
+      })
+
+      it('skips entries in the latest list that are not sessions', async () => {
+        const key = 'active-sessions-u1'
+        const theirs = JSON.stringify([null, 7, { token: 'a' }, { token: 'b', expiresAt: later }])
+        const data = await race(key, list(['s0', later]), theirs, (s) => s!.set(key, list(['s0', later], ['c', later]), 600))
+        expect(tokens(data.get(key)).sort()).toEqual(['b', 'c'])
+      })
+
+      it('does not bring back a session that was signed out meanwhile', async () => {
+        const data = await race('token-1', '{"session":{}}', null, (s) => s!.set('token-1', '{"session":{"refreshed":true}}', 600))
+        expect(data.has('token-1')).toBe(false)
+      })
+
+      it('keeps the later of two revocation times', async () => {
+        const key = 'revoked-sessions-before-u1'
+        const data = await race(key, '100', '300', (s) => s!.set(key, '200', 600))
+        expect(data.get(key)).toBe('300')
+      })
+
+      it('keeps the later revocation time even without reading it first', async () => {
+        const key = 'revoked-sessions-before-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, '300')
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        const done = createSecondaryStorage(kv)!.set(key, '200', 600)
+        await vi.runAllTimersAsync()
+        await done
+        expect(data.get(key)).toBe('300')
+      })
+    })
+
+    it('does not retry other errors', async () => {
+      const { kv } = fakeKv()
+      const put = vi.spyOn(kv, 'put').mockRejectedValue(new Error('KV PUT failed: 500 Internal Server Error'))
+      await expect(createSecondaryStorage(kv)!.set('k', 'v')).rejects.toThrow(/500/)
+      expect(put).toHaveBeenCalledTimes(1)
+    })
   })
 })

@@ -147,6 +147,79 @@ describe('csrfProtection middleware', () => {
       expect(setCookieHeader).toContain('Path=/')
     })
 
+    it('should keep cookies set on a Response the handler returns', async () => {
+      const app = new Hono()
+      // Reading c.res first is what other middleware does; it makes Hono merge headers on return.
+      app.use('*', async (c, next) => { void c.res; await next() })
+      app.use('*', csrfProtection())
+      app.get('/auth/callback', () => new Response(null, { status: 302, headers: { Location: '/admin', 'Set-Cookie': 'session=abc; Path=/' } }))
+      const res = await app.request('/auth/callback', {}, { JWT_SECRET: TEST_SECRET })
+      const cookies = res.headers.getSetCookie()
+      expect(cookies).toHaveLength(2)
+      expect(cookies).toContain('session=abc; Path=/')
+      expect(cookies.some((cookie) => cookie.startsWith('csrf_token='))).toBe(true)
+    })
+
+    it('should not add a token when the handler sets or clears csrf_token itself', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      app.get('/auth/logout', (c) => {
+        c.header('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/', { append: true })
+        return c.redirect('/auth/login')
+      })
+      const res = await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })
+      expect(res.headers.getSetCookie()).toEqual(['csrf_token=; Max-Age=0; Path=/'])
+    })
+
+    it('should keep several cookies, one with an Expires date, and add the token once', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      const expires = 'session=abc; Expires=Thu, 01 Jan 2099 00:00:00 GMT; Path=/'
+      app.get('/auth/callback', () => {
+        const headers = new Headers({ Location: '/admin' })
+        headers.append('Set-Cookie', expires)
+        headers.append('Set-Cookie', 'theme=dark; Path=/')
+        return new Response(null, { status: 302, headers })
+      })
+      const cookies = (await app.request('/auth/callback', {}, { JWT_SECRET: TEST_SECRET })).headers.getSetCookie()
+      expect(cookies.slice(0, 2)).toEqual([expires, 'theme=dark; Path=/'])
+      expect(cookies.filter((cookie) => cookie.startsWith('csrf_token='))).toHaveLength(1)
+    })
+
+    it('should leave an explicit csrf_token deletion alone among other cookies', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      const cookies = ['session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/', 'csrf_token=; Max-Age=0; Path=/']
+      app.get('/auth/logout', () => {
+        const headers = new Headers({ Location: '/auth/login' })
+        for (const cookie of cookies) headers.append('Set-Cookie', cookie)
+        return new Response(null, { status: 302, headers })
+      })
+      const res = await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })
+      expect(res.headers.getSetCookie()).toEqual(cookies)
+    })
+
+    it('should read the joined set-cookie header where getSetCookie is missing', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      app.get('/auth/logout', () => {
+        const headers = new Headers({ Location: '/auth/login' })
+        headers.append('Set-Cookie', 'session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/')
+        headers.append('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/')
+        return new Response(null, { status: 302, headers })
+      })
+      const getSetCookie = Headers.prototype.getSetCookie
+      // @ts-expect-error simulating a runtime without it
+      delete Headers.prototype.getSetCookie
+      let joined: string | null
+      try {
+        joined = (await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })).headers.get('set-cookie')
+      } finally {
+        Headers.prototype.getSetCookie = getSetCookie
+      }
+      expect(joined!.match(/csrf_token=/g)).toHaveLength(1)
+    })
+
     it('should allow HEAD requests through', async () => {
       const app = createApp()
       const res = await app.request(

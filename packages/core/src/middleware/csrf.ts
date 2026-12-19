@@ -5,7 +5,7 @@
  * Token format: `<nonce>.<hmac>` where HMAC-SHA256 is keyed with JWT_SECRET.
  *
  * Flow:
- *   GET  — ensureCsrfToken(): reuse existing valid cookie or set a new one
+ *   GET  — reuse an existing valid cookie, or set a new one after the handler
  *   POST/PUT/DELETE/PATCH — validate X-CSRF-Token header === csrf_token cookie, HMAC valid
  *
  * Exempt:
@@ -202,7 +202,7 @@ export function csrfProtection(options: CsrfOptions = {}) {
       const token = path.startsWith('/api/') ? null : await ensureCsrfToken(c, secret)
       await next()
       // Set after the handler: Hono lets a cookie queued before it replace every cookie on a
-      // Response the handler returns, which dropped Better Auth's session cookie.
+      // Response the handler returns, which would drop Better Auth's session cookie.
       if (token && !setsCsrfCookie(c.res.headers)) {
         setCsrfCookie(c, token)
       }
@@ -291,8 +291,9 @@ async function ensureCsrfToken(c: Context, secret: string): Promise<string | nul
 /** Whether a response already sets or clears `csrf_token`. */
 function setsCsrfCookie(headers: Headers): boolean {
   // Prefer getSetCookie(); the joined header is only the fallback for runtimes without it.
-  const cookies: string[] = (headers as any).getSetCookie?.() ?? [headers.get('set-cookie') ?? '']
-  return cookies.some((cookie) => /(^|,\s*)csrf_token=/.test(cookie))
+  const cookies: string[] | undefined = (headers as any).getSetCookie?.()
+  if (cookies) return cookies.some((cookie) => /^\s*csrf_token=/.test(cookie))
+  return /(^|,\s*)csrf_token=/.test(headers.get('set-cookie') ?? '')
 }
 
 function setCsrfCookie(c: Context, token: string): void {

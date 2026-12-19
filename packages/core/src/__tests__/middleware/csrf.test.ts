@@ -199,6 +199,14 @@ describe('csrfProtection middleware', () => {
       expect(res.headers.getSetCookie()).toEqual(cookies)
     })
 
+    it('should still add a token when another cookie value contains csrf_token=', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      app.get('/page', () => new Response('ok', { headers: { 'Set-Cookie': 'note="a,csrf_token=b"; Path=/' } }))
+      const cookies = (await app.request('/page', {}, { JWT_SECRET: TEST_SECRET })).headers.getSetCookie()
+      expect(cookies.filter((cookie) => cookie.startsWith('csrf_token='))).toHaveLength(1)
+    })
+
     it('should read the joined set-cookie header where getSetCookie is missing', async () => {
       const app = new Hono()
       app.use('*', csrfProtection())
@@ -208,15 +216,16 @@ describe('csrfProtection middleware', () => {
         headers.append('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/')
         return new Response(null, { status: 302, headers })
       })
-      const getSetCookie = Headers.prototype.getSetCookie
+      const original = Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')
       // @ts-expect-error simulating a runtime without it
       delete Headers.prototype.getSetCookie
       let joined: string | null
       try {
         joined = (await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })).headers.get('set-cookie')
       } finally {
-        Headers.prototype.getSetCookie = getSetCookie
+        if (original) Object.defineProperty(Headers.prototype, 'getSetCookie', original)
       }
+      expect(Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')).toEqual(original)
       expect(joined!.match(/csrf_token=/g)).toHaveLength(1)
     })
 

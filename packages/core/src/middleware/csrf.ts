@@ -5,7 +5,7 @@
  * Token format: `<nonce>.<hmac>` where HMAC-SHA256 is keyed with JWT_SECRET.
  *
  * Flow:
- *   GET  — ensureCsrfCookie(): reuse existing valid cookie or set a new one
+ *   GET  — reuse an existing valid cookie, or set a new one after the handler
  *   POST/PUT/DELETE/PATCH — validate X-CSRF-Token header === csrf_token cookie, HMAC valid
  *
  * Exempt:
@@ -199,10 +199,13 @@ export function csrfProtection(options: CsrfOptions = {}) {
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
       // Skip CSRF cookie for public API routes — they're stateless/cacheable and
       // the Set-Cookie header would prevent CF Cache Rule from caching responses.
-      if (!path.startsWith('/api/')) {
-        await ensureCsrfCookie(c, secret)
-      }
+      const token = path.startsWith('/api/') ? null : await ensureCsrfToken(c, secret)
       await next()
+      // Set after the handler: Hono lets a cookie queued before it replace every cookie on a
+      // Response the handler returns, which would drop Better Auth's session cookie.
+      if (token && !setsCsrfCookie(c.res.headers)) {
+        setCsrfCookie(c, token)
+      }
       return
     }
 
@@ -263,11 +266,11 @@ export function csrfProtection(options: CsrfOptions = {}) {
 }
 
 /**
- * Ensure a valid CSRF cookie exists. Check-then-reuse: if the existing cookie
- * has a valid HMAC signature, reuse it (no new Set-Cookie header). Only
- * generate a fresh token when the cookie is missing or has an invalid signature.
+ * Ensure the request has a valid CSRF token. Check-then-reuse: if the existing
+ * cookie has a valid HMAC signature, reuse it and return null. Only generate
+ * (and return) a fresh token when the cookie is missing or has an invalid signature.
  */
-async function ensureCsrfCookie(c: Context, secret: string): Promise<void> {
+async function ensureCsrfToken(c: Context, secret: string): Promise<string | null> {
   const existing = getCookie(c, 'csrf_token')
 
   if (existing) {
@@ -275,14 +278,27 @@ async function ensureCsrfCookie(c: Context, secret: string): Promise<void> {
     if (isValid) {
       // Reuse existing valid token — no Set-Cookie needed
       c.set('csrfToken', existing)
-      return
+      return null
     }
   }
 
   // Generate fresh token
   const token = await generateCsrfToken(secret)
   c.set('csrfToken', token)
+  return token
+}
 
+/** Whether a response already sets or clears `csrf_token`. */
+function setsCsrfCookie(headers: Headers): boolean {
+  // Prefer getSetCookie(); the joined header is only the fallback for runtimes without it.
+  const cookies: string[] | undefined = (headers as any).getSetCookie?.()
+  if (cookies) return cookies.some((cookie) => /^\s*csrf_token=/.test(cookie))
+  // Cookie values cannot hold commas (RFC 6265), so ", csrf_token=" starts a cookie. Parsing quotes
+  // here would be riskier: a stray quote could hide a csrf_token clear, and a new token would undo it.
+  return /(^|,\s*)csrf_token=/.test(headers.get('set-cookie') ?? '')
+}
+
+function setCsrfCookie(c: Context, token: string): void {
   const isDev = c.env?.ENVIRONMENT === 'development' || !c.env?.ENVIRONMENT
   setCookie(c, 'csrf_token', token, {
     httpOnly: false,  // JS must read this cookie

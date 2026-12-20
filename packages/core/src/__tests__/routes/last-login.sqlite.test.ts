@@ -11,6 +11,18 @@ import { createTestD1, type TestD1 } from '../utils/d1-sqlite'
 import { totpFromOtpauthUri } from '../utils/totp'
 import type { Bindings } from '../../app'
 
+const csrf = vi.hoisted(() => ({ fails: false }))
+vi.mock('../../middleware', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../middleware')>()
+  return {
+    ...real,
+    generateCsrfToken: async (secret: string) => {
+      if (csrf.fails) throw new Error('csrf cookie failed')
+      return real.generateCsrfToken(secret)
+    },
+  }
+})
+
 const ORIGIN = 'https://sonic.test'
 const EMAIL = 'editor@sonic.test'
 const PASSWORD = 'correct-horse-battery-staple'
@@ -78,6 +90,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  csrf.fails = false
   vi.useRealTimers()
   vi.restoreAllMocks()
   db.close()
@@ -106,7 +119,7 @@ describe('last login — Better Auth sign-ins', () => {
     expect(challenge.body).toMatchObject({ twoFactorRedirect: true })
     expect(lastLogin()).toBeNull()
 
-    expect((await auth('POST', '/two-factor/verify-totp', { code: '000000' }, challenge.cookies)).status).not.toBe(200)
+    expect((await auth('POST', '/two-factor/verify-totp', { code: 'wrong!' }, challenge.cookies)).status).not.toBe(200)
     expect(lastLogin()).toBeNull()
 
     const code = await totpFromOtpauthUri(totpURI)
@@ -159,6 +172,14 @@ describe('last login — Better Auth sign-ins', () => {
     expect(lastLogin()).toBeNull()
   })
 
+  it('keeps the later time when sign-ins finish out of order', async () => {
+    await signUp()
+    const later = Date.now() + 60_000
+    db.raw.prepare('UPDATE auth_user SET last_login_at = ? WHERE email = ?').run(later, EMAIL)
+    expect((await signIn()).status).toBe(200)
+    expect(lastLogin()).toBe(later)
+  })
+
   it('still signs in when the write fails', async () => {
     await signUp()
     const stamped = lastLogin()
@@ -189,13 +210,17 @@ describe('last login — routes that mint their own session', () => {
     expect(lastLogin()).not.toBeNull()
   })
 
-  it('POST /auth/accept-invitation', async () => {
+  function invite() {
     db.raw
       .prepare(
         `INSERT INTO auth_user (id, email, first_name, last_name, role, is_active, invitation_token, invited_at, created_at, updated_at)
          VALUES ('u1', ?, 'Ed', 'Itor', 'viewer', 0, 'invite-token', ?, 0, 0)`,
       )
       .run(EMAIL, Date.now())
+  }
+
+  it('POST /auth/accept-invitation', async () => {
+    invite()
     const body = { token: 'invite-token', password: PASSWORD, confirm_password: PASSWORD }
     const res = await post('/auth/accept-invitation', body, 'form')
     expect(res.headers.get('location'), await res.text()).toBe('/admin/content')
@@ -209,6 +234,23 @@ describe('last login — routes that mint their own session', () => {
     const res = await post('/auth/otp/verify', { email: EMAIL, code: '123456' })
     expect(res.status, await res.text()).toBe(200)
     expect(lastLogin()).not.toBeNull()
+  })
+
+  it.each([
+    ['/auth/register', 'json'],
+    ['/auth/register/form', 'form'],
+    ['/auth/accept-invitation', 'form'],
+  ] as const)('%s records nothing when it fails after creating the account', async (path, type) => {
+    if (path === '/auth/accept-invitation') invite()
+    const body = { email: EMAIL, password: PASSWORD, firstName: 'Ed', lastName: 'Itor', token: 'invite-token', confirm_password: PASSWORD }
+    csrf.fails = true
+    const res = await post(path, body, type)
+    const text = await res.text()
+    // The form route reports errors in a 200 page.
+    const succeeded = path === '/auth/register/form' ? text.includes('Account created') : res.ok || res.status === 302
+    expect(succeeded, text).toBe(false)
+    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM auth_user WHERE email = ? AND password_hash IS NOT NULL').get(EMAIL)).toEqual({ n: 1 })
+    expect(lastLogin()).toBeNull()
   })
 
   it.each(['linked', 'matched by email', 'new user'])('OAuth callback: %s', async (branch) => {

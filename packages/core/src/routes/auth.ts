@@ -237,7 +237,6 @@ authRoutes.post('/register',
       // Generate JWT token
       const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
       const token = await AuthManager.generateToken(userId, normalizedEmail, 'viewer', c.env.JWT_SECRET, tokenTtl)
-      await recordLogin(db, userId)
 
       // Set HTTP-only cookie
       setCookie(c, 'auth_token', token, {
@@ -249,6 +248,7 @@ authRoutes.post('/register',
 
       // Set CSRF cookie for browser sessions
       await setCsrfCookie(c)
+      await recordLogin(db, userId)
 
       return c.json({
         user: {
@@ -674,7 +674,6 @@ authRoutes.post('/register/form',
     // Generate JWT token
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const token = await AuthManager.generateToken(userId, normalizedEmail, role, c.env.JWT_SECRET, tokenTtl)
-    await recordLogin(db, userId)
 
     // Set HTTP-only cookie
     setCookie(c, 'auth_token', token, {
@@ -686,6 +685,7 @@ authRoutes.post('/register/form',
 
     // Set CSRF cookie for browser sessions
     await setCsrfCookie(c)
+    await recordLogin(db, userId)
 
     // Redirect based on role
     const redirectUrl = '/admin/content'
@@ -1157,7 +1157,6 @@ authRoutes.post('/accept-invitation', async (c) => {
     // Generate JWT token for auto-login
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const authToken = await AuthManager.generateToken(invitedUser.id, invitedUser.email, invitedUser.role, c.env.JWT_SECRET, tokenTtl)
-    await recordLogin(db, invitedUser.id)
 
     // Set HTTP-only cookie
     setCookie(c, 'auth_token', authToken, {
@@ -1169,6 +1168,7 @@ authRoutes.post('/accept-invitation', async (c) => {
 
     // Set CSRF cookie for browser sessions
     await setCsrfCookie(c)
+    await recordLogin(db, invitedUser.id)
 
     // Log the activity (TODO: implement activity logging)
     // Activity logging is deferred until utils/log-activity is implemented

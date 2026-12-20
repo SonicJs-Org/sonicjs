@@ -28,23 +28,32 @@ test.describe('Last login @auth', () => {
 
     const row = page.locator('tbody tr', { hasText: email })
     const showUser = () => page.goto(`/admin/users?search=${encodeURIComponent(email)}`)
-    await showUser()
-    const userId = (await row.getAttribute('onclick'))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
-    expect(userId).toBeTruthy()
-
-    try {
-      await expect(row).toContainText('Never')
-
+    const rowUserId = async () =>
+      (await row.getAttribute('onclick', { timeout: 5000 }).catch(() => null))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
+    const signInAs = async (pass: string, landing: RegExp) => {
       const visitor = await browser.newContext()
       try {
         const loginPage = await visitor.newPage()
         await loginPage.goto('/auth/login')
-        // Where the user lands depends on their role; only the sign-in matters here.
-        await submitLoginForm(loginPage, email, password, /\/admin|[?&]error=/)
+        await submitLoginForm(loginPage, email, pass, landing)
       } finally {
         await visitor.close()
       }
+    }
 
+    let userId: string | undefined
+    try {
+      await showUser()
+      userId = await rowUserId()
+      expect(userId).toBeTruthy()
+      await expect(row).toContainText('Never')
+
+      await signInAs(`${password}-wrong`, /[?&]error=|\/auth\/login/)
+      await showUser()
+      await expect(row).toContainText('Never')
+
+      // Where the user lands depends on their role; only the sign-in matters here.
+      await signInAs(password, /\/admin|[?&]error=/)
       await showUser()
       await expect(row).toBeVisible()
       await expect(row).not.toContainText('Never')
@@ -52,8 +61,14 @@ test.describe('Last login @auth', () => {
       await page.goto(`/admin/users/${userId}/edit`)
       await expect(page.locator('dt', { hasText: 'Last Login' })).toBeVisible()
     } finally {
-      const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
-      expect.soft(removed.status()).toBe(200)
+      if (!userId) {
+        await showUser().catch(() => {})
+        userId = await rowUserId()
+      }
+      if (userId) {
+        const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
+        expect.soft(removed.status()).toBe(200)
+      }
     }
   })
 })

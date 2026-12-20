@@ -16,6 +16,7 @@ import { AuthManager } from '../../../middleware'
 import { getEmailService, hasEmailService } from '../../../services/email/email-service-singleton'
 import { getJwtExpirySecondsFromDb } from '../../../middleware/auth'
 import { hasVerifiedSecondFactor } from '../../../auth/second-factor-guard'
+import { recordLogin } from '../../../auth/last-login'
 import { SettingsService } from '../../../services/settings'
 import { PluginService } from '../../../services/plugin-service'
 import { getCustomData } from '../user-profiles'
@@ -306,6 +307,7 @@ function buildOtpApi(): Hono {
       // Generate JWT token
       const tokenTtl = await getJwtExpirySecondsFromDb(db, c.env as any)
       const token = await AuthManager.generateToken(user.id, user.email, user.role, (c.env as any).JWT_SECRET, tokenTtl)
+      await recordLogin(db, user.id)
 
       // Set HTTP-only cookie
       setCookie(c, 'auth_token', token, {

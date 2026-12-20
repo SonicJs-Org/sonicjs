@@ -45,10 +45,10 @@ async function sendViaEmailPlugin(
   console.log(`[email-dev] To:${to} | Subject:${subject}`)
 }
 
-import { betterAuth } from 'better-auth'
+import { betterAuth, type BetterAuthPlugin } from 'better-auth'
 import { withCloudflare } from 'better-auth-cloudflare'
 import { hashPassword as baHashPassword, verifyPassword as baVerifyPassword } from 'better-auth/crypto'
-import { APIError } from 'better-auth/api'
+import { APIError, createAuthMiddleware } from 'better-auth/api'
 import { magicLink } from 'better-auth/plugins/magic-link'
 import { emailOTP } from 'better-auth/plugins/email-otp'
 import { organization } from 'better-auth/plugins/organization'
@@ -58,6 +58,7 @@ import { authUser, authSession, authAccount, authVerification, authTwoFactor, au
 import { isRegistrationEnabled, isFirstUserRegistration } from '../services/auth-validation'
 import { getTwoFactorPolicy } from './two-factor-settings'
 import { createSecondaryStorage } from './secondary-storage'
+import { recordLogin } from './last-login'
 import type { Bindings } from '../app'
 
 /**
@@ -80,6 +81,28 @@ async function verifyLegacyPbkdf2(password: string, stored: string): Promise<boo
   let diff = 0
   for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i)
   return diff === 0
+}
+
+/**
+ * Records sign-ins made through Better Auth. Must come after `twoFactor` in the plugin list: that
+ * hook clears `newSession` while a code is still owed, so a password alone isn't a login.
+ */
+function lastLoginPlugin(db: Bindings['DB']) {
+  return {
+    id: 'sonicjs-last-login',
+    hooks: {
+      after: [
+        {
+          // Session refreshes and profile updates also set `newSession`, but for a caller already signed in.
+          matcher: (ctx) => !!ctx.context?.newSession && !ctx.context.session,
+          handler: createAuthMiddleware(async (ctx) => {
+            const userId = ctx.context.newSession?.user.id
+            if (userId) await recordLogin(db, userId)
+          }),
+        },
+      ],
+    },
+  } satisfies BetterAuthPlugin
 }
 
 /**
@@ -367,6 +390,8 @@ export function getDefaultAuthOptions(env: Bindings, requestBaseURL?: string) {
           }),
 
           tenantOrganization,
+
+          lastLoginPlugin(env.DB),
         ],
       }
     ),

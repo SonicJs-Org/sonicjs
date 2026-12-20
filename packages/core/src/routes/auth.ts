@@ -5,6 +5,7 @@ import { getCookie, setCookie } from 'hono/cookie'
 import { html } from 'hono/html'
 import { AuthManager, requireAuth, generateCsrfToken, rateLimit } from '../middleware'
 import { getJwtExpirySecondsFromDb, getJwtRefreshGraceSecondsFromDb } from '../middleware/auth'
+import { recordLogin } from '../auth/last-login'
 import { renderLoginPage, LoginPageData } from '../templates/pages/auth-login.template'
 import { renderRegisterPage, RegisterPageData } from '../templates/pages/auth-register.template'
 import { getCacheService, CACHE_CONFIGS } from '../services'
@@ -247,6 +248,7 @@ authRoutes.post('/register',
 
       // Set CSRF cookie for browser sessions
       await setCsrfCookie(c)
+      await recordLogin(db, userId)
 
       return c.json({
         user: {
@@ -683,6 +685,7 @@ authRoutes.post('/register/form',
 
     // Set CSRF cookie for browser sessions
     await setCsrfCookie(c)
+    await recordLogin(db, userId)
 
     // Redirect based on role
     const redirectUrl = '/admin/content'
@@ -1165,6 +1168,7 @@ authRoutes.post('/accept-invitation', async (c) => {
 
     // Set CSRF cookie for browser sessions
     await setCsrfCookie(c)
+    await recordLogin(db, invitedUser.id)
 
     // Log the activity (TODO: implement activity logging)
     // Activity logging is deferred until utils/log-activity is implemented

@@ -96,10 +96,11 @@ describe('createSecondaryStorage', () => {
       }[op]!()
       await vi.advanceTimersByTimeAsync(999)
       expect(write).toHaveBeenCalledTimes(1)
-      await vi.runAllTimersAsync()
+      // The retry waits 1 to 1.5 seconds.
+      await vi.advanceTimersByTimeAsync(501)
+      expect(write).toHaveBeenCalledTimes(2)
       await done
 
-      expect(write).toHaveBeenCalledTimes(2)
       expect(data.get(LIST)).toBe(method === 'put' ? 'new' : undefined)
     })
 
@@ -195,6 +196,55 @@ describe('createSecondaryStorage', () => {
         await vi.runAllTimersAsync()
         await done
         expect(tokens(data.get(key)).sort()).toEqual(['b', 'c', 's0'])
+      })
+
+      it('removes a session it added itself, as a two-factor sign-in does', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['s0', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        await s.set(key, list(['s0', later], ['t', later]), 600)
+        await s.get(key)
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        const done = s.set(key, list(['s0', later]), 600)
+        await vi.runAllTimersAsync()
+        await done
+        expect(tokens(data.get(key))).toEqual(['s0'])
+      })
+
+      it('keeps a session it added when a stale read left it out of a later write', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['o', later], ['s', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        await s.set(key, list(['o', later], ['s', later], ['n', later]), 600)
+        data.set(key, list(['o', later], ['s', later])) // this read lags the write above
+        await s.get(key)
+        data.set(key, list(['o', later], ['s', later], ['n', later]))
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany())
+        // Two-factor enable: a new session, then the old one deleted.
+        const done = s.set(key, list(['o', later]), 600)
+        await vi.runAllTimersAsync()
+        await done
+        expect(tokens(data.get(key)).sort()).toEqual(['n', 'o'])
+      })
+
+      it('keeps a session another request added when two retried writes in one request merge it in', async () => {
+        const key = 'active-sessions-u1'
+        const { kv, data } = fakeKv()
+        data.set(key, list(['a', later], ['b', later], ['c', later]))
+        const s = createSecondaryStorage(kv)!
+        await s.get(key)
+        await s.get(key)
+        data.set(key, list(['a', later], ['b', later], ['c', later], ['e', later]))
+        vi.spyOn(kv, 'put').mockRejectedValueOnce(tooMany()).mockRejectedValueOnce(tooMany())
+        // Sign out other sessions: one list write per session, at once.
+        const done = Promise.all([s.set(key, list(['a', later], ['c', later]), 600), s.set(key, list(['a', later], ['b', later]), 600)])
+        await vi.runAllTimersAsync()
+        await done
+        expect(tokens(data.get(key)).sort()).toEqual(['a', 'e'])
       })
 
       it('does not put back a session another request removed while this one refreshed it', async () => {

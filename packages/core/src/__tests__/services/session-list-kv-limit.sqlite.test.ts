@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { createAuth } from '../../auth/config'
 import { createTestD1, type TestD1 } from '../utils/d1-sqlite'
+import { totpFromOtpauthUri } from '../utils/totp'
 import type { Bindings } from '../../app'
 
 const ORIGIN = 'https://sonic.test'
@@ -88,6 +89,24 @@ describe('session list under the KV write limit', { timeout: 60_000 }, () => {
 
     const sessions = (await (await call('GET', '/list-sessions', undefined, a.cookie)).json()) as unknown[]
     expect(sessions).toHaveLength(3)
+  })
+
+  it('leaves no session in the list that a two-factor sign-in created and deleted', async () => {
+    const email = 'second-factor@sonic.test'
+    const signedUp = await call('POST', '/sign-up/email', { email, password: PASSWORD, name: 'T' })
+    await pause(1100)
+    const { totpURI } = await (await call('POST', '/two-factor/enable', { password: PASSWORD }, signedUp.cookie)).json()
+    const confirmed = await call('POST', '/two-factor/verify-totp', { code: await totpFromOtpauthUri(totpURI) }, signedUp.cookie)
+    expect(confirmed.status).toBe(200)
+    await pause(1100)
+
+    // Better Auth adds a session to the list, then deletes it until the code is given.
+    const challenge = await call('POST', '/sign-in/email', { email, password: PASSWORD })
+    expect(await challenge.json()).toMatchObject({ twoFactorRedirect: true })
+    const userId = (db.raw.prepare('SELECT id FROM auth_user WHERE email = ?').get(email) as { id: string }).id
+    const list = JSON.parse(kv.get(`active-sessions-${userId}`) ?? '[]') as { token: string }[]
+    expect(list.length).toBeGreaterThan(0)
+    expect(list.filter((s) => !kv.has(s.token))).toEqual([])
   })
 
   // Better Auth removes each other session from the list at once, so every removal but one gets a 429.

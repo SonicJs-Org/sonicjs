@@ -293,6 +293,8 @@ function setsCsrfCookie(headers: Headers): boolean {
   // Prefer getSetCookie(); the joined header is only the fallback for runtimes without it.
   const cookies: string[] | undefined = (headers as any).getSetCookie?.()
   if (cookies) return cookies.some((cookie) => /^\s*csrf_token=/.test(cookie))
+  // Cookie values cannot hold commas (RFC 6265), so ", csrf_token=" starts a cookie. Parsing quotes
+  // here would be riskier: a stray quote could hide a csrf_token clear, and a new token would undo it.
   return /(^|,\s*)csrf_token=/.test(headers.get('set-cookie') ?? '')
 }
 

@@ -207,6 +207,21 @@ describe('csrfProtection middleware', () => {
       expect(cookies.filter((cookie) => cookie.startsWith('csrf_token='))).toHaveLength(1)
     })
 
+    // Runs a request as a runtime without Headers.getSetCookie() would, then restores it exactly.
+    async function joinedSetCookie(app: Hono, path: string): Promise<string | null> {
+      const original = Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')
+      // @ts-expect-error simulating a runtime without it
+      delete Headers.prototype.getSetCookie
+      let joined: string | null
+      try {
+        joined = (await app.request(path, {}, { JWT_SECRET: TEST_SECRET })).headers.get('set-cookie')
+      } finally {
+        if (original) Object.defineProperty(Headers.prototype, 'getSetCookie', original)
+      }
+      expect(Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')).toEqual(original)
+      return joined
+    }
+
     it('should read the joined set-cookie header where getSetCookie is missing', async () => {
       const app = new Hono()
       app.use('*', csrfProtection())
@@ -216,17 +231,20 @@ describe('csrfProtection middleware', () => {
         headers.append('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/')
         return new Response(null, { status: 302, headers })
       })
-      const original = Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')
-      // @ts-expect-error simulating a runtime without it
-      delete Headers.prototype.getSetCookie
-      let joined: string | null
-      try {
-        joined = (await app.request('/auth/logout', {}, { JWT_SECRET: TEST_SECRET })).headers.get('set-cookie')
-      } finally {
-        if (original) Object.defineProperty(Headers.prototype, 'getSetCookie', original)
-      }
-      expect(Object.getOwnPropertyDescriptor(Headers.prototype, 'getSetCookie')).toEqual(original)
-      expect(joined!.match(/csrf_token=/g)).toHaveLength(1)
+      expect((await joinedSetCookie(app, '/auth/logout'))!.match(/csrf_token=/g)).toHaveLength(1)
+    })
+
+    it('should leave a csrf_token clear alone after a stray quote where getSetCookie is missing', async () => {
+      const app = new Hono()
+      app.use('*', csrfProtection())
+      app.get('/auth/logout', () => {
+        const headers = new Headers({ Location: '/auth/login' })
+        headers.append('Set-Cookie', 'a=x"y; Path=/')
+        headers.append('Set-Cookie', 'csrf_token=; Max-Age=0; Path=/')
+        headers.append('Set-Cookie', 'b="z"; Path=/')
+        return new Response(null, { status: 302, headers })
+      })
+      expect((await joinedSetCookie(app, '/auth/logout'))!.match(/csrf_token=/g)).toHaveLength(1)
     })
 
     it('should allow HEAD requests through', async () => {

@@ -1151,8 +1151,10 @@ authRoutes.post('/accept-invitation', async (c) => {
       ),
       ...syncCredentialPassword(db, invitedUser.id as string, passwordHash),
     ])
-    // The invitation was withdrawn while the password was being hashed.
+    // While the password was being hashed, the form was sent twice or the invitation was withdrawn.
     if (!activated!.meta.changes) {
+      const current = await db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(invitedUser.id).first<{ is_active: number }>()
+      if (current?.is_active === 1) return c.redirect('/admin/content')
       return c.json({ error: 'Invalid or expired invitation' }, 400)
     }
 

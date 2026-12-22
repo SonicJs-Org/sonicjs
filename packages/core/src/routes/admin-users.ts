@@ -1535,8 +1535,12 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
     }
 
     // Delete the user record (since they haven't activated yet)
-    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ?`)
-    await deleteStmt.bind(userId).run()
+    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL`)
+    const deleted = await deleteStmt.bind(userId).run()
+    // Accepted or removed since it was read above.
+    if (!deleted.meta.changes) {
+      return c.json({ error: 'User not found or invitation not valid' }, 404)
+    }
 
     // Log the activity
     await logActivity(

@@ -129,7 +129,7 @@ export interface Variables {
     iat: number
   }
   session?: { id: string; userId: string; token: string; expiresAt: number; createdAt: number; updatedAt: number }
-  /** The request has a session, but its account is deactivated or could not be checked. */
+  /** The request's session belongs to a deactivated account, or could not be checked. */
   sessionRefused?: boolean
   /** The app's Better Auth options, for routes that build their own instance. */
   extendBetterAuth?: import('./auth/config').ExtendBetterAuth
@@ -549,16 +549,18 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // c.get('user') consumer keep working unchanged.
   app.use('*', async (c, next) => {
     c.set('extendBetterAuth', config.auth?.extendBetterAuth)
+    // Refused until shown otherwise, so a failed lookup or check refuses too.
+    c.set('sessionRefused', true)
     try {
       const reqUrl = new URL(c.req.url)
       const requestBaseURL = `${reqUrl.protocol}//${reqUrl.host}`
       const auth = createAuth(c.env, config.auth?.extendBetterAuth, requestBaseURL)
       const session = await auth.api.getSession({ headers: c.req.raw.headers })
-      // Refused until the check says otherwise, so a failed check refuses too.
-      if (session?.user) c.set('sessionRefused', true)
-      if (session?.user && !(await isActiveAccount(c.env.DB, session.user.id))) {
+      if (!session?.user) {
+        c.set('sessionRefused', false)
+      } else if (!(await isActiveAccount(c.env.DB, session.user.id))) {
         await (await auth.$context).internalAdapter.deleteUserSessions(session.user.id)
-      } else if (session?.user) {
+      } else {
         c.set('sessionRefused', false)
         const u = session.user as { id: string; email: string; role?: string; isSuperAdmin?: boolean }
         const s = session.session as {

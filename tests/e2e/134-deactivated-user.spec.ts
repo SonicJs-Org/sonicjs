@@ -27,7 +27,8 @@ test.describe('Deactivated users @auth', () => {
 
     const row = page.locator('tbody tr', { hasText: email })
     const findUserId = async () => {
-      await page.goto(`/admin/users?search=${encodeURIComponent(email)}`)
+      // Not the whole email: D1 refuses a LIKE pattern over 50 bytes.
+      await page.goto(`/admin/users?search=${resourceId.slice(-12)}`)
       return (await row.getAttribute('onclick'))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
     }
     const visitor = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })

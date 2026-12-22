@@ -150,6 +150,43 @@ describe('ending access from the Users screen', () => {
     expect(res.status).toBe(400)
     expect(res.headers.get('set-cookie') ?? '').not.toContain('auth_token=')
     expect(db.raw.prepare(`SELECT is_active FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ is_active: 0 })
+    expect(db.raw.prepare(`SELECT COUNT(*) AS n FROM auth_account WHERE user_id = 'invitee'`).get()).toEqual({ n: 0 })
+  })
+
+  it('a late invitation form does not replace the password an administrator set', async () => {
+    invite()
+    const { batch } = db
+    const form = { email: 'invitee@sonic.test', role: 'role-admin', is_active: '1', new_password: 'set-by-the-admin', confirm_password: 'set-by-the-admin' }
+    db.batch = (async (statements: never) => {
+      db.batch = batch
+      await send('PUT', '/admin/users/invitee', { cookie: admin, form })
+      return batch.call(db, statements)
+    }) as never
+    await acceptInvitation()
+    const status = async (password: string) =>
+      (await send('POST', '/auth/sign-in/email', { json: { email: 'invitee@sonic.test', password } })).status
+    expect(await status('set-by-the-admin')).toBe(200)
+    expect(await status(PASSWORD)).toBe(401)
+  })
+
+  it('sending the invitation form twice lands on the admin page both times', async () => {
+    invite()
+    const both = await Promise.all([acceptInvitation(), acceptInvitation()])
+    expect(both.map((res) => res.headers.get('location'))).toEqual(['/admin/content', '/admin/content'])
+    expect(both.filter((res) => (res.headers.get('set-cookie') ?? '').includes('auth_token='))).toHaveLength(1)
+  })
+
+  it('cancelling an invitation does not delete the account once it was accepted', async () => {
+    invite()
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (sql.startsWith('DELETE FROM auth_user')) {
+        db.raw.prepare(`UPDATE auth_user SET is_active = 1, invitation_token = NULL WHERE id = 'invitee'`).run()
+      }
+      return prepare.call(db, sql)
+    }) as never
+    expect((await send('DELETE', '/admin/cancel-invitation/invitee', { cookie: admin })).status).toBe(404)
+    expect(db.raw.prepare(`SELECT is_active FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ is_active: 1 })
   })
 
   it('an invitation withdrawn while it is being resent stays withdrawn', async () => {
@@ -272,6 +309,18 @@ describe('a deactivated account', () => {
       deactivateInDb()
       expect(await session(open)).toBeNull()
       expect((await rename(open)).status).toBe(401)
+    })
+
+    it('refuse a session whose lookup fails while it is being refreshed', async () => {
+      const open = cookies(await signIn(USER))
+      const token = decodeURIComponent(open.split('=')[1]!).split('.')[0]!
+      const stored = JSON.parse(await env.CACHE_KV.get(token))
+      stored.session.expiresAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000) // two days old, so due for a refresh
+      await env.CACHE_KV.put(token, JSON.stringify(stored))
+      env.CACHE_KV.put = env.CACHE_KV.delete = async () => { throw new Error('KV down') }
+      deactivateInDb()
+      const res = await send('GET', '/auth/get-session?disableRefresh=true', { cookie: open })
+      expect(await res.json().catch(() => null)).toBeNull()
     })
 
     it('refuse a session while the account cannot be checked, and accept it afterwards', async () => {

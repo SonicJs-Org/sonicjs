@@ -371,7 +371,11 @@ export async function ensureTwoFactorRequiredColumn(db: D1Database): Promise<voi
   }
 }
 
-/** Adds `auth_user.access_valid_after` (migration 0010) where the migration has not run yet. */
+/**
+ * Adds `auth_user.access_valid_after`: when the account was last switched on, in ms. NULL means no limit.
+ *
+ * Has no migration file on purpose: whichever of the two ran second would fail on a duplicate column.
+ */
 export async function ensureAccessValidAfterColumn(db: D1Database): Promise<void> {
   try {
     const info = await db.prepare(`PRAGMA table_xinfo('auth_user')`).all<{ name: string }>()

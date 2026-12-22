@@ -19,7 +19,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { bootstrapDocumentTypes } from '../services/document-types-seed'
 import { isDemoModeActive } from '../services/demo-mode'
-import { isActiveAccount } from '../auth/account-status'
+import { isActiveAccount, nextAccessValidAfter, untilAccessValid } from '../auth/account-status'
 import { ensureAccessValidAfterColumn } from '../services/migrations'
 
 const JWT_SECRET_FALLBACK = 'your-super-secret-jwt-key-change-in-production'
@@ -1135,6 +1135,7 @@ authRoutes.post('/accept-invitation', async (c) => {
 
     // Activate user account (and sync credential row Better Auth signs in with)
     await ensureAccessValidAfterColumn(db)
+    const validAfter = nextAccessValidAfter()
     const [activated] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET
@@ -1148,7 +1149,7 @@ authRoutes.post('/accept-invitation', async (c) => {
         WHERE id = ? AND is_active = 0 AND invitation_token = ?
       `).bind(
         passwordHash,
-        Date.now(),
+        validAfter,
         Date.now(),
         Date.now(),
         invitedUser.id,
@@ -1168,6 +1169,7 @@ authRoutes.post('/accept-invitation', async (c) => {
     }
 
     // Generate JWT token for auto-login
+    await untilAccessValid(validAfter)
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const authToken = await AuthManager.generateToken(invitedUser.id, account.email, account.role, c.env.JWT_SECRET, tokenTtl)
 
@@ -1239,15 +1241,21 @@ authRoutes.post('/request-password-reset',
         password_reset_token = ?,
         password_reset_expires = ?,
         updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND is_active = 1
     `)
 
-    await updateStmt.bind(
+    const stored = await updateStmt.bind(
       resetToken,
       resetExpires,
       Date.now(),
       user.id
     ).run()
+    if (stored?.meta?.changes === 0) {
+      return c.json({
+        success: true,
+        message: 'If an account with this email exists, a password reset link has been sent.'
+      })
+    }
 
     // Fire auth:password-reset:requested so plugins can audit or send custom emails.
     // The resetToken is included in the payload for plugins that implement their own
@@ -1505,21 +1513,24 @@ authRoutes.post('/reset-password', async (c) => {
     }
 
     // Update user password and clear reset token (and sync credential row)
-    await db.batch([
+    const [reset] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET
           password_hash = ?,
           password_reset_token = NULL,
           password_reset_expires = NULL,
           updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND is_active = 1 AND password_reset_token = ?
       `).bind(
         newPasswordHash,
         Date.now(),
-        user.id
+        user.id,
+        token
       ),
       ...syncCredentialPassword(db, user.id as string, newPasswordHash),
     ])
+    // Deactivated, or the link was used, while the password was being hashed.
+    if (reset?.meta?.changes === 0) return c.json({ error: 'Invalid or expired reset token' }, 400)
 
     // Fire auth:password-reset:completed for audit/notification plugins.
     dispatchHookEvent(

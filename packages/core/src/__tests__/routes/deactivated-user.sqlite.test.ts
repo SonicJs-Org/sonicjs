@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createSonicJSApp } from '../../app'
 import { AuthManager } from '../../middleware/auth'
+import { API_KEY_QUERYABLE, ApiKeyService } from '../../plugins/core-plugins/api-keys-plugin/services/api-key-service'
 import { RbacService } from '../../services/rbac'
 import { createTestD1, type TestD1 } from '../utils/d1-sqlite'
 
@@ -307,6 +308,92 @@ describe('ending access from the Users screen', () => {
     expect((await verified(fresh))?.email).toBe(USER)
   })
 
+  it('a token issued in the same second as the reactivation, but before it, is refused', async () => {
+    const start = Math.floor(Date.now() / 1000) * 1000 + 1000
+    await new Promise((resolve) => setTimeout(resolve, start - Date.now()))
+    const old = await AuthManager.generateToken(idOf(USER), USER, 'admin', env.JWT_SECRET, 3600)
+    db.raw.prepare('UPDATE auth_user SET is_active = 0 WHERE email = ?').run(USER)
+    await setActive(true)
+    expect(await canReadUsers({ bearer: old })).toBe(false)
+    expect(await canReadUsers({ bearer: await bearerFor(USER) })).toBe(true)
+  })
+
+  it('an API key from before the deactivation stays refused, a new one works', async () => {
+    await db.applyScalarSchema('api_key', API_KEY_QUERYABLE)
+    const service = new ApiKeyService(db as never, 'default')
+    await service.create({ userId: idOf(ADMIN), name: 'other' })
+    const { key: old } = await service.create({ userId: idOf(USER), name: 'old' })
+    expect((await service.resolve(old))?.email).toBe(USER)
+    await setActive(false)
+    expect(await service.resolve(old)).toBeNull()
+    await setActive(true)
+    expect(await service.resolve(old)).toBeNull()
+    expect((await service.resolve((await service.create({ userId: idOf(USER), name: 'new' })).key))?.email).toBe(USER)
+  })
+
+  describe('a password reset link', () => {
+    const NEW = 'another-horse-battery'
+    const link = () =>
+      (db.raw.prepare('SELECT password_reset_token AS t FROM auth_user WHERE email = ?').get(USER) as { t: string | null }).t
+    const request = () => send('POST', '/auth/request-password-reset', { form: { email: USER } })
+    const use = (token: string) => send('POST', '/auth/reset-password', { form: { token, password: NEW, confirm_password: NEW } })
+    const canSignInWith = async (password: string) =>
+      (await send('POST', '/auth/sign-in/email', { json: { email: USER, password } })).status === 200
+
+    it.each(ways.slice(0, 3))('from before a deactivation by %s does not work after reactivation', async (_name, end) => {
+      await request()
+      const token = link()!
+      expect(token).toBeTruthy()
+      await end()
+      await setActive(true)
+      expect((await use(token)).status).toBe(400)
+      expect(await canSignInWith(PASSWORD)).toBe(true)
+    })
+
+    it('still works while the account stays active, once', async () => {
+      await request()
+      const token = link()!
+      await setActive(true)
+      expect((await use(token)).status).toBe(302)
+      expect(await canSignInWith(NEW)).toBe(true)
+      expect((await use(token)).status).toBe(400)
+    })
+
+    it('is not created for a user deactivated while it is being requested', async () => {
+      const { prepare } = db
+      db.prepare = ((sql: string) => {
+        if (sql.includes('password_reset_token = ?')) deactivateInDb()
+        return prepare.call(db, sql)
+      }) as never
+      const res = await request()
+      expect(res.status).toBe(200)
+      expect(await res.text()).not.toContain('reset_link')
+      expect(link()).toBeNull()
+    })
+
+    it('does not set a password when the user is deactivated while it is being used', async () => {
+      await request()
+      const { batch } = db
+      db.batch = (async (statements: never) => {
+        db.batch = batch
+        deactivateInDb()
+        return batch.call(db, statements)
+      }) as never
+      expect((await use(link()!)).status).toBe(400)
+      await setActive(true)
+      expect(await canSignInWith(NEW)).toBe(false)
+      expect(await canSignInWith(PASSWORD)).toBe(true)
+    })
+  })
+
+  it('a toggle request that does not say on or off changes nothing', async () => {
+    await setActive(false)
+    for (const body of [{ form: { active: 'false' } }, {}, { json: {} }, { json: { active: 'true' } }, { json: null }]) {
+      expect((await send('POST', `/admin/users/${idOf(USER)}/toggle`, { cookie: admin, ...body })).status).toBe(400)
+    }
+    expect((await signIn(USER)).status).toBe(403)
+  })
+
   it('activating an account that is already active signs nobody out', async () => {
     const open = cookies(await signIn(USER))
     const token = await aMinuteAgo(() => bearerFor(USER))
@@ -316,8 +403,9 @@ describe('ending access from the Users screen', () => {
     expect(await canReadUsers({ bearer: token })).toBe(true)
   })
 
-  it('works before migration 0010 has run, and reactivating adds the column', async () => {
-    db.raw.exec('ALTER TABLE auth_user DROP COLUMN access_valid_after')
+  it('works in a database without the new column, and reactivating adds it', async () => {
+    const columns = () => db.raw.prepare(`PRAGMA table_info('auth_user')`).all().map((r: any) => r.name)
+    expect(columns()).not.toContain('access_valid_after')
     const old = cookies(await signIn(USER))
     expect(await canReadUsers({ cookie: old })).toBe(true)
     await setActive(false)

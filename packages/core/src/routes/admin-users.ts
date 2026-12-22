@@ -14,7 +14,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
 import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
-import { endUserSessions } from '../auth/account-status'
+import { endUserSessions, nextAccessValidAfter, untilAccessValid } from '../auth/account-status'
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -1175,19 +1175,23 @@ userRoutes.put('/users/:id', async (c) => {
         phone = ?, role = ?, is_active = COALESCE(?, is_active), email_verified = ?,
         updated_at = ?,
         access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
+        password_reset_token = CASE WHEN ? = 0 THEN NULL ELSE password_reset_token END,
         invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE invitation_token END
       WHERE id = ?
     `)
     const newActive = setsActive ? (isActive ? 1 : 0) : null
+    const validAfter = nextAccessValidAfter()
 
     await updateStmt.bind(
       firstName, lastName, email,
       phone, role, newActive, emailVerified ? 1 : 0,
       Date.now(),
-      newActive, Date.now(),
+      newActive, validAfter,
+      newActive,
       newActive, // only a pending invitee who stays inactive keeps their invitation
       userId
     ).run()
+    if (newActive === 1) await untilAccessValid(validAfter)
     if (newActive === 0) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Update password if provided (and the credential row Better Auth signs in with)
@@ -1250,8 +1254,11 @@ userRoutes.post('/users/:id/toggle', async (c) => {
   const userId = c.req.param('id')
 
   try {
-    const body = await c.req.json().catch(() => ({ active: true }))
-    const active = body.active === true
+    const body = await c.req.json().catch(() => null)
+    const active = body?.active
+    if (typeof active !== 'boolean') {
+      return c.json({ error: '"active" must be true or false' }, 400)
+    }
 
     // Prevent self-deactivation
     if (userId === user!.userId && !active) {
@@ -1274,11 +1281,15 @@ userRoutes.post('/users/:id/toggle', async (c) => {
       UPDATE auth_user SET
         is_active = ?,
         access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
+        password_reset_token = CASE WHEN ? = 0 THEN NULL ELSE password_reset_token END,
         invitation_token = NULL, updated_at = ?
       WHERE id = ?
     `)
-    await toggleStmt.bind(active ? 1 : 0, active ? 1 : 0, Date.now(), Date.now(), userId).run()
-    if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
+    const flag = active ? 1 : 0
+    const validAfter = nextAccessValidAfter()
+    await toggleStmt.bind(flag, flag, validAfter, flag, Date.now(), userId).run()
+    if (active) await untilAccessValid(validAfter)
+    else await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Log the activity
     await logActivity(
@@ -1350,7 +1361,7 @@ userRoutes.delete('/users/:id', async (c) => {
     } else {
       // Soft delete - deactivate by setting is_active = 0
       const deleteStmt = db.prepare(`
-        UPDATE auth_user SET is_active = 0, invitation_token = NULL, updated_at = ? WHERE id = ?
+        UPDATE auth_user SET is_active = 0, invitation_token = NULL, password_reset_token = NULL, updated_at = ? WHERE id = ?
       `)
       await deleteStmt.bind(Date.now(), userId).run()
       await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))

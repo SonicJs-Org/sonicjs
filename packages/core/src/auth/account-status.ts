@@ -10,7 +10,7 @@ async function readAccount(db: D1Database, userId: string): Promise<Account | nu
   try {
     return await db.prepare('SELECT is_active, access_valid_after FROM auth_user WHERE id = ?').bind(userId).first<Account>()
   } catch (error) {
-    // Upgraded, but migration 0010 has not run yet: nobody can have been reactivated since.
+    // Upgraded, but the column isn't there yet: nobody can have been reactivated since.
     if (!String(error).includes('no such column')) throw error
     return db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(userId).first<Account>()
   }
@@ -26,12 +26,23 @@ export async function isActiveAccount(db: D1Database, userId: string, issuedAt?:
     const account = await retryTransientD1(() => readAccount(db, userId), 3)
     if (account?.is_active !== 1) return false
     if (issuedAt === undefined || !account.access_valid_after) return true
-    // JWTs and D1 sessions only store whole seconds: count those from the end of their second.
-    const issued = issuedAt % 1000 === 0 ? issuedAt + 999 : issuedAt
-    return issued >= account.access_valid_after
+    return issuedAt >= account.access_valid_after
   } catch (error) {
     console.error('[account-status] could not read the account', error)
     throw error
+  }
+}
+
+/**
+ * The `access_valid_after` for an account being switched on now: the next whole second, because JWTs,
+ * API keys and D1 sessions only store whole seconds. Wait for it with {@link untilAccessValid}.
+ */
+export const nextAccessValidAfter = () => (Math.floor(Date.now() / 1000) + 1) * 1000
+
+/** Holds the response, for a second at most, so that whoever signs in after it is accepted. */
+export async function untilAccessValid(validAfter: number): Promise<void> {
+  for (let left = validAfter - Date.now(); left > 0; left = validAfter - Date.now()) {
+    await new Promise((resolve) => setTimeout(resolve, left))
   }
 }
 

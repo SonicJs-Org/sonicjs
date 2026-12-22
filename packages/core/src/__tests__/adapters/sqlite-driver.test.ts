@@ -91,6 +91,7 @@ describe('D1Database interface — batch atomicity', () => {
     const results = await driver.batch([s1, s2])
     expect(results).toHaveLength(2)
     expect(results.every(r => r.success)).toBe(true)
+    expect(results.map(r => r.meta.changes)).toEqual([1, 1])
     const { results: rows } = await driver.prepare('SELECT v FROM t ORDER BY v').all<{ v: string }>()
     expect(rows.map(r => r.v)).toEqual(['x', 'y'])
   })

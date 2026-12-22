@@ -2,10 +2,9 @@ import { test, expect } from './fixtures'
 import { getCsrfTokenFromPage, loginAsAdmin, TEST_ORIGIN } from './utils/test-helpers'
 
 test.describe('Deactivated users @auth', () => {
-  test('deactivating a user ends their session and refuses a new sign-in', async ({ page, playwright }) => {
-    const unique = `${Date.now()}${Math.floor(Math.random() * 1e4)}`
-    const email = `deactivated-${unique}@example.com`
-    const password = `Deactivated${unique}!`
+  test('deactivating a user ends their session and refuses a new sign-in', async ({ page, playwright, resourceId }) => {
+    const email = `deactivated-${resourceId}@example.com`
+    const password = 'Deactivated-Pass-1!'
 
     await loginAsAdmin(page, '/admin/users')
     const headers = { 'X-CSRF-Token': await getCsrfTokenFromPage(page) }
@@ -27,32 +26,40 @@ test.describe('Deactivated users @auth', () => {
     expect(await created.text()).not.toContain('bg-error/10')
 
     const row = page.locator('tbody tr', { hasText: email })
-    await page.goto(`/admin/users?search=${encodeURIComponent(email)}`)
-    const userId = (await row.getAttribute('onclick'))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
-    expect(userId).toBeTruthy()
-
+    const findUserId = async () => {
+      await page.goto(`/admin/users?search=${encodeURIComponent(email)}`)
+      return (await row.getAttribute('onclick'))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
+    }
     const visitor = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })
-    const signIn = () => visitor.post('/auth/sign-in/email', { data: { email, password } })
-    const me = async () => (await visitor.get('/auth/me')).status()
+    let userId: string | undefined
 
     try {
+      userId = await findUserId()
+      expect(userId).toBeTruthy()
+      const signIn = () => visitor.post('/auth/sign-in/email', { data: { email, password } })
+      const me = async () => (await visitor.get('/auth/me')).status()
+      const setActive = (active: boolean) => page.request.post(`/admin/users/${userId}/toggle`, { headers, data: { active } })
+
       const signedIn = await signIn()
       expect(signedIn.status(), await signedIn.text()).toBe(200)
       expect(await me()).toBe(200)
 
-      const toggled = await page.request.post(`/admin/users/${userId}/toggle`, { headers, data: { active: false } })
+      const toggled = await setActive(false)
       expect(toggled.status(), await toggled.text()).toBe(200)
-
       expect(await me()).toBe(401)
       expect((await signIn()).status()).toBe(403)
 
-      const restored = await page.request.post(`/admin/users/${userId}/toggle`, { headers, data: { active: true } })
-      expect(restored.status()).toBe(200)
+      expect((await setActive(true)).status()).toBe(200)
+      expect(await me()).toBe(401)
       expect((await signIn()).status()).toBe(200)
+      expect(await me()).toBe(200)
     } finally {
       await visitor.dispose()
-      const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
-      expect.soft(removed.status()).toBe(200)
+      userId ??= await findUserId().catch(() => undefined)
+      if (userId) {
+        const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
+        expect.soft(removed.status()).toBe(200)
+      }
     }
   })
 })

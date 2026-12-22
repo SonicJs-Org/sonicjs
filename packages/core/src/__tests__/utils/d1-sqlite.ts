@@ -91,8 +91,8 @@ class TestStatement {
   }
 
   // Used by batch() to execute a write statement inside the shared transaction.
-  execInBatch(): void {
-    this.sqlite.prepare(this.sql).run(...(this.binds as never[]))
+  execInBatch(): number {
+    return this.sqlite.prepare(this.sql).run(...(this.binds as never[])).changes
   }
 }
 
@@ -134,11 +134,8 @@ export function createTestD1(): TestD1 {
     },
     async batch(statements: TestStatement[]) {
       // D1 batches are atomic + sequential under a single writer. Mirror with a transaction.
-      const tx = sqlite.transaction((stmts: TestStatement[]) => {
-        for (const s of stmts) s.execInBatch()
-      })
-      tx(statements)
-      return statements.map(() => ({ success: true, results: [] }))
+      const tx = sqlite.transaction((stmts: TestStatement[]) => stmts.map((s) => s.execInBatch()))
+      return tx(statements).map((changes) => ({ success: true, results: [], meta: { changes } }))
     },
     raw: sqlite,
     close() {

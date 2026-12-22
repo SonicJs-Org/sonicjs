@@ -221,7 +221,7 @@ export function getDefaultAuthOptions(env: Bindings, requestBaseURL?: string) {
             create: {
               before: async (session: { userId: string }) => {
                 if (!(await isActiveAccount(env.DB, session.userId))) {
-                  throw new APIError('FORBIDDEN', { message: 'Account is deactivated' })
+                  throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
                 }
               },
             },

@@ -1181,6 +1181,7 @@ userRoutes.put('/users/:id', async (c) => {
       isActive ? 1 : 0, // only a pending invitee who stays inactive keeps their invitation
       userId
     ).run()
+    if (!isActive) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Update password if provided (and the credential row Better Auth signs in with)
     if (newPassword) {
@@ -1192,8 +1193,6 @@ userRoutes.put('/users/:id', async (c) => {
         ...syncCredentialPassword(db, userId, passwordHash),
       ])
     }
-
-    if (!isActive) await endUserSessions(c.env, userId, new URL(c.req.url).origin)
 
     // Check if any profile field has data
     const hasProfileData = profileDisplayName
@@ -1263,7 +1262,7 @@ userRoutes.post('/users/:id/toggle', async (c) => {
       UPDATE auth_user SET is_active = ?, invitation_token = NULL, updated_at = ? WHERE id = ?
     `)
     await toggleStmt.bind(active ? 1 : 0, Date.now(), userId).run()
-    if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin)
+    if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Log the activity
     await logActivity(
@@ -1337,7 +1336,7 @@ userRoutes.delete('/users/:id', async (c) => {
         UPDATE auth_user SET is_active = 0, invitation_token = NULL, updated_at = ? WHERE id = ?
       `)
       await deleteStmt.bind(Date.now(), userId).run()
-      await endUserSessions(c.env, userId, new URL(c.req.url).origin)
+      await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
       // Log the activity
       await logActivity(
@@ -1477,15 +1476,20 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
         invitation_token = ?, 
         invited_at = ?, 
         updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND is_active = 0 AND invitation_token = ?
     `)
 
-    await updateStmt.bind(
+    const updated = await updateStmt.bind(
       newInvitationToken,
       Date.now(),
       Date.now(),
-      userId
+      userId,
+      invitedUser.invitation_token
     ).run()
+    // Removed, accepted or resent since it was read above.
+    if (!updated.meta.changes) {
+      return c.json({ error: 'User not found or invitation not valid' }, 404)
+    }
 
     // Log the activity
     await logActivity(

@@ -138,6 +138,65 @@ describe('ending access from the Users screen', () => {
     expect((await acceptInvitation()).headers.get('location')).toBe('/admin/content')
   })
 
+  it('an invitation withdrawn while it is being accepted does not activate the account', async () => {
+    invite()
+    const { batch } = db
+    db.batch = (async (statements: never) => {
+      db.batch = batch
+      expect((await send('DELETE', '/admin/users/invitee', { cookie: admin, json: {} })).status).toBe(200)
+      return batch.call(db, statements)
+    }) as never
+    const res = await acceptInvitation()
+    expect(res.status).toBe(400)
+    expect(res.headers.get('set-cookie') ?? '').not.toContain('auth_token=')
+    expect(db.raw.prepare(`SELECT is_active FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ is_active: 0 })
+  })
+
+  it('an invitation withdrawn while it is being resent stays withdrawn', async () => {
+    invite()
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (/UPDATE auth_user SET\s+invitation_token = \?/.test(sql)) {
+        db.raw.prepare(`UPDATE auth_user SET invitation_token = NULL WHERE id = 'invitee'`).run()
+      }
+      return prepare.call(db, sql)
+    }) as never
+    expect((await send('POST', '/admin/resend-invitation/invitee', { cookie: admin })).status).toBe(404)
+    expect(db.raw.prepare(`SELECT invitation_token FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ invitation_token: null })
+  })
+
+  it('an invitation can still be resent and accepted', async () => {
+    invite()
+    const res = await send('POST', '/admin/resend-invitation/invitee', { cookie: admin })
+    expect(res.status).toBe(200)
+    const token = new URL(((await res.json()) as { invitation_link: string }).invitation_link).searchParams.get('token')!
+    const accepted = await send('POST', '/auth/accept-invitation', { form: { token, password: PASSWORD, confirm_password: PASSWORD } })
+    expect(accepted.headers.get('location')).toBe('/admin/content')
+  })
+
+  it('ends sessions the app stores in D1 too, so reactivating does not bring one back', async () => {
+    app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, session: { ...o.session, storeSessionInDatabase: true } }) } } as never)
+    const old = cookies(await signIn(USER))
+    expect(await canReadUsers({ cookie: old })).toBe(true)
+    for (const active of [false, true]) {
+      expect((await send('POST', `/admin/users/${idOf(USER)}/toggle`, { cookie: admin, json: { active } })).status).toBe(200)
+    }
+    expect(await canReadUsers({ cookie: old })).toBe(false)
+    expect(await canReadUsers({ cookie: cookies(await signIn(USER)) })).toBe(true)
+  })
+
+  it('the edit form ends sessions even when saving the new password fails', async () => {
+    const old = cookies(await signIn(USER))
+    const { batch } = db
+    db.batch = (async () => { throw new Error('D1 down') }) as never
+    const form = { email: USER, role: 'role-admin', new_password: 'another-battery-staple', confirm_password: 'another-battery-staple' }
+    await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form })
+    db.batch = batch
+    expect(db.raw.prepare('SELECT is_active FROM auth_user WHERE email = ?').get(USER)).toEqual({ is_active: 0 })
+    db.raw.prepare('UPDATE auth_user SET is_active = 1 WHERE email = ?').run(USER)
+    expect(await canReadUsers({ cookie: old })).toBe(false)
+  })
+
   it('an admin cannot deactivate their own account from the edit form', async () => {
     const res = await send('PUT', `/admin/users/${idOf(ADMIN)}`, { cookie: admin, form: { email: ADMIN, role: 'role-admin' } })
     expect(await res.text()).toContain('You cannot deactivate your own account')
@@ -148,11 +207,14 @@ describe('ending access from the Users screen', () => {
 describe('a deactivated account', () => {
   it('cannot sign in and gets no cookie', async () => {
     deactivateInDb()
+    // Better Auth's social sign-in only shows its error page when the error has a code.
+    expect(await (await signIn(USER)).json()).toMatchObject({ code: 'ACCOUNT_DEACTIVATED' })
     for (const res of [
       await signIn(USER),
       await send('POST', '/auth/login', { json: { email: USER, password: PASSWORD } }),
       await send('POST', '/auth/login/form', { form: { email: USER, password: PASSWORD } }),
     ]) {
+      expect(res.status, await res.clone().text()).not.toBe(500)
       expect(cookies(res)).toBe('')
       expect(res.headers.get('set-cookie') ?? '').not.toContain('auth_token=')
     }
@@ -189,6 +251,45 @@ describe('a deactivated account', () => {
     expect(await checks()).toEqual([false, false, false])
     db.prepare = prepare
     expect(await checks()).toEqual([true, true, true])
+  })
+
+  describe("Better Auth's own endpoints, which read the session themselves", () => {
+    const failD1Check = () => {
+      const { prepare } = db
+      db.prepare = ((sql: string) => {
+        if (sql.startsWith('SELECT is_active FROM auth_user')) throw new Error('D1_ERROR: overloaded')
+        return prepare.call(db, sql)
+      }) as never
+      return () => void (db.prepare = prepare)
+    }
+    const session = async (cookie: string) => (await send('GET', '/auth/get-session', { cookie })).json().catch(() => null)
+    const rename = (cookie: string) => send('POST', '/auth/update-user', { cookie, json: { name: 'Changed' } })
+
+    it('refuse a deactivated user when their session cannot be deleted from KV', async () => {
+      const open = cookies(await signIn(USER))
+      expect(await session(open)).toMatchObject({ user: { email: USER } })
+      env.CACHE_KV.put = env.CACHE_KV.delete = async () => { throw new Error('KV down') }
+      deactivateInDb()
+      expect(await session(open)).toBeNull()
+      expect((await rename(open)).status).toBe(401)
+    })
+
+    it('refuse a session while the account cannot be checked, and accept it afterwards', async () => {
+      const open = cookies(await signIn(USER))
+      const restore = failD1Check()
+      expect(await session(open)).toBeNull()
+      expect((await rename(open)).status).toBe(401)
+      restore()
+      expect((await rename(open)).status).toBe(200)
+    })
+
+    it('still sign out while the account cannot be checked', async () => {
+      const open = cookies(await signIn(USER))
+      const restore = failD1Check()
+      expect((await send('POST', '/auth/sign-out', { cookie: open, json: {} })).status).toBe(200)
+      restore()
+      expect(await session(open)).toBeNull()
+    })
   })
 
   it('loses an open session at its next request, on Better Auth endpoints too', async () => {

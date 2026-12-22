@@ -129,8 +129,8 @@ class SqliteStatement {
   }
 
   // Used internally by batch() to execute within a shared transaction.
-  execInBatch(): void {
-    this.sqlite.prepare(this.sql).run(...this.binds)
+  execInBatch(): number {
+    return this.sqlite.prepare(this.sql).run(...this.binds).changes
   }
 }
 
@@ -167,14 +167,11 @@ function buildDriver(sqlite: Database.Database, path: string): SqliteDriver {
 
     async batch<T = unknown>(statements: SqliteStatement[]): Promise<Array<D1Result<T>>> {
       // D1 batches are atomic and sequential under a single writer.
-      const tx = sqlite.transaction((stmts: SqliteStatement[]) => {
-        for (const s of stmts) s.execInBatch()
-      })
-      tx(statements)
-      return statements.map(() => ({
+      const tx = sqlite.transaction((stmts: SqliteStatement[]) => stmts.map((s) => s.execInBatch()))
+      return tx(statements).map((changes) => ({
         results: [] as T[],
         success: true,
-        meta: { duration: 0, rows_read: 0, rows_written: 0, last_row_id: 0, changed_db: true, changes: 0 },
+        meta: { duration: 0, rows_read: 0, rows_written: changes, last_row_id: 0, changed_db: changes > 0, changes },
       }))
     },
 

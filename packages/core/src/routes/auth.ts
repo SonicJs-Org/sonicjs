@@ -1132,7 +1132,7 @@ authRoutes.post('/accept-invitation', async (c) => {
     const passwordHash = await AuthManager.hashPassword(password)
 
     // Activate user account (and sync credential row Better Auth signs in with)
-    await db.batch([
+    const [activated] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET
           password_hash = ?,
@@ -1141,15 +1141,20 @@ authRoutes.post('/accept-invitation', async (c) => {
           invitation_token = NULL,
           accepted_invitation_at = ?,
           updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND is_active = 0 AND invitation_token = ?
       `).bind(
         passwordHash,
         Date.now(),
         Date.now(),
-        invitedUser.id
+        invitedUser.id,
+        token
       ),
       ...syncCredentialPassword(db, invitedUser.id as string, passwordHash),
     ])
+    // The invitation was withdrawn while the password was being hashed.
+    if (!activated!.meta.changes) {
+      return c.json({ error: 'Invalid or expired invitation' }, 400)
+    }
 
     // Generate JWT token for auto-login
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)

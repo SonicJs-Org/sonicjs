@@ -139,6 +139,11 @@ function buildOtpApi(): Hono {
         ipAddress,
         userAgent
       )
+      if (!otpCode) {
+        return c.json({
+          error: 'Too many requests. Please try again in an hour.'
+        }, 429)
+      }
 
       // Send email via Email plugin
       try {
@@ -238,13 +243,7 @@ function buildOtpApi(): Hono {
       const verification = await otpService.verifyCode(normalizedEmail, code, settings)
 
       if (!verification.valid) {
-        // Increment attempts on failure
-        await otpService.incrementAttempts(normalizedEmail, code)
-
-        return c.json({
-          error: verification.error || 'Invalid code',
-          attemptsRemaining: verification.attemptsRemaining
-        }, 401)
+        return c.json({ error: verification.error || 'Invalid code' }, 401)
       }
 
       // Code is valid - get user

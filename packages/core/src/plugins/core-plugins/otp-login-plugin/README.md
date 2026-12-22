@@ -7,7 +7,7 @@ Passwordless authentication for SonicJS via email one-time codes (OTP). Users si
 - ✅ **Passwordless**: No passwords to remember or manage
 - ✅ **Secure**: Crypto-secure random code generation
 - ✅ **Rate Limited**: Prevents abuse (5 requests/hour default)
-- ✅ **Brute Force Protection**: Max 3 attempts per code
+- ✅ **Brute Force Protection**: Max 3 attempts per code; a wrong guess counts against every open code for that email
 - ✅ **Auto Expiry**: Codes expire after 10 minutes (configurable)
 - ✅ **Mobile Friendly**: Easy to copy/paste codes
 - ✅ **Email Integration**: Uses SonicJS email plugin

@@ -4,7 +4,7 @@ import { sanitizeInput } from '../utils/sanitize'
 import { renderProfilePage, renderAvatarImage, type UserProfile, type ProfilePageData } from '../templates/pages/admin-profile.template'
 import { renderAlert } from '../templates/components/alert.template'
 import { renderActivityLogsPage, type ActivityLogsPageData, type ActivityLog } from '../templates/pages/admin-activity-logs.template'
-import { renderUserEditPage, type UserEditPageData, type UserEditData, type UserProfileData } from '../templates/pages/admin-user-edit.template'
+import { renderUserEditPage, renderWasActive, type UserEditPageData, type UserEditData, type UserProfileData } from '../templates/pages/admin-user-edit.template'
 import { renderUserNewPage, type UserNewPageData } from '../templates/pages/admin-user-new.template'
 import { renderUsersListPage, type UsersListPageData, type User } from '../templates/pages/admin-users-list.template'
 import type { Bindings, Variables } from '../app'
@@ -13,7 +13,7 @@ import { TenantService, VALID_MEMBER_ROLES } from '../plugins/core-plugins/multi
 import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
-import { ensureTwoFactorRequiredColumn } from '../services/migrations'
+import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
 import { endUserSessions } from '../auth/account-status'
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -1079,6 +1079,9 @@ userRoutes.put('/users/:id', async (c) => {
     const validRoles = (await new RbacService(db).getRoles()).map((r) => r.id)
     const role = validRoles.includes(roleInput) ? roleInput : (validRoles[0] ?? 'admin')
     const isActive = formData.get('is_active') === '1'
+    // What the form showed when it was opened: an unchanged box must not undo a change made since.
+    const wasActive = formData.get('was_active')
+    const setsActive = wasActive === null || (wasActive === '1') !== isActive
     const emailVerified = formData.get('email_verified') === '1'
 
     // Optional password change
@@ -1165,23 +1168,27 @@ userRoutes.put('/users/:id', async (c) => {
     }
 
     // Update user (removed bio - now in profile)
+    await ensureAccessValidAfterColumn(db)
     const updateStmt = db.prepare(`
       UPDATE auth_user SET
         first_name = ?, last_name = ?, email = ?,
-        phone = ?, role = ?, is_active = ?, email_verified = ?,
+        phone = ?, role = ?, is_active = COALESCE(?, is_active), email_verified = ?,
         updated_at = ?,
+        access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
         invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE invitation_token END
       WHERE id = ?
     `)
+    const newActive = setsActive ? (isActive ? 1 : 0) : null
 
     await updateStmt.bind(
       firstName, lastName, email,
-      phone, role, isActive ? 1 : 0, emailVerified ? 1 : 0,
+      phone, role, newActive, emailVerified ? 1 : 0,
       Date.now(),
-      isActive ? 1 : 0, // only a pending invitee who stays inactive keeps their invitation
+      newActive, Date.now(),
+      newActive, // only a pending invitee who stays inactive keeps their invitation
       userId
     ).run()
-    if (!isActive) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
+    if (newActive === 0) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Update password if provided (and the credential row Better Auth signs in with)
     if (newPassword) {
@@ -1213,12 +1220,16 @@ userRoutes.put('/users/:id', async (c) => {
       c.req.header('user-agent')
     )
 
-    return c.html(renderAlert({
-      type: 'success',
-      message: 'User updated successfully!',
-      dismissible: true,
-      className: 'mb-4'
-    }))
+    const stored = setsActive
+      ? null
+      : await db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(userId).first<{ is_active: number }>()
+    const message = !stored || Boolean(stored.is_active) === isActive
+      ? 'User updated successfully!'
+      : `User updated. Their account was ${stored.is_active ? 'activated' : 'deactivated'} after you opened this page, and that was kept.`
+    return c.html(
+      renderAlert({ type: 'success', message, dismissible: true, className: 'mb-4' }) +
+        renderWasActive(isActive, true)
+    )
 
   } catch (error) {
     console.error('User update error:', error)
@@ -1258,10 +1269,15 @@ userRoutes.post('/users/:id/toggle', async (c) => {
     }
 
     // Toggle user status
+    await ensureAccessValidAfterColumn(db)
     const toggleStmt = db.prepare(`
-      UPDATE auth_user SET is_active = ?, invitation_token = NULL, updated_at = ? WHERE id = ?
+      UPDATE auth_user SET
+        is_active = ?,
+        access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
+        invitation_token = NULL, updated_at = ?
+      WHERE id = ?
     `)
-    await toggleStmt.bind(active ? 1 : 0, Date.now(), userId).run()
+    await toggleStmt.bind(active ? 1 : 0, active ? 1 : 0, Date.now(), Date.now(), userId).run()
     if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
     // Log the activity
@@ -1317,6 +1333,7 @@ userRoutes.delete('/users/:id', async (c) => {
         DELETE FROM auth_user WHERE id = ?
       `)
       await deleteStmt.bind(userId).run()
+      await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
       // Log the activity
       await logActivity(
@@ -1459,7 +1476,10 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
     const userStmt = db.prepare(`
       SELECT id, email, first_name, last_name, role, invitation_token
       FROM auth_user 
-      WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL
+      WHERE id = ? AND is_active = 0 AND (
+        invitation_token IS NOT NULL
+        OR (invited_at IS NOT NULL AND accepted_invitation_at IS NULL AND password_hash IS NULL)
+      )
     `)
     const invitedUser = await userStmt.bind(userId).first() as any
 
@@ -1476,7 +1496,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
         invitation_token = ?, 
         invited_at = ?, 
         updated_at = ?
-      WHERE id = ? AND is_active = 0 AND invitation_token = ?
+      WHERE id = ? AND is_active = 0 AND invitation_token IS ?
     `)
 
     const updated = await updateStmt.bind(
@@ -1525,7 +1545,7 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
   try {
     // Check if user exists and is invited but not active
     const userStmt = db.prepare(`
-      SELECT id, email FROM auth_user 
+      SELECT id, email, invitation_token FROM auth_user 
       WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL
     `)
     const invitedUser = await userStmt.bind(userId).first() as any
@@ -1535,9 +1555,9 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
     }
 
     // Delete the user record (since they haven't activated yet)
-    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL`)
-    const deleted = await deleteStmt.bind(userId).run()
-    // Accepted or removed since it was read above.
+    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ? AND is_active = 0 AND invitation_token = ?`)
+    const deleted = await deleteStmt.bind(userId, invitedUser.invitation_token).run()
+    // Accepted, resent or removed since it was read above.
     if (!deleted.meta.changes) {
       return c.json({ error: 'User not found or invitation not valid' }, 404)
     }

@@ -110,6 +110,7 @@ export class MigrationService {
     }
     await ensureTwoFactorLockoutColumns(this.db)
     await ensureTwoFactorRequiredColumn(this.db)
+    await ensureAccessValidAfterColumn(this.db)
   }
 
   /**
@@ -367,5 +368,18 @@ export async function ensureTwoFactorRequiredColumn(db: D1Database): Promise<voi
     console.log('[MigrationService] Self-healed auth_user.two_factor_required')
   } catch (error) {
     console.error('[MigrationService] auth_user 2FA column repair failed:', error)
+  }
+}
+
+/** Adds `auth_user.access_valid_after` (migration 0010) where the migration has not run yet. */
+export async function ensureAccessValidAfterColumn(db: D1Database): Promise<void> {
+  try {
+    const info = await db.prepare(`PRAGMA table_xinfo('auth_user')`).all<{ name: string }>()
+    const columns = (info.results ?? []).map((r) => r.name)
+    if (!columns.length || columns.includes('access_valid_after')) return
+    await db.prepare(`ALTER TABLE auth_user ADD COLUMN access_valid_after INTEGER`).run()
+    console.log('[MigrationService] Self-healed auth_user.access_valid_after')
+  } catch (error) {
+    console.error('[MigrationService] auth_user.access_valid_after repair failed:', error)
   }
 }

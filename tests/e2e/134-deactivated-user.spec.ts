@@ -1,8 +1,9 @@
 import { test, expect } from './fixtures'
+import { prepareLocalRequest } from './utils/local-client'
 import { getCsrfTokenFromPage, loginAsAdmin, TEST_ORIGIN } from './utils/test-helpers'
 
 test.describe('Deactivated users @auth', () => {
-  test('deactivating a user ends their session and refuses a new sign-in', async ({ page, playwright, resourceId }) => {
+  test('deactivating a user ends their session and refuses a new sign-in', async ({ page, playwright, resourceId }, testInfo) => {
     const email = `deactivated-${resourceId}@example.com`
     const password = 'Deactivated-Pass-1!'
 
@@ -31,7 +32,11 @@ test.describe('Deactivated users @auth', () => {
       await page.goto(`/admin/users?search=${resourceId.slice(-12)}`)
       return (await row.getAttribute('onclick'))?.match(/\/admin\/users\/([^/']+)\/edit/)?.[1]
     }
-    const visitor = await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } })
+    const visitor = prepareLocalRequest(
+      await playwright.request.newContext({ baseURL: TEST_ORIGIN, extraHTTPHeaders: { Origin: TEST_ORIGIN } }),
+      TEST_ORIGIN,
+      testInfo.file,
+    )
     let userId: string | undefined
 
     try {
@@ -56,11 +61,9 @@ test.describe('Deactivated users @auth', () => {
       expect(await me()).toBe(200)
     } finally {
       await visitor.dispose()
-      userId ??= await findUserId().catch(() => undefined)
-      if (userId) {
-        const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
-        expect.soft(removed.status()).toBe(200)
-      }
+      userId ??= await findUserId()
+      const removed = await page.request.delete(`/admin/users/${userId}`, { headers, data: { hardDelete: true } })
+      expect.soft(removed.status()).toBe(200)
     }
   })
 })

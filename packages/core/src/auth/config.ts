@@ -56,7 +56,7 @@ import { twoFactor } from 'better-auth/plugins/two-factor'
 import { drizzle } from 'drizzle-orm/d1'
 import { authUser, authSession, authAccount, authVerification, authTwoFactor, authTenant, authTenantMember, authTenantInvitation, authTenantTeam } from '../db/schema'
 import { isRegistrationEnabled, isFirstUserRegistration } from '../services/auth-validation'
-import { isActiveAccount } from './account-status'
+import { accountStatusPlugin } from './account-status'
 import { getTwoFactorPolicy } from './two-factor-settings'
 import { createSecondaryStorage } from './secondary-storage'
 import type { Bindings } from '../app'
@@ -217,15 +217,6 @@ export function getDefaultAuthOptions(env: Bindings, requestBaseURL?: string) {
         // 1.6 (same headers). Fixing it means trusting only a proxy-set header — separate work.
         rateLimit: { storage: 'memory' },
         databaseHooks: {
-          session: {
-            create: {
-              before: async (session: { userId: string }) => {
-                if (!(await isActiveAccount(env.DB, session.userId))) {
-                  throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
-                }
-              },
-            },
-          },
           user: {
             create: {
               before: async (userData: Record<string, unknown>) => {
@@ -426,7 +417,10 @@ export function createAuth(env: Bindings, extendBetterAuth?: ExtendBetterAuth, r
     )
   }
 
-  return betterAuth(options as Parameters<typeof betterAuth>[0])
+  return betterAuth({
+    ...options,
+    plugins: [...(options.plugins ?? []), accountStatusPlugin(env.DB)],
+  } as Parameters<typeof betterAuth>[0])
 }
 
 export type SonicJSAuth = ReturnType<typeof createAuth>

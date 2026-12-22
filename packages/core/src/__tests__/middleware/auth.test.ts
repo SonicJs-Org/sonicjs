@@ -170,6 +170,8 @@ describe('AuthManager', () => {
   })
 
   describe('verifyAuthRequest', () => {
+    const activeAccountDb = { prepare: () => ({ bind: () => ({ first: async () => ({ is_active: 1, access_valid_after: null }) }) }) }
+
     const buildContext = (opts: {
       authHeader?: string
       cookieHeader?: string
@@ -183,7 +185,7 @@ describe('AuthManager', () => {
           header: (name: string) => headers.get(name) ?? undefined,
           raw: { headers }
         },
-        env: opts.env ?? {}
+        env: { DB: activeAccountDb, ...opts.env }
       } as unknown as Context
     }
 
@@ -213,6 +215,12 @@ describe('AuthManager', () => {
 
       const payload = await AuthManager.verifyAuthRequest(c)
       expect(payload?.userId).toBe('u-2')
+    })
+
+    it('returns null when there is no DB to check the account in', async () => {
+      const token = await AuthManager.generateToken('u-1', 'a@b.c', 'admin', 'request-helper-secret', 60)
+      const c = buildContext({ authHeader: `Bearer ${token}`, env: { JWT_SECRET: 'request-helper-secret', DB: undefined } })
+      expect(await AuthManager.verifyAuthRequest(c)).toBeNull()
     })
 
     it('returns null when no token is provided', async () => {

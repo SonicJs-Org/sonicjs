@@ -19,6 +19,8 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { bootstrapDocumentTypes } from '../services/document-types-seed'
 import { isDemoModeActive } from '../services/demo-mode'
+import { isActiveAccount } from '../auth/account-status'
+import { ensureAccessValidAfterColumn } from '../services/migrations'
 
 const JWT_SECRET_FALLBACK = 'your-super-secret-jwt-key-change-in-production'
 
@@ -477,11 +479,11 @@ authRoutes.post('/refresh',
     }
 
     // Re-validate the user is still active, and pick up any role changes.
-    const row = await db.prepare('SELECT id, email, role, is_active FROM auth_user WHERE id = ?')
+    const row = await db.prepare('SELECT id, email, role FROM auth_user WHERE id = ?')
       .bind(payload.userId)
       .first() as any
 
-    if (!row || !row.is_active) {
+    if (!row || !(await isActiveAccount(db, payload.userId, payload.iat * 1000))) {
       return c.json({ error: 'User is not active' }, 401)
     }
 
@@ -1132,11 +1134,13 @@ authRoutes.post('/accept-invitation', async (c) => {
     const passwordHash = await AuthManager.hashPassword(password)
 
     // Activate user account (and sync credential row Better Auth signs in with)
+    await ensureAccessValidAfterColumn(db)
     const [activated] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET
           password_hash = ?,
           is_active = 1,
+          access_valid_after = ?,
           email_verified = 1,
           invitation_token = NULL,
           accepted_invitation_at = ?,
@@ -1146,21 +1150,26 @@ authRoutes.post('/accept-invitation', async (c) => {
         passwordHash,
         Date.now(),
         Date.now(),
+        Date.now(),
         invitedUser.id,
         token
       ),
       ...syncCredentialPassword(db, invitedUser.id as string, passwordHash),
     ])
-    // While the password was being hashed, the form was sent twice or the invitation was withdrawn.
-    if (!activated!.meta.changes) {
-      const current = await db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(invitedUser.id).first<{ is_active: number }>()
-      if (current?.is_active === 1) return c.redirect('/admin/content')
-      return c.json({ error: 'Invalid or expired invitation' }, 400)
+    // Read again: an administrator may have changed the account while the password was being hashed.
+    const account = await db
+      .prepare('SELECT email, role, is_active, accepted_invitation_at >= invited_at AS accepted FROM auth_user WHERE id = ?')
+      .bind(invitedUser.id)
+      .first<{ email: string; role: string; is_active: number; accepted: number | null }>()
+    if (!account || !activated!.meta.changes) {
+      if (account?.is_active !== 1) return c.json({ error: 'Invalid or expired invitation' }, 400)
+      if (account.accepted) return c.redirect('/admin/content') // the form was sent twice
+      return c.json({ error: 'An administrator has already activated this account. Sign in, or reset your password first.' }, 409)
     }
 
     // Generate JWT token for auto-login
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
-    const authToken = await AuthManager.generateToken(invitedUser.id, invitedUser.email, invitedUser.role, c.env.JWT_SECRET, tokenTtl)
+    const authToken = await AuthManager.generateToken(invitedUser.id, account.email, account.role, c.env.JWT_SECRET, tokenTtl)
 
     // Set HTTP-only cookie
     setCookie(c, 'auth_token', authToken, {

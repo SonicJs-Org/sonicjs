@@ -558,8 +558,8 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
       const session = await auth.api.getSession({ headers: c.req.raw.headers })
       if (!session?.user) {
         c.set('sessionRefused', false)
-      } else if (!(await isActiveAccount(c.env.DB, session.user.id))) {
-        await (await auth.$context).internalAdapter.deleteUserSessions(session.user.id)
+      } else if (!(await isActiveAccount(c.env.DB, session.user.id, new Date(session.session.createdAt).getTime()))) {
+        await (await auth.$context).internalAdapter.deleteSession(session.session.token)
       } else {
         c.set('sessionRefused', false)
         const u = session.user as { id: string; email: string; role?: string; isSuperAdmin?: boolean }
@@ -608,7 +608,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
         try {
           const secret = (c.env as any)?.JWT_SECRET
           const payload = await AuthManager.verifyToken(token, secret)
-          if (payload && (await isActiveAccount(c.env.DB, payload.userId))) {
+          if (payload && (await isActiveAccount(c.env.DB, payload.userId, payload.iat * 1000))) {
             c.set('user', {
               userId: payload.userId,
               email: payload.email,

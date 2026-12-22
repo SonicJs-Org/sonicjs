@@ -30,6 +30,17 @@ function send(method: string, path: string, opts: { cookie?: string; bearer?: st
 const signIn = (email: string) => send('POST', '/auth/sign-in/email', { json: { email, password: PASSWORD } })
 const canReadUsers = async (auth: { cookie?: string; bearer?: string }) => (await send('GET', '/admin/users', auth)).status === 200
 const idOf = (email: string) => (db.raw.prepare('SELECT id FROM auth_user WHERE email = ?').get(email) as { id: string }).id
+const tokenOf = (cookie: string) => decodeURIComponent(cookie.split('=')[1]!).split('.')[0]!
+const setActive = async (active: boolean, id = idOf(USER)) =>
+  expect((await send('POST', `/admin/users/${id}/toggle`, { cookie: admin, json: { active } })).status).toBe(200)
+/** Runs `work` as if it happened a minute ago: JWTs only store whole seconds. */
+async function aMinuteAgo<T>(work: () => Promise<T>): Promise<T> {
+  const { now } = Date
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() - 60_000)
+  try { return await work() } finally { clock.mockRestore() }
+}
+const bearerFor = async (email: string) =>
+  ((await (await send('POST', '/auth/login', { json: { email, password: PASSWORD } })).json()) as { token: string }).token
 const deactivateInDb = () => void db.raw.prepare('UPDATE auth_user SET is_active = 0 WHERE email = ?').run(USER)
 
 const invite = () =>
@@ -91,6 +102,8 @@ describe('ending access from the Users screen', () => {
     expect(await canReadUsers({ cookie: first })).toBe(true)
 
     expect((await end()).status).toBe(200)
+    // Before any request with them: a refused request deletes its own session.
+    for (const cookie of [first, second]) expect(await env.CACHE_KV.get(tokenOf(cookie))).toBeNull()
     expect(await canReadUsers({ cookie: first })).toBe(false)
     expect(await canReadUsers({ cookie: second })).toBe(false)
     expect((await signIn(USER)).status).toBeGreaterThanOrEqual(400)
@@ -234,6 +247,169 @@ describe('ending access from the Users screen', () => {
     expect(await canReadUsers({ cookie: old })).toBe(false)
   })
 
+  it.each([
+    ['the button', () => setActive(true)],
+    ['the edit form', () => send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form: { email: USER, role: 'role-admin', is_active: '1' } })],
+  ])('a session that could not be deleted stays ended after reactivation by %s', async (_name, reactivate) => {
+    const old = cookies(await signIn(USER))
+    const { put, delete: remove } = env.CACHE_KV
+    env.CACHE_KV.put = env.CACHE_KV.delete = async () => { throw new Error('KV down') }
+    await setActive(false)
+    Object.assign(env.CACHE_KV, { put, delete: remove })
+    expect(await env.CACHE_KV.get(tokenOf(old))).not.toBeNull()
+    await reactivate()
+    const me = async (cookie: string) => (await send('GET', '/auth/me', { cookie })).status
+    expect(await me(old)).toBe(401)
+    expect(await me(cookies(await signIn(USER)))).toBe(200)
+  })
+
+  it('a sign-in that finishes after the deactivation stays ended after reactivation', async () => {
+    // Sessions in D1: with KV, Better Auth has a marker of its own that would refuse this one.
+    delete env.CACHE_KV
+    admin = cookies(await signIn(ADMIN))
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (/insert into "auth_session"/i.test(sql)) {
+        db.prepare = prepare
+        db.raw.prepare('UPDATE auth_user SET is_active = 0 WHERE email = ?').run(USER)
+        db.raw.prepare('DELETE FROM auth_session WHERE user_id = ?').run(idOf(USER))
+      }
+      return prepare.call(db, sql)
+    }) as never
+    const late = await aMinuteAgo(async () => cookies(await signIn(USER)))
+    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM auth_session WHERE user_id = ?').get(idOf(USER))).toEqual({ n: 1 })
+    await setActive(true)
+    expect(await canReadUsers({ cookie: late })).toBe(false)
+    expect(await canReadUsers({ cookie: cookies(await signIn(USER)) })).toBe(true)
+  })
+
+  it('accepting an invitation does not bring back access the account had before', async () => {
+    invite()
+    const old = await aMinuteAgo(() => AuthManager.generateToken('invitee', 'invitee@sonic.test', 'admin', env.JWT_SECRET, 3600))
+    const jwt = (await acceptInvitation()).headers.getSetCookie().find((c) => c.startsWith('auth_token='))!.split(/[=;]/)[1]!
+    const me = async (bearer: string) => (await send('GET', '/auth/me', { bearer })).status
+    expect(await me(old)).toBe(401)
+    expect(await me(jwt)).toBe(200)
+  })
+
+  it('a bearer token from before the deactivation stays refused, and cannot be exchanged', async () => {
+    const old = await aMinuteAgo(() => bearerFor(USER))
+    const verified = (token: string) => AuthManager.verifyAuthRequest({ env, req: { header: () => `Bearer ${token}` } } as never)
+    expect(await canReadUsers({ bearer: old })).toBe(true)
+    expect((await send('POST', '/auth/refresh', { bearer: old })).status).toBe(200)
+    await setActive(false)
+    await setActive(true)
+    expect(await canReadUsers({ bearer: old })).toBe(false)
+    expect(await verified(old)).toBeNull()
+    expect((await send('POST', '/auth/refresh', { bearer: old })).status).toBe(401)
+    const fresh = await bearerFor(USER)
+    expect(await canReadUsers({ bearer: fresh })).toBe(true)
+    expect((await verified(fresh))?.email).toBe(USER)
+  })
+
+  it('activating an account that is already active signs nobody out', async () => {
+    const open = cookies(await signIn(USER))
+    const token = await aMinuteAgo(() => bearerFor(USER))
+    await setActive(true)
+    await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form: { email: USER, role: 'role-admin', is_active: '1' } })
+    expect(await canReadUsers({ cookie: open })).toBe(true)
+    expect(await canReadUsers({ bearer: token })).toBe(true)
+  })
+
+  it('works before migration 0010 has run, and reactivating adds the column', async () => {
+    db.raw.exec('ALTER TABLE auth_user DROP COLUMN access_valid_after')
+    const old = cookies(await signIn(USER))
+    expect(await canReadUsers({ cookie: old })).toBe(true)
+    await setActive(false)
+    expect(await canReadUsers({ cookie: old })).toBe(false)
+    await setActive(true)
+    expect(await canReadUsers({ cookie: old })).toBe(false)
+    expect(db.raw.prepare('SELECT access_valid_after AS at FROM auth_user WHERE email = ?').get(USER)).toEqual({ at: expect.any(Number) })
+  })
+
+  describe('an edit form opened before the status changed', () => {
+    const save = (id: string, was: '0' | '1', is: boolean) =>
+      send('PUT', `/admin/users/${id}`, {
+        cookie: admin,
+        form: { email: id === 'invitee' ? 'invitee@sonic.test' : USER, role: 'role-admin', was_active: was, ...(is ? { is_active: '1' } : {}) },
+      })
+
+    it('does not lock out an invitee who accepted meanwhile', async () => {
+      invite()
+      await acceptInvitation()
+      expect(await (await save('invitee', '0', false)).text()).toContain('was activated after you opened this page')
+      expect((await send('POST', '/auth/sign-in/email', { json: { email: 'invitee@sonic.test', password: PASSWORD } })).status).toBe(200)
+    })
+
+    it('does not switch a deactivated user back on', async () => {
+      const page = await (await send('GET', `/admin/users/${idOf(USER)}/edit`, { cookie: admin })).text()
+      expect(page).toContain('name="was_active" value="1"')
+      await setActive(false)
+      expect(await (await save(idOf(USER), '1', true)).text()).toContain('was deactivated after you opened this page')
+      expect((await signIn(USER)).status).toBe(403)
+    })
+
+    it('still changes the status when the admin changed the box, twice from the same page', async () => {
+      const off = await (await save(idOf(USER), '1', false)).text()
+      expect(off).toContain('name="was_active" value="0" hx-swap-oob="true"')
+      expect((await signIn(USER)).status).toBe(403)
+      expect(await (await save(idOf(USER), '0', true)).text()).toContain('User updated successfully!')
+      expect((await signIn(USER)).status).toBe(200)
+    })
+  })
+
+  it('an invitee an administrator activated meanwhile is told so, not sent to the admin page', async () => {
+    invite()
+    const { batch } = db
+    db.batch = (async (statements: never) => {
+      db.batch = batch
+      await setActive(true, 'invitee')
+      return batch.call(db, statements)
+    }) as never
+    const res = await acceptInvitation()
+    expect(res.status).toBe(409)
+    expect(await res.text()).toContain('already activated')
+  })
+
+  it('an invitee is signed in with the role they have when they finish', async () => {
+    invite()
+    db.raw.prepare(`UPDATE auth_user SET role = 'admin' WHERE id = 'invitee'`).run()
+    const { batch } = db
+    db.batch = (async (statements: never) => {
+      db.batch = batch
+      db.raw.prepare(`UPDATE auth_user SET role = 'viewer' WHERE id = 'invitee'`).run()
+      return batch.call(db, statements)
+    }) as never
+    const jwt = (await acceptInvitation()).headers.getSetCookie().find((c) => c.startsWith('auth_token='))!.split(/[=;]/)[1]!
+    expect(await AuthManager.verifyToken(jwt, env.JWT_SECRET)).toMatchObject({ role: 'viewer' })
+  })
+
+  it('cancelling an invitation does not delete one that was resent meanwhile', async () => {
+    invite()
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (sql.startsWith('DELETE FROM auth_user')) db.raw.prepare(`UPDATE auth_user SET invitation_token = 'newer' WHERE id = 'invitee'`).run()
+      return prepare.call(db, sql)
+    }) as never
+    expect((await send('DELETE', '/admin/cancel-invitation/invitee', { cookie: admin })).status).toBe(404)
+    expect(db.raw.prepare(`SELECT invitation_token FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ invitation_token: 'newer' })
+  })
+
+  it('a removed invitee can be invited again, someone who had an account cannot', async () => {
+    invite()
+    await send('DELETE', '/admin/users/invitee', { cookie: admin, json: {} })
+    const resend = (id: string) => send('POST', `/admin/resend-invitation/${id}`, { cookie: admin })
+    const again = await resend('invitee')
+    expect(again.status).toBe(200)
+    const token = new URL(((await again.json()) as { invitation_link: string }).invitation_link).searchParams.get('token')!
+    const accepted = await send('POST', '/auth/accept-invitation', { form: { token, password: PASSWORD, confirm_password: PASSWORD } })
+    expect(accepted.headers.get('location')).toBe('/admin/content')
+    for (const id of ['invitee', idOf(USER)]) {
+      await setActive(false, id)
+      expect((await resend(id)).status).toBe(404)
+    }
+  })
+
   it('an admin cannot deactivate their own account from the edit form', async () => {
     const res = await send('PUT', `/admin/users/${idOf(ADMIN)}`, { cookie: admin, form: { email: ADMIN, role: 'role-admin' } })
     expect(await res.text()).toContain('You cannot deactivate your own account')
@@ -255,6 +431,13 @@ describe('a deactivated account', () => {
       expect(cookies(res)).toBe('')
       expect(res.headers.get('set-cookie') ?? '').not.toContain('auth_token=')
     }
+  })
+
+  it("cannot sign in when the app sets its own databaseHooks", async () => {
+    app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, databaseHooks: {}, plugins: [] }) } } as never)
+    expect((await signIn(USER)).status).toBe(200)
+    deactivateInDb()
+    expect((await signIn(USER)).status).toBe(403)
   })
 
   it('cannot use a bearer token issued earlier', async () => {
@@ -282,7 +465,7 @@ describe('a deactivated account', () => {
     ]
     const { prepare } = db
     db.prepare = ((sql: string) => {
-      if (sql.startsWith('SELECT is_active FROM auth_user')) throw new Error('D1_ERROR: overloaded')
+      if (sql.startsWith('SELECT is_active, access_valid_after')) throw new Error('D1_ERROR: overloaded')
       return prepare.call(db, sql)
     }) as never
     expect(await checks()).toEqual([false, false, false])
@@ -294,7 +477,7 @@ describe('a deactivated account', () => {
     const failD1Check = () => {
       const { prepare } = db
       db.prepare = ((sql: string) => {
-        if (sql.startsWith('SELECT is_active FROM auth_user')) throw new Error('D1_ERROR: overloaded')
+        if (sql.startsWith('SELECT is_active, access_valid_after')) throw new Error('D1_ERROR: overloaded')
         return prepare.call(db, sql)
       }) as never
       return () => void (db.prepare = prepare)
@@ -313,7 +496,7 @@ describe('a deactivated account', () => {
 
     it('refuse a session whose lookup fails while it is being refreshed', async () => {
       const open = cookies(await signIn(USER))
-      const token = decodeURIComponent(open.split('=')[1]!).split('.')[0]!
+      const token = tokenOf(open)
       const stored = JSON.parse(await env.CACHE_KV.get(token))
       stored.session.expiresAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000) // two days old, so due for a refresh
       await env.CACHE_KV.put(token, JSON.stringify(stored))

@@ -224,6 +224,11 @@ function renderTenantMembershipsSection(
     </details>`
 }
 
+/** The status the form was opened with. Saving swaps in a new one, because the page stays open. */
+export function renderWasActive(isActive: boolean, swap = false): string {
+  return `<input type="hidden" id="was_active" name="was_active" value="${isActive ? '1' : '0'}"${swap ? ' hx-swap-oob="true"' : ''} />`
+}
+
 export function renderUserEditPage(data: UserEditPageData): string {
   const pageContent = `
     <div>
@@ -272,6 +277,7 @@ export function renderUserEditPage(data: UserEditPageData): string {
         <div class="lg:col-span-2">
           <div class="rounded-xl bg-white dark:bg-zinc-900 shadow-sm ring-1 ring-zinc-950/5 dark:ring-white/10 p-8">
             <form id="user-edit-form" hx-put="/admin/users/${data.userToEdit.id}" hx-target="#form-messages">
+              ${renderWasActive(data.userToEdit.isActive)}
 
               <!-- Basic Information -->
               <div class="mb-8">

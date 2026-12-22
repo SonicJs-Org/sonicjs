@@ -1,27 +1,61 @@
 import type { D1Database } from '@cloudflare/workers-types'
+import { APIError } from 'better-auth/api'
 import type { Bindings } from '../app'
 import type { ExtendBetterAuth, SonicJSAuth } from './config'
 import { retryTransientD1 } from '../services/d1-retry'
 
-/** False for a deactivated or deleted account. Throws when D1 can't say, so callers must refuse on error. */
-export async function isActiveAccount(db: D1Database, userId: string): Promise<boolean> {
+type Account = { is_active: number; access_valid_after?: number | null }
+
+async function readAccount(db: D1Database, userId: string): Promise<Account | null> {
+  try {
+    return await db.prepare('SELECT is_active, access_valid_after FROM auth_user WHERE id = ?').bind(userId).first<Account>()
+  } catch (error) {
+    // Upgraded, but migration 0010 has not run yet: nobody can have been reactivated since.
+    if (!String(error).includes('no such column')) throw error
+    return db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(userId).first<Account>()
+  }
+}
+
+/**
+ * Whether the account is active and, given when a session or token was issued (in ms), whether that
+ * was after the account was last switched on. Throws when D1 can't say, so callers must refuse on error.
+ */
+export async function isActiveAccount(db: D1Database, userId: string, issuedAt?: number): Promise<boolean> {
   try {
     // Runs on every signed-in request, so give up quickly.
-    const row = await retryTransientD1(
-      () => db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(userId).first<{ is_active: number }>(),
-      3,
-    )
-    return row?.is_active === 1
+    const account = await retryTransientD1(() => readAccount(db, userId), 3)
+    if (account?.is_active !== 1) return false
+    if (issuedAt === undefined || !account.access_valid_after) return true
+    // JWTs and D1 sessions only store whole seconds: count those from the end of their second.
+    const issued = issuedAt % 1000 === 0 ? issuedAt + 999 : issuedAt
+    return issued >= account.access_valid_after
   } catch (error) {
     console.error('[account-status] could not read the account', error)
     throw error
   }
 }
 
-/**
- * End a deactivated user's sessions, so reactivating them doesn't revive one. Best effort: until
- * then, the per-request check in app.ts is what refuses them.
- */
+/** Refuses new sessions for inactive accounts. A plugin, so an app's own `databaseHooks` can't replace it. */
+export const accountStatusPlugin = (db: D1Database) => ({
+  id: 'sonicjs-account-status',
+  init: () => ({
+    options: {
+      databaseHooks: {
+        session: {
+          create: {
+            before: async (session: { userId: string }) => {
+              if (!(await isActiveAccount(db, session.userId))) {
+                throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
+              }
+            },
+          },
+        },
+      },
+    },
+  }),
+})
+
+/** Clears a user's stored sessions. Only a clean-up: isActiveAccount is what refuses them, now and after reactivation. */
 export async function endUserSessions(
   env: Bindings,
   userId: string,

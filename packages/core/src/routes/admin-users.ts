@@ -14,7 +14,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
 import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
-import { cancelEmailedSignIns, endUserSessions, nextAccessValidAfter, untilAccessValid } from '../auth/account-status'
+import { cancelPendingSignIns, endUserSessions, nextAccessStart } from '../auth/account-status'
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -1180,10 +1180,10 @@ userRoutes.put('/users/:id', async (c) => {
       WHERE id = ?
     `)
     const newActive = setsActive ? (isActive ? 1 : 0) : null
-    const validAfter = nextAccessValidAfter()
 
     // The password goes with the status, so a reactivated account never has the old one.
     const passwordHash = newPassword ? await AuthManager.hashPassword(newPassword) : null
+    const validAfter = newActive === 1 ? await nextAccessStart() : 0
     const update = updateStmt.bind(
       firstName, lastName, email,
       phone, role, newActive, emailVerified ? 1 : 0,
@@ -1195,7 +1195,7 @@ userRoutes.put('/users/:id', async (c) => {
     )
     await db.batch([
       update,
-      ...(newActive === null ? [] : [cancelEmailedSignIns(db, userId, validAfter)]),
+      ...(newActive === null ? [] : [cancelPendingSignIns(db, userId, validAfter)]),
       ...(passwordHash === null ? [] : [
         db.prepare(`
           UPDATE auth_user SET password_hash = ?, updated_at = ? WHERE id = ?
@@ -1230,7 +1230,6 @@ userRoutes.put('/users/:id', async (c) => {
     const message = !stored || Boolean(stored.is_active) === isActive
       ? 'User updated successfully!'
       : `User updated. Their account was ${stored.is_active ? 'activated' : 'deactivated'} after you opened this page, and that was kept.`
-    if (newActive === 1) await untilAccessValid(db, userId)
     return c.html(
       renderAlert({ type: 'success', message, dismissible: true, className: 'mb-4' }) +
         renderWasActive(isActive, true)
@@ -1287,10 +1286,10 @@ userRoutes.post('/users/:id/toggle', async (c) => {
       WHERE id = ?
     `)
     const flag = active ? 1 : 0
-    const validAfter = nextAccessValidAfter()
+    const validAfter = active ? await nextAccessStart() : 0
     await db.batch([
       toggleStmt.bind(flag, flag, validAfter, flag, Date.now(), userId),
-      cancelEmailedSignIns(db, userId, validAfter),
+      cancelPendingSignIns(db, userId, validAfter),
     ])
     if (!active) await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
@@ -1302,7 +1301,6 @@ userRoutes.post('/users/:id/toggle', async (c) => {
       c.req.header('user-agent')
     )
 
-    if (active) await untilAccessValid(db, userId)
     return c.json({
       success: true,
       message: active ? 'User activated successfully' : 'User deactivated successfully'
@@ -1368,7 +1366,7 @@ userRoutes.delete('/users/:id', async (c) => {
       const deleteStmt = db.prepare(`
         UPDATE auth_user SET is_active = 0, invitation_token = NULL, password_reset_token = NULL, updated_at = ? WHERE id = ?
       `)
-      await db.batch([deleteStmt.bind(Date.now(), userId), cancelEmailedSignIns(db, userId)])
+      await db.batch([deleteStmt.bind(Date.now(), userId), cancelPendingSignIns(db, userId)])
       await endUserSessions(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
       // Log the activity

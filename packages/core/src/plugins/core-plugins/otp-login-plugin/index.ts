@@ -13,6 +13,7 @@ import type { DefinedPlugin } from '../../sdk/define-plugin'
 import { OTPService, type OTPSettings } from './otp-service'
 import { renderOTPEmail } from './email-templates'
 import { AuthManager } from '../../../middleware'
+import { isActiveAccount } from '../../../auth/account-status'
 import { getEmailService, hasEmailService } from '../../../services/email/email-service-singleton'
 import { getJwtExpirySecondsFromDb } from '../../../middleware/auth'
 import { hasVerifiedSecondFactor } from '../../../auth/second-factor-guard'
@@ -287,6 +288,10 @@ function buildOtpApi(): Hono {
         return c.json({
           error: 'Account is deactivated'
         }, 403)
+      }
+      // A code from before the account was last reactivated.
+      if (!(await isActiveAccount(db, user.id, verification.createdAt))) {
+        return c.json({ error: 'Invalid or expired code' }, 401)
       }
 
       // Second-factor gate. This route mints a session WITHOUT Better Auth, so BA's second-factor

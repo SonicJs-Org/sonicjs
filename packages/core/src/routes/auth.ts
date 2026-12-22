@@ -19,7 +19,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { bootstrapDocumentTypes } from '../services/document-types-seed'
 import { isDemoModeActive } from '../services/demo-mode'
-import { isActiveAccount, nextAccessValidAfter, untilAccessValid } from '../auth/account-status'
+import { isActiveAccount, nextAccessStart } from '../auth/account-status'
 import { ensureAccessValidAfterColumn } from '../services/migrations'
 
 const JWT_SECRET_FALLBACK = 'your-super-secret-jwt-key-change-in-production'
@@ -1135,7 +1135,7 @@ authRoutes.post('/accept-invitation', async (c) => {
 
     // Activate user account (and sync credential row Better Auth signs in with)
     await ensureAccessValidAfterColumn(db)
-    const validAfter = nextAccessValidAfter()
+    const validAfter = await nextAccessStart()
     const [activated] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET
@@ -1169,7 +1169,6 @@ authRoutes.post('/accept-invitation', async (c) => {
     }
 
     // Generate JWT token for auto-login
-    await untilAccessValid(db, invitedUser.id)
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const authToken = await AuthManager.generateToken(invitedUser.id, account.email, account.role, c.env.JWT_SECRET, tokenTtl)
 

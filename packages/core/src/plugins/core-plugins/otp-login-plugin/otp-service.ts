@@ -107,7 +107,7 @@ export class OTPService {
     email: string,
     code: string,
     settings: OTPSettings
-  ): Promise<{ valid: boolean; attemptsRemaining?: number; error?: string }> {
+  ): Promise<{ valid: boolean; createdAt?: number; attemptsRemaining?: number; error?: string }> {
     const normalizedEmail = email.toLowerCase()
     const now = Date.now()
 
@@ -140,7 +140,7 @@ export class OTPService {
       WHERE id = ?
     `).bind(now, otpCode.id).run()
 
-    return { valid: true }
+    return { valid: true, createdAt: Number(otpCode.created_at) }
   }
 
   /**

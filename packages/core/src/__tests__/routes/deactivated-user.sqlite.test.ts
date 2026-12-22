@@ -253,24 +253,19 @@ describe('ending access from the Users screen', () => {
   it.each([
     ['the button', () => setActive(true)],
     ['the edit form', () => send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form: { email: USER, role: 'role-admin', is_active: '1', profile_display_name: 'Changed' } })],
-  ])('reactivating by %s has nothing left to write when it waits', async (_name, reactivate) => {
+  ])('reactivating by %s waits before switching the account on, not after', async (_name, reactivate) => {
     await setActive(false)
-    const writes: string[] = []
-    const { prepare } = db
-    db.prepare = ((sql: string) => {
-      if (/^\s*(INSERT|UPDATE|DELETE)/i.test(sql)) writes.push(sql)
-      return prepare.call(db, sql)
-    }) as never
-    let whenWaiting = -1
+    const isActive = () => (db.raw.prepare('SELECT is_active AS a FROM auth_user WHERE email = ?').get(USER) as { a: number }).a
+    const whenWaiting: number[] = []
     const { setTimeout: real } = globalThis
     const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
-      if (whenWaiting < 0 && ms && ms > 1) whenWaiting = writes.length
+      whenWaiting.push(isActive())
       return real(fn, ms)
     }) as never)
     await reactivate()
     timer.mockRestore()
-    expect(whenWaiting).toBeGreaterThan(1)
-    expect(writes.length).toBe(whenWaiting)
+    expect(isActive()).toBe(1)
+    expect(new Set(whenWaiting)).toEqual(new Set([0]))
   })
 
   it.each([
@@ -459,6 +454,36 @@ describe('ending access from the Users screen', () => {
       code('sign-in')
       await setActive(true)
       expect(pending()).toBe(0)
+    })
+
+    it('are cancelled when the app stores their identifiers hashed', async () => {
+      app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, verification: { ...o.verification, storeIdentifier: 'hashed' } }) } } as never)
+      for (const type of ['sign-in', 'forget-password']) {
+        await send('POST', '/auth/email-otp/send-verification-otp', { json: { email: USER, type } })
+      }
+      link()
+      expect(pending()).toBe(3)
+      expect(db.raw.prepare(`SELECT COUNT(*) AS n FROM auth_verification WHERE identifier LIKE '%-otp-%'`).get()).toEqual({ n: 0 })
+      await setActive(false)
+      expect(pending()).toBe(0)
+    })
+
+    it('include a sign-in that waits for its second factor', async () => {
+      store('2fa-challenge', idOf(USER))
+      store('2fa-other', idOf(ADMIN))
+      await setActive(false)
+      expect(db.raw.prepare('SELECT identifier FROM auth_verification').all()).toEqual([{ identifier: '2fa-other' }])
+    })
+
+    it.each([['before', 401], ['after', 200]])('from the OTP plugin, created %s the reactivation: %i', async (when, status) => {
+      db.raw.exec(`CREATE TABLE IF NOT EXISTS otp_codes (id TEXT PRIMARY KEY, user_email TEXT, code TEXT, expires_at INTEGER, used INTEGER,
+        used_at INTEGER, ip_address TEXT, user_agent TEXT, attempts INTEGER, created_at INTEGER)`)
+      const add = () => db.raw.prepare(`INSERT INTO otp_codes VALUES ('c', ?, '123456', ?, 0, NULL, '', '', 0, ?)`).run(USER, Date.now() + 600_000, Date.now())
+      if (when === 'before') add()
+      await setActive(false)
+      await setActive(true)
+      if (when === 'after') add()
+      expect((await send('POST', '/auth/otp/verify', { json: { email: USER, code: '123456' } })).status).toBe(status)
     })
 
     it('are kept when an account that is already active is activated', async () => {

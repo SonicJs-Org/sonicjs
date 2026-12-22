@@ -34,10 +34,17 @@ export async function isActiveAccount(db: D1Database, userId: string, issuedAt?:
 }
 
 /**
- * The `access_valid_after` for an account being switched on now: the next whole second, because JWTs,
- * API keys and D1 sessions only store whole seconds. Wait for it with {@link untilAccessValid}.
+ * Waits for the next whole second and returns it: the `access_valid_after` for an account about to be
+ * switched on. JWTs, API keys and D1 sessions only store whole seconds, so anything from before the
+ * switch is then older than it, and nothing after it is. Call it before writing.
  */
-export const nextAccessValidAfter = () => (Math.floor(Date.now() / 1000) + 1) * 1000
+export async function nextAccessStart(): Promise<number> {
+  const start = (Math.floor(Date.now() / 1000) + 1) * 1000
+  for (let left = start - Date.now(); left > 0; left = start - Date.now()) {
+    await new Promise((resolve) => setTimeout(resolve, left))
+  }
+  return start
+}
 
 /** When the account was last switched on, in ms, or 0. Anything issued before it is refused. */
 export async function accessValidAfter(db: D1Database, userId: string): Promise<number> {
@@ -45,26 +52,16 @@ export async function accessValidAfter(db: D1Database, userId: string): Promise<
 }
 
 /**
- * Holds the response, for a second at most, so that whoever signs in after it is accepted.
- * Call it last: a client that disconnects can cancel whatever is still to do.
- */
-export async function untilAccessValid(db: D1Database, userId: string): Promise<void> {
-  const validAfter = await accessValidAfter(db, userId)
-  for (let left = validAfter - Date.now(); left > 0; left = validAfter - Date.now()) {
-    await new Promise((resolve) => setTimeout(resolve, left))
-  }
-}
-
-/**
- * Cancels emailed sign-in links and codes. Goes in the same batch as the status change, after it, and
+ * Cancels emailed links and codes, and sign-ins waiting for a second factor. Goes in the same batch as the status change, after it, and
  * does nothing when an account that was already active is activated again.
  */
-export function cancelEmailedSignIns(db: D1Database, userId: string, validAfter = 0): D1PreparedStatement {
+export function cancelPendingSignIns(db: D1Database, userId: string, validAfter = 0): D1PreparedStatement {
   return db
     .prepare(
       `DELETE FROM auth_verification WHERE EXISTS (
          SELECT 1 FROM auth_user WHERE id = ? AND (is_active = 0 OR access_valid_after = ?) AND (
            lower(auth_verification.identifier) IN ('sign-in-otp-' || lower(email), 'forget-password-otp-' || lower(email))
+           OR auth_verification.value = auth_user.id
            OR lower(CASE WHEN json_valid(auth_verification.value) THEN json_extract(auth_verification.value, '$.email') END) = lower(email)
          )
        )`,
@@ -92,7 +89,10 @@ export const accountStatusPlugin = (db: D1Database) => ({
   }),
 })
 
-/** Clears a user's stored sessions. Only a clean-up: isActiveAccount is what refuses them, now and after reactivation. */
+/**
+ * Clears a user's stored sessions, and the emailed codes cancelPendingSignIns can't recognise when an
+ * app stores their identifiers hashed. isActiveAccount is what refuses the sessions, now and after reactivation.
+ */
 export async function endUserSessions(
   env: Bindings,
   userId: string,
@@ -103,6 +103,10 @@ export async function endUserSessions(
     const { createAuth } = await import('./config')
     const { internalAdapter } = await createAuth(env, extendBetterAuth, baseURL).$context
     await internalAdapter.deleteUserSessions(userId)
+    const user = await env.DB.prepare('SELECT email FROM auth_user WHERE id = ?').bind(userId).first<{ email: string }>()
+    for (const type of user ? ['sign-in', 'forget-password'] : []) {
+      await internalAdapter.deleteVerificationByIdentifier(`${type}-otp-${user!.email.toLowerCase()}`)
+    }
   } catch (error) {
     console.error('[account-status] could not end sessions', error)
   }

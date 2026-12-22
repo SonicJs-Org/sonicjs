@@ -124,6 +124,13 @@ describe('guardPasswordlessSecondFactor — enrolled accounts', () => {
     expect(r.reachedBetterAuth).toBe(false)
   })
 
+  it('finds the account when a letter in the email is one only JavaScript lowercases', async () => {
+    seedUser('u2', 'kevin@test.local')
+    seedEnrolment('u2', 1)
+    const r = await run('/auth/sign-in/email-otp', { email: '\u212Aevin@test.local', otp: '000000' })
+    expect([r.status, r.reachedBetterAuth]).toEqual([400, false])
+  })
+
   it('reads the body by its media type only, as Better Auth does', async () => {
     for (const type of ['application/json; x=multipart/form-data', 'APPLICATION/JSON;application/x-www-form-urlencoded']) {
       const r = await run('/auth/sign-in/email-otp', { email: 'enrolled@test.local', otp: '000000' }, 'POST', type)

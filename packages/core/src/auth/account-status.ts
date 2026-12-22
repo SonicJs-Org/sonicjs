@@ -71,25 +71,24 @@ export function cancelPendingSignIns(db: D1Database, userId: string, validAfter 
     .bind(previousEmail, userId, validAfter)
 }
 
-/** Refuses new sessions for inactive accounts. A plugin, so an app's own `databaseHooks` can't replace it. */
-export const accountStatusPlugin = (db: D1Database) => ({
-  id: 'sonicjs-account-status',
-  init: () => ({
-    options: {
-      databaseHooks: {
-        session: {
-          create: {
-            before: async (session: { userId: string }) => {
-              if (!(await isActiveAccount(db, session.userId))) {
-                throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
-              }
-            },
-          },
-        },
-      },
-    },
-  }),
-})
+/**
+ * Refuses an inactive account a new session, and keeps its password and social logins as they are: an
+ * emailed link can make Better Auth drop them, and a social sign-in can add one, before the session is
+ * refused. A plugin, so an app's own `databaseHooks` can't replace it.
+ */
+export const accountStatusPlugin = (db: D1Database) => {
+  const before = async ({ userId }: { userId: string }) => {
+    if (!(await isActiveAccount(db, userId))) {
+      throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
+    }
+  }
+  return {
+    id: 'sonicjs-account-status',
+    init: () => ({
+      options: { databaseHooks: { session: { create: { before } }, account: { create: { before }, delete: { before } } } },
+    }),
+  }
+}
 
 const CODE_TYPES = ['sign-in', 'forget-password', 'email-verification']
 
@@ -99,10 +98,13 @@ async function clearEmailedCodes(auth: SonicJSAuth, email: string): Promise<void
   for (const type of CODE_TYPES) await internalAdapter.deleteVerificationByIdentifier(`${type}-otp-${email.toLowerCase()}`)
 }
 
-/** Whether the account Better Auth would use for this email is inactive. Unknown emails are not. */
-export async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> {
+/**
+ * Whether the account Better Auth would use for this email is inactive. Unknown emails are not.
+ * Lowercased here, as Better Auth does: SQLite's lower() only knows ASCII.
+ */
+async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> {
   const row = await retryTransientD1(
-    () => db.prepare('SELECT is_active FROM auth_user WHERE email = lower(?)').bind(email).first<{ is_active: number }>(),
+    () => db.prepare('SELECT is_active FROM auth_user WHERE email = ?').bind(email.toLowerCase()).first<{ is_active: number }>(),
     3,
   )
   return row !== null && row.is_active !== 1
@@ -111,35 +113,19 @@ export async function isInactiveEmail(db: D1Database, email: string): Promise<bo
 const CODE_PATHS = new Set(['/auth/sign-in/email-otp', '/auth/email-otp/reset-password', '/auth/email-otp/verify-email'])
 
 /**
- * Makes an inactive account's emailed link or code useless before Better Auth handles a request that
- * would use it: it could change the password, or delete it, before the session is refused. Better Auth
- * then answers as it does for any wrong one, and still counts the attempts, so nobody can tell that the
- * account is inactive.
+ * The request with a wrong code in place of the one sent, if the account is inactive. A right one could
+ * change its password before the session is refused. Better Auth then answers, and counts, as for any
+ * wrong code, however the app stores them, so nobody can tell that the account is inactive.
  */
-export async function blockInactiveAccount(c: Context<{ Bindings: Bindings }>, auth: SonicJSAuth): Promise<void> {
-  const url = new URL(c.req.url)
-  const path = normalizeAuthPath(url.pathname)
-  if (path === '/auth/magic-link/verify') {
-    const identifier = `magic-link:${url.searchParams.get('token')}`
-    const { internalAdapter } = await auth.$context
-    const link = await internalAdapter.findVerificationValue(identifier)
-    const email = link && (JSON.parse(link.value) as { email?: unknown }).email
-    if (typeof email === 'string' && (await isInactiveEmail(c.env.DB, email))) {
-      await internalAdapter.deleteVerificationByIdentifier(identifier)
-    }
-    return
-  }
-  if (c.req.method !== 'POST' || !CODE_PATHS.has(path)) return
-  const email = (await readBody(c as never))?.email
-  if (typeof email !== 'string' || !(await isInactiveEmail(c.env.DB, email))) return
-  const { internalAdapter } = await auth.$context
-  for (const type of CODE_TYPES) {
-    const identifier = `${type}-otp-${email.toLowerCase()}`
-    const code = await internalAdapter.findVerificationValue(identifier)
-    if (!code) continue
-    const attempts = code.value.slice(code.value.lastIndexOf(':') + 1)
-    await internalAdapter.updateVerificationByIdentifier(identifier, { value: `${crypto.randomUUID()}:${attempts}` })
-  }
+export async function withoutInactiveCode(c: Context<{ Bindings: Bindings }>): Promise<Request> {
+  const request = c.req.raw
+  if (request.method !== 'POST' || !CODE_PATHS.has(normalizeAuthPath(new URL(request.url).pathname))) return request
+  const body = await readBody(c as never)
+  if (typeof body?.email !== 'string' || typeof body.otp !== 'string') return request
+  if (!(await isInactiveEmail(c.env.DB, body.email))) return request
+  const headers = new Headers(request.headers)
+  headers.delete('content-length')
+  return new Request(request.url, { method: 'POST', headers, body: JSON.stringify({ ...body, otp: crypto.randomUUID() }) })
 }
 
 /**

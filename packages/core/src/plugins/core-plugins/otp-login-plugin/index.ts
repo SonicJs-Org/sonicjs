@@ -115,7 +115,8 @@ function buildOtpApi(): Hono {
         WHERE email = ?
       `).bind(normalizedEmail).first() as any
 
-      if (user ? !user.is_active : !settings.allowNewUserRegistration) {
+      // An inactive account gets a code like any other, so nobody can tell; /verify refuses it.
+      if (!user && !settings.allowNewUserRegistration) {
         // Don't reveal if user exists or not (security)
         return c.json({
           message: 'If an account exists for this email, you will receive a verification code shortly.',

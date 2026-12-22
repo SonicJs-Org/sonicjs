@@ -211,7 +211,7 @@ async function resolveUsersByEmail(db: D1Database, email: string): Promise<UserL
   try {
     const rows = await db
       .prepare(`SELECT id FROM auth_user WHERE email = ? COLLATE NOCASE`)
-      .bind(email)
+      .bind(email.toLowerCase()) // as Better Auth does: NOCASE only knows ASCII
       .all<{ id: string }>()
     const userIds = (rows.results ?? []).map((r) => r.id)
     return userIds.length === 0 ? { kind: 'absent' } : { kind: 'found', userIds }

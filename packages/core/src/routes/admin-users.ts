@@ -442,13 +442,15 @@ userRoutes.post('/profile/password', async (c) => {
     ).run()
 
     // Update user password (and the credential row Better Auth signs in with)
-    await db.batch([
+    const [changed] = await db.batch([
       db.prepare(`
         UPDATE auth_user SET password_hash = ?, updated_at = ?
-        WHERE id = ?
-      `).bind(newPasswordHash, Date.now(), user!.userId),
+        WHERE id = ? AND is_active = 1 AND password_hash IS ?
+      `).bind(newPasswordHash, Date.now(), user!.userId, userData.password_hash),
       ...syncCredentialPassword(db, user!.userId, newPasswordHash),
     ])
+    // Deactivated, or given another password, while this one was being hashed.
+    if (changed?.meta?.changes === 0) throw new Error('the account changed meanwhile')
 
     // Log the activity
     await logActivity(
@@ -1183,8 +1185,8 @@ userRoutes.put('/users/:id', async (c) => {
         phone = ?, role = ?, is_active = COALESCE(?, is_active), email_verified = ?,
         updated_at = ?,
         access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
-        password_reset_token = CASE WHEN ? = 0 THEN NULL ELSE password_reset_token END,
-        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE invitation_token END
+        password_reset_token = CASE WHEN ? = 0 OR email <> ? THEN NULL ELSE password_reset_token END,
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 OR email <> ? THEN NULL ELSE invitation_token END
       WHERE id = ?
     `)
     const newActive = setsActive ? (isActive ? 1 : 0) : null
@@ -1200,8 +1202,8 @@ userRoutes.put('/users/:id', async (c) => {
       phone, role, newActive, emailVerified ? 1 : 0,
       Date.now(),
       newActive, validAfter,
-      newActive,
-      newActive, // only a pending invitee who stays inactive keeps their invitation
+      newActive, email, // a link sent to the old address stops working
+      newActive, email, // only a pending invitee who stays inactive keeps their invitation
       userId
     )
     await db.batch([

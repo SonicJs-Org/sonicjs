@@ -1,5 +1,7 @@
 /** Deactivating or deleting a user ends their access: sessions, sign-in and bearer tokens, through the whole app. */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { emailOTP } from 'better-auth/plugins/email-otp'
+import { magicLink } from 'better-auth/plugins/magic-link'
 import { createSonicJSApp } from '../../app'
 import { AuthManager } from '../../middleware/auth'
 import { API_KEY_QUERYABLE, ApiKeyService } from '../../plugins/core-plugins/api-keys-plugin/services/api-key-service'
@@ -560,15 +562,46 @@ describe('ending access from the Users screen', () => {
       expect(await passwordSignIn()).toBe(200)
     })
 
-    it('a link the app sent itself to a deactivated user does not cost them their password', async () => {
+    it.each([['plain', 'link-token'], ['hashed', 'hash']])('a link does not cost a deactivated user their password, its token stored %s', async (how, stored) => {
+      if (how === 'hashed') {
+        app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, plugins: [magicLink({ sendMagicLink: async () => {}, storeToken: { type: 'custom-hasher', hash: async () => 'hash' } })] }) } } as never)
+      }
       await setActive(false)
-      link()
+      link(stored)
       expect(cookies(await useLink())).toBe('')
-      link()
       await setActive(true)
       expect(await passwordSignIn()).toBe(200)
-      link('other-token', ADMIN)
-      expect((await useLink('other-token')).status).toBe(200)
+      link(stored)
+      expect((await useLink()).status).toBe(200)
+    })
+
+    it('a deactivated user cannot add another login', async () => {
+      const { createAuth } = await import('../../auth/config')
+      const { internalAdapter } = await createAuth(env, undefined, ORIGIN).$context
+      const add = () => internalAdapter.linkAccount({ userId: idOf(USER), providerId: 'google', accountId: 'g' })
+      await setActive(false)
+      await expect(add()).rejects.toThrow('Account is deactivated')
+      await setActive(true)
+      expect(await add()).toMatchObject({ providerId: 'google' })
+    })
+
+    it('the right code is a wrong one for an inactive account whose email is written with a letter only JavaScript lowercases', async () => {
+      db.raw.prepare(`UPDATE auth_user SET email = 'kevin@sonic.test', is_active = 0 WHERE email = ?`).run(USER)
+      code('sign-in', 'kevin@sonic.test')
+      const res = await useCode('\u212Aevin@sonic.test')
+      expect([res.status, await res.json()]).toEqual([400, expect.objectContaining({ code: 'INVALID_OTP' })])
+    })
+
+    it('a wrong code is a wrong code when the app stores them encrypted', async () => {
+      app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, plugins: [emailOTP({ sendVerificationOTP: async () => {}, storeOTP: 'encrypted' })] }) } } as never)
+      const answer = async () => {
+        await send('POST', '/auth/email-otp/send-verification-otp', { json: { email: USER, type: 'sign-in' } })
+        const res = await send('POST', '/auth/sign-in/email-otp', { json: { email: USER, otp: '000000' } })
+        return [res.status, await res.text()]
+      }
+      const active = await answer()
+      await setActive(false)
+      expect(await answer()).toEqual(active)
     })
 
     it.each([['deactivated', false], ['reactivated', true]])('sent to the old address are cancelled when a user is %s and gets a new one', async (_name, activate) => {
@@ -581,7 +614,7 @@ describe('ending access from the Users screen', () => {
       expect(pending()).toBe(0)
     })
 
-    it('are not sent by the OTP plugin either, with the answer an unknown address gets', async () => {
+    it('from the OTP plugin are answered as for an active account, but do not work', async () => {
       db.raw.exec(`CREATE TABLE IF NOT EXISTS otp_codes (id TEXT PRIMARY KEY, user_email TEXT, code TEXT, expires_at INTEGER, used INTEGER,
         used_at INTEGER, ip_address TEXT, user_agent TEXT, attempts INTEGER, created_at INTEGER)`)
       await setActive(false)
@@ -589,10 +622,11 @@ describe('ending access from the Users screen', () => {
         const res = await send('POST', '/auth/otp/request', { json: { email } })
         return [res.status, await res.text()]
       }
-      const answer = await ask(USER)
-      expect(answer).toEqual([200, expect.stringContaining('If an account exists')])
-      expect(answer).toEqual(await ask('nobody@sonic.test'))
-      expect(db.raw.prepare('SELECT COUNT(*) AS n FROM otp_codes').get()).toEqual({ n: 0 })
+      env.ENVIRONMENT = 'production' // in development the answer holds the code
+      const all = async (email: string) => [await ask(email), await ask(email), await ask(email), await ask(email), await ask(email), await ask(email)]
+      expect(await all(USER)).toEqual(await all(ADMIN))
+      const { code } = db.raw.prepare('SELECT code FROM otp_codes WHERE user_email = ? LIMIT 1').get(USER) as { code: string }
+      expect((await send('POST', '/auth/otp/verify', { json: { email: USER, code } })).status).toBe(403)
     })
 
     it('include a sign-in that waits for its second factor', async () => {
@@ -620,9 +654,7 @@ describe('ending access from the Users screen', () => {
       expect((await useLink()).status).toBe(200)
     })
 
-    it('are not sent to a deactivated user, and using one does not cost them their password', async () => {
-      const sent: unknown[] = []
-      vi.mocked(console.log).mockImplementation((...args) => { if (String(args[0]).includes('[Better Auth]') || args.some((a) => String(a).includes(USER))) sent.push(args) })
+    it('are asked for as usual by a deactivated user, and using one does not cost them their password', async () => {
       await setActive(false)
       for (const [path, body, answer] of [
         ['/auth/sign-in/magic-link', { email: USER }, { status: true }],
@@ -635,7 +667,6 @@ describe('ending access from the Users screen', () => {
         const res = await send('POST', path, { json: body })
         expect([path, res.status, await res.json()]).toEqual([path, 200, answer])
       }
-      expect(sent).toEqual([])
       db.raw.prepare('DELETE FROM auth_verification').run()
       code('sign-in')
       expect((await useCode()).status).toBe(400)
@@ -645,8 +676,6 @@ describe('ending access from the Users screen', () => {
       expect((await send('POST', '/auth/email-otp/verify-email', { json: { email: USER, otp: '123456' } })).status).toBe(400)
       expect(db.raw.prepare('SELECT email_verified AS v FROM auth_user WHERE email = ?').get(USER)).toEqual({ v: 0 })
       await setActive(true)
-      await send('POST', '/auth/sign-in/magic-link', { json: { email: USER } })
-      expect(sent).toHaveLength(1)
       expect(await passwordSignIn()).toBe(200)
     })
   })
@@ -662,6 +691,36 @@ describe('ending access from the Users screen', () => {
     db.raw.prepare('DELETE FROM auth_api_tokens').run()
     expect(await remove()).toBe(200)
     expect(await canReadUsers({ cookie: open })).toBe(false)
+  })
+
+  it.each([['invitation', 'invitee'], ['reset link', 'user']])('changing the email stops the %s sent to the old address', async (_name, who) => {
+    invite()
+    const id = who === 'invitee' ? 'invitee' : idOf(USER)
+    db.raw.prepare(`UPDATE auth_user SET password_reset_token = 'reset' WHERE email = ?`).run(USER)
+    const tokens = () => db.raw.prepare('SELECT COALESCE(invitation_token, password_reset_token) AS t FROM auth_user WHERE id = ?').get(id)
+    const [old, active] = who === 'invitee' ? ['invitee@sonic.test', {}] : [USER, { is_active: '1' }]
+    const save = (email: string) => send('PUT', `/admin/users/${id}`, { cookie: admin, form: { email, role: 'role-admin', ...active } })
+    await save(old)
+    expect(tokens()).not.toEqual({ t: null })
+    await save('other@sonic.test')
+    expect(tokens()).toEqual({ t: null })
+  })
+
+  it('a password change by the user does not replace the one an administrator set while deactivating them', async () => {
+    const { AuthManager } = await import('../../middleware/auth')
+    db.raw.prepare('UPDATE auth_user SET password_hash = ? WHERE email = ?').run(await AuthManager.hashPassword(PASSWORD), USER)
+    const open = cookies(await signIn(USER))
+    const { batch } = db
+    db.batch = (async (statements: never) => {
+      db.batch = batch
+      db.raw.prepare(`UPDATE auth_user SET is_active = 0, password_hash = 'set by the admin' WHERE email = ?`).run(USER)
+      return batch.call(db, statements)
+    }) as never
+    const form = { current_password: PASSWORD, new_password: 'my-own-password', confirm_password: 'my-own-password' }
+    expect(await (await send('POST', '/admin/profile/password', { cookie: open, form })).text()).toContain('Failed to update password')
+    expect(db.raw.prepare('SELECT password_hash AS h FROM auth_user WHERE email = ?').get(USER)).toEqual({ h: 'set by the admin' })
+    db.raw.prepare('UPDATE auth_user SET is_active = 1 WHERE email = ?').run(USER)
+    expect((await signIn(USER)).status).toBe(200)
   })
 
   it('a toggle request that does not say on or off changes nothing', async () => {

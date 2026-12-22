@@ -115,18 +115,12 @@ function buildOtpApi(): Hono {
         WHERE email = ?
       `).bind(normalizedEmail).first() as any
 
-      if (!user && !settings.allowNewUserRegistration) {
+      if (user ? !user.is_active : !settings.allowNewUserRegistration) {
         // Don't reveal if user exists or not (security)
         return c.json({
           message: 'If an account exists for this email, you will receive a verification code shortly.',
           expiresIn: settings.codeExpiryMinutes * 60
         })
-      }
-
-      if (user && !user.is_active) {
-        return c.json({
-          error: 'This account has been deactivated.'
-        }, 403)
       }
 
       // Get IP and user agent

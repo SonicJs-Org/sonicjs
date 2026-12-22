@@ -177,8 +177,9 @@ export async function guardPasswordlessSecondFactor(
 export async function readBody(
   c: Context<{ Bindings: { DB: D1Database } }>
 ): Promise<Record<string, unknown> | null> {
-  const contentType = c.req.header('Content-Type') ?? ''
-  if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
+  // The media type alone, as Better Auth reads it: a parameter must not make this read the body differently.
+  const contentType = (c.req.header('Content-Type') ?? '').split(';')[0]!.trim().toLowerCase()
+  if (contentType === 'application/x-www-form-urlencoded' || contentType === 'multipart/form-data') {
     try {
       const form = await c.req.raw.clone().formData()
       return Object.fromEntries(form.entries())

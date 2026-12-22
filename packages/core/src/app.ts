@@ -55,7 +55,7 @@ import { stripePlugin } from './plugins/core-plugins/stripe-plugin'
 import { formsPlugin } from './plugins/core-plugins/forms-plugin'
 import { requireAuth, requireRole, requireRbac, AuthManager } from './middleware/auth'
 import { createAuth } from './auth/config'
-import { dropCodesOfInactiveAccount, isActiveAccount, withoutSession } from './auth/account-status'
+import { blockInactiveAccount, isActiveAccount, withoutSession } from './auth/account-status'
 import { guardPasswordlessSecondFactor } from './auth/passwordless-second-factor-guard'
 import { adminRbacRoutes } from './routes/admin-rbac'
 import { pluginMenuMiddleware } from './middleware/plugin-menu'
@@ -859,7 +859,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     const reqUrl = new URL(c.req.url)
     const requestBaseURL = `${reqUrl.protocol}//${reqUrl.host}`
     const auth = createAuth(c.env, config.auth?.extendBetterAuth, requestBaseURL)
-    await dropCodesOfInactiveAccount(c as never, auth)
+    await blockInactiveAccount(c as never, auth)
     // Signing out stays possible: it only ends the session.
     const hideSession = c.get('sessionRefused') && reqUrl.pathname !== '/auth/sign-out'
     return auth.handler(hideSession ? await withoutSession(c.req.raw, auth) : c.req.raw)

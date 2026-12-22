@@ -529,6 +529,72 @@ describe('ending access from the Users screen', () => {
       expect(await answers()).toEqual(active)
     })
 
+    it('count wrong codes for an inactive account as for an active one', async () => {
+      const guesses = async () => {
+        db.raw.prepare('DELETE FROM auth_verification').run()
+        code('sign-in')
+        const answers: unknown[] = []
+        for (let i = 0; i < 5; i++) {
+          const res = await send('POST', '/auth/sign-in/email-otp', { json: { email: USER, otp: '000000' } })
+          answers.push([res.status, await res.text()])
+        }
+        return answers
+      }
+      const active = await guesses()
+      expect(active[3]).not.toEqual(active[0])
+      await setActive(false)
+      expect(await guesses()).toEqual(active)
+    })
+
+    it.each([
+      ['signing in', 'sign-in', '/auth/sign-in/email-otp', {}],
+      ['a password reset', 'forget-password', '/auth/email-otp/reset-password', { password: 'another-horse-battery' }],
+      ['verifying the email', 'email-verification', '/auth/email-otp/verify-email', {}],
+    ])('the right code for %s is a wrong one while the account is inactive', async (_name, type, path, body) => {
+      await setActive(false)
+      code(type)
+      const res = await send('POST', path, { json: { email: USER, otp: '123456', ...body } })
+      expect([res.status, await res.json()]).toEqual([400, expect.objectContaining({ code: 'INVALID_OTP' })])
+      expect(db.raw.prepare('SELECT email_verified AS v FROM auth_user WHERE email = ?').get(USER)).toEqual({ v: 0 })
+      await setActive(true)
+      expect(await passwordSignIn()).toBe(200)
+    })
+
+    it('a link the app sent itself to a deactivated user does not cost them their password', async () => {
+      await setActive(false)
+      link()
+      expect(cookies(await useLink())).toBe('')
+      link()
+      await setActive(true)
+      expect(await passwordSignIn()).toBe(200)
+      link('other-token', ADMIN)
+      expect((await useLink('other-token')).status).toBe(200)
+    })
+
+    it.each([['deactivated', false], ['reactivated', true]])('sent to the old address are cancelled when a user is %s and gets a new one', async (_name, activate) => {
+      if (activate) db.raw.prepare('UPDATE auth_user SET is_active = 0 WHERE email = ?').run(USER)
+      link()
+      code('sign-in')
+      const form = { email: 'new@sonic.test', role: 'role-admin', ...(activate ? { is_active: '1' } : {}) }
+      await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form })
+      expect(db.raw.prepare('SELECT is_active AS a FROM auth_user WHERE email = ?').get('new@sonic.test')).toEqual({ a: activate ? 1 : 0 })
+      expect(pending()).toBe(0)
+    })
+
+    it('are not sent by the OTP plugin either, with the answer an unknown address gets', async () => {
+      db.raw.exec(`CREATE TABLE IF NOT EXISTS otp_codes (id TEXT PRIMARY KEY, user_email TEXT, code TEXT, expires_at INTEGER, used INTEGER,
+        used_at INTEGER, ip_address TEXT, user_agent TEXT, attempts INTEGER, created_at INTEGER)`)
+      await setActive(false)
+      const ask = async (email: string) => {
+        const res = await send('POST', '/auth/otp/request', { json: { email } })
+        return [res.status, await res.text()]
+      }
+      const answer = await ask(USER)
+      expect(answer).toEqual([200, expect.stringContaining('If an account exists')])
+      expect(answer).toEqual(await ask('nobody@sonic.test'))
+      expect(db.raw.prepare('SELECT COUNT(*) AS n FROM otp_codes').get()).toEqual({ n: 0 })
+    })
+
     it('include a sign-in that waits for its second factor', async () => {
       store('2fa-challenge', idOf(USER))
       store('2fa-other', idOf(ADMIN))
@@ -585,12 +651,35 @@ describe('ending access from the Users screen', () => {
     })
   })
 
+  it('a permanent delete that the database refuses changes nothing', async () => {
+    const open = cookies(await signIn(USER))
+    const id = idOf(USER)
+    db.raw.prepare(`INSERT INTO auth_api_tokens (id, name, token, user_id, permissions, created_at) VALUES ('t', 't', 't', ?, '[]', 0)`).run(id)
+    db.raw.pragma('foreign_keys = ON')
+    const remove = async () => (await send('DELETE', `/admin/users/${id}`, { cookie: admin, json: { hardDelete: true } })).status
+    expect(await remove()).toBe(500)
+    expect(await canReadUsers({ cookie: open })).toBe(true)
+    db.raw.prepare('DELETE FROM auth_api_tokens').run()
+    expect(await remove()).toBe(200)
+    expect(await canReadUsers({ cookie: open })).toBe(false)
+  })
+
   it('a toggle request that does not say on or off changes nothing', async () => {
     await setActive(false)
     for (const body of [{ form: { active: 'false' } }, {}, { json: {} }, { json: { active: 'true' } }, { json: null }]) {
       expect((await send('POST', `/admin/users/${idOf(USER)}/toggle`, { cookie: admin, ...body })).status).toBe(400)
     }
     expect((await signIn(USER)).status).toBe(403)
+  })
+
+  it('a bearer token that does not say when it was issued is refused after a reactivation', async () => {
+    const { sign } = await import('hono/jwt')
+    const exp = Math.floor(Date.now() / 1000) + 3600
+    const undated = await sign({ userId: idOf(USER), email: USER, role: 'admin', exp }, env.JWT_SECRET, 'HS256')
+    expect(await canReadUsers({ bearer: undated })).toBe(true)
+    await setActive(false)
+    await setActive(true)
+    expect(await canReadUsers({ bearer: undated })).toBe(false)
   })
 
   it('activating an account that is already active signs nobody out', async () => {
@@ -700,6 +789,18 @@ describe('ending access from the Users screen', () => {
       await setActive(false, id)
       expect((await resend(id)).status).toBe(404)
     }
+  })
+
+  it('an invitee who used the account while they were being invited again is not', async () => {
+    invite()
+    await send('DELETE', '/admin/users/invitee', { cookie: admin, json: {} })
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (/UPDATE auth_user SET\s+invitation_token = \?/.test(sql)) db.raw.prepare(`UPDATE auth_user SET email_verified = 1 WHERE id = 'invitee'`).run()
+      return prepare.call(db, sql)
+    }) as never
+    expect((await send('POST', '/admin/resend-invitation/invitee', { cookie: admin })).status).toBe(404)
+    expect(db.raw.prepare(`SELECT invitation_token AS t FROM auth_user WHERE id = 'invitee'`).get()).toEqual({ t: null })
   })
 
   it.each([

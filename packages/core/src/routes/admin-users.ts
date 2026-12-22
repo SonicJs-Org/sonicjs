@@ -16,6 +16,14 @@ import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
 import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
 import { cancelPendingSignIns, endUserAccess, nextAccessStart } from '../auth/account-status'
 
+/** An open invitation, or an invitee who was removed before ever using the account. */
+const CAN_BE_INVITED_AGAIN = `(
+  invitation_token IS NOT NULL
+  OR (invited_at IS NOT NULL AND accepted_invitation_at IS NULL AND password_hash IS NULL
+      AND email_verified = 0 AND access_valid_after IS NULL
+      AND NOT EXISTS (SELECT 1 FROM auth_account WHERE user_id = auth_user.id))
+)`
+
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 // Apply authentication middleware to all routes
@@ -1184,6 +1192,7 @@ userRoutes.put('/users/:id', async (c) => {
     // The password goes with the status, so a reactivated account never has the old one.
     const passwordHash = newPassword ? await AuthManager.hashPassword(newPassword) : null
     const origin = new URL(c.req.url).origin
+    const previousEmail = (await db.prepare('SELECT email FROM auth_user WHERE id = ?').bind(userId).first<{ email: string }>())?.email
     if (newActive === 1) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
     const validAfter = newActive === 1 ? await nextAccessStart() : 0
     const update = updateStmt.bind(
@@ -1197,7 +1206,7 @@ userRoutes.put('/users/:id', async (c) => {
     )
     await db.batch([
       update,
-      ...(newActive === null ? [] : [cancelPendingSignIns(db, userId, validAfter)]),
+      ...(newActive === null ? [] : [cancelPendingSignIns(db, userId, validAfter, previousEmail)]),
       ...(passwordHash === null ? [] : [
         db.prepare(`
           UPDATE auth_user SET password_hash = ?, updated_at = ? WHERE id = ?
@@ -1205,7 +1214,7 @@ userRoutes.put('/users/:id', async (c) => {
         ...syncCredentialPassword(db, userId, passwordHash),
       ]),
     ])
-    if (newActive === 0) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
+    if (newActive === 0) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'), previousEmail)
 
     // Check if any profile field has data
     const hasProfileData = profileDisplayName
@@ -1350,16 +1359,14 @@ userRoutes.delete('/users/:id', async (c) => {
     await ensureAccessValidAfterColumn(db)
     if (hardDelete) {
       // Hard delete - permanently remove from database
-      // Switched off first: an emailed link left over could otherwise create the account again.
+      // Switched off first, because an emailed link left over could create the account again. In one
+      // batch, so that a delete the database refuses changes nothing.
       await db.batch([
         db.prepare('UPDATE auth_user SET is_active = 0 WHERE id = ?').bind(userId),
         cancelPendingSignIns(db, userId),
+        db.prepare('DELETE FROM auth_user WHERE id = ?').bind(userId),
       ])
-      await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
-      const deleteStmt = db.prepare(`
-        DELETE FROM auth_user WHERE id = ?
-      `)
-      await deleteStmt.bind(userId).run()
+      await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'), userToDelete.email)
 
       // Log the activity
       await logActivity(
@@ -1503,13 +1510,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
     const userStmt = db.prepare(`
       SELECT id, email, first_name, last_name, role, invitation_token
       FROM auth_user 
-      WHERE id = ? AND is_active = 0 AND (
-        invitation_token IS NOT NULL
-        -- Removed before ever using the account
-        OR (invited_at IS NOT NULL AND accepted_invitation_at IS NULL AND password_hash IS NULL
-            AND email_verified = 0 AND access_valid_after IS NULL
-            AND NOT EXISTS (SELECT 1 FROM auth_account WHERE user_id = auth_user.id))
-      )
+      WHERE id = ? AND is_active = 0 AND ${CAN_BE_INVITED_AGAIN}
     `)
     const invitedUser = await userStmt.bind(userId).first() as any
 
@@ -1526,7 +1527,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
         invitation_token = ?, 
         invited_at = ?, 
         updated_at = ?
-      WHERE id = ? AND is_active = 0 AND invitation_token IS ?
+      WHERE id = ? AND is_active = 0 AND invitation_token IS ? AND ${CAN_BE_INVITED_AGAIN}
     `)
 
     const updated = await updateStmt.bind(

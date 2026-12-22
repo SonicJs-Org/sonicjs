@@ -236,16 +236,41 @@ describe('ending access from the Users screen', () => {
     expect(await canReadUsers({ cookie: cookies(await signIn(USER)) })).toBe(true)
   })
 
-  it('the edit form ends sessions even when saving the new password fails', async () => {
-    const old = cookies(await signIn(USER))
+  it.each([[false], [true]])('the edit form saves the status and the new password together or not at all (activating: %s)', async (activate) => {
+    if (activate) await setActive(false)
     const { batch } = db
     db.batch = (async () => { throw new Error('D1 down') }) as never
-    const form = { email: USER, role: 'role-admin', new_password: 'another-battery-staple', confirm_password: 'another-battery-staple' }
-    await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form })
+    const form = { email: USER, role: 'role-admin', new_password: 'another-battery-staple', confirm_password: 'another-battery-staple', ...(activate ? { is_active: '1' } : {}) }
+    const save = async () => (await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form })).text()
+    const isActive = () => (db.raw.prepare('SELECT is_active AS a FROM auth_user WHERE email = ?').get(USER) as { a: number }).a
+    expect(await save()).toContain('Failed to update user')
+    expect(isActive()).toBe(activate ? 0 : 1)
     db.batch = batch
-    expect(db.raw.prepare('SELECT is_active FROM auth_user WHERE email = ?').get(USER)).toEqual({ is_active: 0 })
-    db.raw.prepare('UPDATE auth_user SET is_active = 1 WHERE email = ?').run(USER)
-    expect(await canReadUsers({ cookie: old })).toBe(false)
+    expect(await save()).toContain('User updated successfully!')
+    expect(isActive()).toBe(activate ? 1 : 0)
+  })
+
+  it.each([
+    ['the button', () => setActive(true)],
+    ['the edit form', () => send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form: { email: USER, role: 'role-admin', is_active: '1', profile_display_name: 'Changed' } })],
+  ])('reactivating by %s has nothing left to write when it waits', async (_name, reactivate) => {
+    await setActive(false)
+    const writes: string[] = []
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (/^\s*(INSERT|UPDATE|DELETE)/i.test(sql)) writes.push(sql)
+      return prepare.call(db, sql)
+    }) as never
+    let whenWaiting = -1
+    const { setTimeout: real } = globalThis
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      if (whenWaiting < 0 && ms && ms > 1) whenWaiting = writes.length
+      return real(fn, ms)
+    }) as never)
+    await reactivate()
+    timer.mockRestore()
+    expect(whenWaiting).toBeGreaterThan(1)
+    expect(writes.length).toBe(whenWaiting)
   })
 
   it.each([
@@ -326,8 +351,12 @@ describe('ending access from the Users screen', () => {
     expect((await service.resolve(old))?.email).toBe(USER)
     await setActive(false)
     expect(await service.resolve(old)).toBeNull()
+    expect(await service.countForUser(idOf(USER))).toBe(1)
     await setActive(true)
     expect(await service.resolve(old)).toBeNull()
+    expect(await service.countForUser(idOf(USER))).toBe(0)
+    expect(await service.list(idOf(USER))).toEqual([])
+    expect(await service.list(idOf(ADMIN))).toHaveLength(1)
     expect((await service.resolve((await service.create({ userId: idOf(USER), name: 'new' })).key))?.email).toBe(USER)
   })
 
@@ -383,6 +412,81 @@ describe('ending access from the Users screen', () => {
       await setActive(true)
       expect(await canSignInWith(NEW)).toBe(false)
       expect(await canSignInWith(PASSWORD)).toBe(true)
+    })
+  })
+
+  describe('emailed sign-in links and codes', () => {
+    const pending = () => (db.raw.prepare('SELECT COUNT(*) AS n FROM auth_verification').get() as { n: number }).n
+    const store = (identifier: string, value: string) =>
+      db.raw
+        .prepare('INSERT INTO auth_verification (id, identifier, value, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(crypto.randomUUID(), identifier, value, Date.now() + 600_000, Date.now(), Date.now())
+    const link = (token = 'link-token', email = USER) => store(`magic-link:${token}`, JSON.stringify({ type: 'magic-link', email }))
+    const code = (type: string, email = USER) => store(`${type}-otp-${email}`, '123456:0')
+    const useLink = (token = 'link-token') => send('GET', `/auth/magic-link/verify?token=${token}`)
+    const useCode = (email = USER) => send('POST', '/auth/sign-in/email-otp', { json: { email, otp: '123456' } })
+    const resetByCode = () => send('POST', '/auth/email-otp/reset-password', { json: { email: USER, otp: '123456', password: 'another-horse-battery' } })
+    const passwordSignIn = async () => (await signIn(USER)).status
+
+    it('work for an active account', async () => {
+      link()
+      expect((await useLink()).status).toBe(200)
+      code('sign-in')
+      expect((await useCode()).status).toBe(200)
+      code('forget-password')
+      expect((await resetByCode()).status).toBe(200)
+    })
+
+    it.each(ways.slice(0, 3))('from before a deactivation by %s do not work after reactivation, others are kept', async (_name, end) => {
+      link()
+      code('sign-in')
+      code('forget-password')
+      link('other-token', ADMIN)
+      code('sign-in', ADMIN)
+      await end()
+      expect(pending()).toBe(2)
+      await setActive(true)
+      expect(cookies(await useLink())).toBe('')
+      expect(cookies(await useCode())).toBe('')
+      expect((await resetByCode()).status).toBe(400)
+      expect(await passwordSignIn()).toBe(200)
+      expect((await useLink('other-token')).status).toBe(200)
+    })
+
+    it('stored while the account was inactive do not work after reactivation', async () => {
+      await setActive(false)
+      link()
+      code('sign-in')
+      await setActive(true)
+      expect(pending()).toBe(0)
+    })
+
+    it('are kept when an account that is already active is activated', async () => {
+      link()
+      await setActive(true)
+      await send('PUT', `/admin/users/${idOf(USER)}`, { cookie: admin, form: { email: USER, role: 'role-admin', is_active: '1' } })
+      expect((await useLink()).status).toBe(200)
+    })
+
+    it('are not sent to a deactivated user, and using one does not cost them their password', async () => {
+      await setActive(false)
+      for (const [path, body, answer] of [
+        ['/auth/sign-in/magic-link', { email: USER }, { status: true }],
+        ['/auth/email-otp/send-verification-otp', { email: USER.toUpperCase(), type: 'sign-in' }, { success: true }],
+        ['/auth/email-otp/send-verification-otp', { email: USER, type: 'forget-password' }, { success: true }],
+        ['/auth/email-otp/request-password-reset', { email: USER }, { success: true }],
+        ['/auth/forget-password/email-otp', { email: USER }, { success: true }],
+      ] as const) {
+        const res = await send('POST', path, { json: body })
+        expect([path, res.status, await res.json()]).toEqual([path, 200, answer])
+      }
+      expect(pending()).toBe(0)
+      code('sign-in')
+      code('forget-password')
+      expect((await useCode()).status).toBe(400)
+      expect((await resetByCode()).status).toBe(400)
+      await setActive(true)
+      expect(await passwordSignIn()).toBe(200)
     })
   })
 
@@ -496,6 +600,20 @@ describe('ending access from the Users screen', () => {
       await setActive(false, id)
       expect((await resend(id)).status).toBe(404)
     }
+  })
+
+  it.each([
+    ['was activated by an administrator', () => setActive(true, 'invitee')],
+    ['signed in with a link', async () => void db.raw.prepare(`UPDATE auth_user SET is_active = 1, email_verified = 1, invitation_token = NULL WHERE id = 'invitee'`).run()],
+    ['signed in with another provider', async () => {
+      db.raw.prepare(`UPDATE auth_user SET is_active = 1, invitation_token = NULL WHERE id = 'invitee'`).run()
+      db.raw.prepare(`INSERT INTO auth_account (id, user_id, account_id, provider_id, created_at, updated_at) VALUES ('g', 'invitee', 'g', 'google', 0, 0)`).run()
+    }],
+  ])('an invitee who %s cannot be invited again once deactivated', async (_name, use) => {
+    invite()
+    await use()
+    await setActive(false, 'invitee')
+    expect((await send('POST', '/admin/resend-invitation/invitee', { cookie: admin })).status).toBe(404)
   })
 
   it('an admin cannot deactivate their own account from the edit form', async () => {

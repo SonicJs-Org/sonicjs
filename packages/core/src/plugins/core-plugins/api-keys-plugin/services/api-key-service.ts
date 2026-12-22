@@ -1,5 +1,5 @@
 import { D1Database } from '@cloudflare/workers-types'
-import { isActiveAccount } from '../../../../auth/account-status'
+import { accessValidAfter, isActiveAccount } from '../../../../auth/account-status'
 import type { Document, QueryableField } from '../../../../schemas/document'
 import { createDocumentSchema } from '../../../../schemas/document'
 import { DocumentsService } from '../../../../services/documents'
@@ -92,15 +92,16 @@ export class ApiKeyService {
     })
   }
 
-  /** Count a user's active (non-revoked) keys — used to enforce the per-user cap. */
+  /** Count a user's usable keys (not revoked, not from before a reactivation) — used to enforce the per-user cap. */
   async countForUser(userId: string): Promise<number> {
     const row = await this.db
       .prepare(
         `SELECT COUNT(*) AS c FROM documents
          WHERE type_id = 'api_key' AND tenant_id = ? AND is_current_draft = 1
-           AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0`,
+           AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0
+           AND created_at * 1000 >= ?`,
       )
-      .bind(this.tenantId, userId)
+      .bind(this.tenantId, userId, await accessValidAfter(this.db, userId))
       .first<{ c: number }>()
     return row?.c ?? 0
   }
@@ -139,16 +140,17 @@ export class ApiKeyService {
     return { id: doc.rootId, key: secret, name, prefix, expiresAt }
   }
 
-  /** List a user's non-revoked keys (metadata only — never the secret or hash). */
+  /** List the keys countForUser counts (metadata only — never the secret or hash). */
   async list(userId: string): Promise<ApiKeySummary[]> {
     const res = await this.db
       .prepare(
         `SELECT root_id, data, created_at FROM documents
          WHERE type_id = 'api_key' AND tenant_id = ? AND is_current_draft = 1
            AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0
+           AND created_at * 1000 >= ?
          ORDER BY created_at DESC`,
       )
-      .bind(this.tenantId, userId)
+      .bind(this.tenantId, userId, await accessValidAfter(this.db, userId))
       .all<{ root_id: string; data: string; created_at: number }>()
 
     return (res.results ?? []).map((row) => {

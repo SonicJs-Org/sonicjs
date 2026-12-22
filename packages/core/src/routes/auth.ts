@@ -1169,7 +1169,7 @@ authRoutes.post('/accept-invitation', async (c) => {
     }
 
     // Generate JWT token for auto-login
-    await untilAccessValid(validAfter)
+    await untilAccessValid(db, invitedUser.id)
     const tokenTtl = await getJwtExpirySecondsFromDb(c.env.DB, c.env)
     const authToken = await AuthManager.generateToken(invitedUser.id, account.email, account.role, c.env.JWT_SECRET, tokenTtl)
 

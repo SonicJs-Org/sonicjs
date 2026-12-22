@@ -94,6 +94,7 @@ import { userRoutes } from '../../routes/admin-users'
 const createOrderedMockDb = (results: Array<{ first?: any; run?: any; all?: any }>) => {
   let callIndex = 0
   return {
+    batch: vi.fn(async (statements: any[]) => Promise.all(statements.map((s) => s.run()))),
     prepare: vi.fn().mockImplementation(() => {
       const result = results[callIndex++] || {}
       const terminals = {
@@ -395,8 +396,9 @@ describe('Admin Users - Profile on Edit Page', () => {
 
       // No profile fields + no custom config → profile write skipped entirely.
       expect(writeProfileData).not.toHaveBeenCalled()
-      // Only 4 prepare calls: getRoles (role validation) + uniqueness check + column check + user update.
-      expect(mockDb.prepare.mock.calls.length).toBe(4)
+      // Only 6 prepare calls: getRoles (role validation) + uniqueness check + column check + user update
+      // + cancelling emailed sign-ins + when access starts.
+      expect(mockDb.prepare.mock.calls.length).toBe(6)
     })
 
     it('should write custom profile data even when no standard profile fields are set (issue #768)', async () => {

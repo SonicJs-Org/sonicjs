@@ -1,4 +1,4 @@
-import type { D1Database } from '@cloudflare/workers-types'
+import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types'
 import { APIError } from 'better-auth/api'
 import type { Bindings } from '../app'
 import type { ExtendBetterAuth, SonicJSAuth } from './config'
@@ -39,11 +39,37 @@ export async function isActiveAccount(db: D1Database, userId: string, issuedAt?:
  */
 export const nextAccessValidAfter = () => (Math.floor(Date.now() / 1000) + 1) * 1000
 
-/** Holds the response, for a second at most, so that whoever signs in after it is accepted. */
-export async function untilAccessValid(validAfter: number): Promise<void> {
+/** When the account was last switched on, in ms, or 0. Anything issued before it is refused. */
+export async function accessValidAfter(db: D1Database, userId: string): Promise<number> {
+  return (await readAccount(db, userId))?.access_valid_after ?? 0
+}
+
+/**
+ * Holds the response, for a second at most, so that whoever signs in after it is accepted.
+ * Call it last: a client that disconnects can cancel whatever is still to do.
+ */
+export async function untilAccessValid(db: D1Database, userId: string): Promise<void> {
+  const validAfter = await accessValidAfter(db, userId)
   for (let left = validAfter - Date.now(); left > 0; left = validAfter - Date.now()) {
     await new Promise((resolve) => setTimeout(resolve, left))
   }
+}
+
+/**
+ * Cancels emailed sign-in links and codes. Goes in the same batch as the status change, after it, and
+ * does nothing when an account that was already active is activated again.
+ */
+export function cancelEmailedSignIns(db: D1Database, userId: string, validAfter = 0): D1PreparedStatement {
+  return db
+    .prepare(
+      `DELETE FROM auth_verification WHERE EXISTS (
+         SELECT 1 FROM auth_user WHERE id = ? AND (is_active = 0 OR access_valid_after = ?) AND (
+           lower(auth_verification.identifier) IN ('sign-in-otp-' || lower(email), 'forget-password-otp-' || lower(email))
+           OR lower(CASE WHEN json_valid(auth_verification.value) THEN json_extract(auth_verification.value, '$.email') END) = lower(email)
+         )
+       )`,
+    )
+    .bind(userId, validAfter)
 }
 
 /** Refuses new sessions for inactive accounts. A plugin, so an app's own `databaseHooks` can't replace it. */

@@ -270,6 +270,7 @@ export class AuthManager {
     if (!token) return null
     const { JWT_SECRET, DB } = ((c.env as any) ?? {}) as { JWT_SECRET?: string; DB?: D1Database }
     const payload = await AuthManager.verifyToken(token, JWT_SECRET)
+    // A failed check is logged there and means "not signed in" here, so routes that also serve visitors keep working.
     if (payload && DB && !(await isActiveAccount(DB, payload.userId).catch(() => false))) return null
     return payload
   }

@@ -171,7 +171,7 @@ function buildDriver(sqlite: Database.Database, path: string): SqliteDriver {
       return tx(statements).map((changes) => ({
         results: [] as T[],
         success: true,
-        meta: { duration: 0, rows_read: 0, rows_written: changes, last_row_id: 0, changed_db: changes > 0, changes },
+        meta: { duration: 0, rows_read: 0, rows_written: changes, last_row_id: 0, changed_db: true, changes },
       }))
     },
 

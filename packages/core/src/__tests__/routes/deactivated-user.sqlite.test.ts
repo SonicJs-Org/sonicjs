@@ -397,6 +397,16 @@ describe('ending access from the Users screen', () => {
       expect(link()).toBeNull()
     })
 
+    it('is not made for an email address that changes meanwhile', async () => {
+      const { prepare } = db
+      db.prepare = ((sql: string) => {
+        if (/password_reset_token = \?/.test(sql)) db.raw.prepare(`UPDATE auth_user SET email = 'new@sonic.test' WHERE email = ?`).run(USER)
+        return prepare.call(db, sql)
+      }) as never
+      expect((await request()).status).toBe(200)
+      expect(db.raw.prepare(`SELECT password_reset_token AS t FROM auth_user WHERE email = 'new@sonic.test'`).get()).toEqual({ t: null })
+    })
+
     it('does not set a password when the user is deactivated while it is being used', async () => {
       await request()
       const { batch } = db
@@ -630,20 +640,48 @@ describe('ending access from the Users screen', () => {
       expect([res.status, await res.json()]).toEqual([400, expect.objectContaining({ code: 'INVALID_OTP' })])
     })
 
-    it('a code sent as a form, where an app allows that, is a wrong one too', async () => {
-      const { withoutInactiveCode } = await import('../../auth/account-status')
+    const formats: [string, () => { type?: string; body: BodyInit }][] = [
+      ['a form', () => ({ body: new URLSearchParams({ email: USER, otp: '123456' }) })],
+      ['a multipart form', () => ({
+        type: 'multipart/form-data; boundary="my-own"',
+        body: ['email', USER, 'otp', '123456'].reduce((text, part, i) => text + (i % 2 ? `\r\n\r\n${part}\r\n` : `--my-own\r\nContent-Disposition: form-data; name="${part}"`), '') + '--my-own--\r\n',
+      })],
+      ['plain text', () => ({ type: 'text/plain', body: JSON.stringify({ email: USER, otp: '123456' }) })],
+      ['JSON', () => ({ type: 'application/json', body: JSON.stringify({ email: USER, otp: '000000' }) })],
+    ]
+    const post = ({ type, body }: { type?: string; body: BodyInit }) =>
+      new Request(`${ORIGIN}/auth/sign-in/email-otp`, { method: 'POST', headers: { Origin: ORIGIN, ...(type ? { 'Content-Type': type } : {}) }, body })
+
+    it.each(formats)('sent as %s, are answered the same for an inactive account', async (name, format) => {
+      const answer = async () => {
+        const res = await app.fetch(post(format()), env, { waitUntil: () => {}, passThroughOnException: () => {} } as never)
+        return [res.status, await res.text()]
+      }
+      code('sign-in')
+      const active = await answer()
+      expect(active[0]).toBe(name === 'JSON' ? 400 : 415)
       await setActive(false)
-      const raw = new Request(`${ORIGIN}/auth/sign-in/email-otp`, {
-        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ email: USER, otp: '123456' }),
-      })
+      code('sign-in')
+      expect(await answer()).toEqual(active)
+    })
+
+    it.each(formats)('sent as %s, are replaced for an inactive account and stay readable, for apps that allow it', async (_name, format) => {
+      const { withoutInactiveCode } = await import('../../auth/account-status')
+      const { readBody } = await import('../../auth/passwordless-second-factor-guard')
       const { Hono } = await import('hono')
-      const probe = new Hono().post('*', async (c) => {
-        const request = await withoutInactiveCode(c as never)
-        return c.json({ type: request.headers.get('content-type'), body: await request.json() })
-      })
-      const seen = (await (await probe.fetch(raw, env)).json()) as { type: string; body: { email: string; otp: string } }
-      expect(seen).toMatchObject({ type: 'application/json', body: { email: USER } })
-      expect(seen.body.otp).not.toBe('123456')
+      await setActive(false)
+      const seen: unknown[] = []
+      const read = new Hono().post('*', async (c) => { seen.push(await readBody(c as never)); return c.text('') })
+      await new Hono().post('*', async (c) => read.fetch(await withoutInactiveCode(c as never))).fetch(post(format()), env)
+      expect(seen).toEqual([{ email: USER, otp: expect.stringMatching(/^[0-9a-f-]{36}$/) }])
+    })
+
+    it('do not create the account again once its invitation is cancelled', async () => {
+      invite()
+      link('link-token', 'invitee@sonic.test')
+      code('sign-in', 'invitee@sonic.test')
+      expect((await send('DELETE', '/admin/cancel-invitation/invitee', { cookie: admin })).status).toBe(200)
+      expect(pending()).toBe(0)
     })
 
     it('a wrong code is a wrong code when the app stores them encrypted', async () => {

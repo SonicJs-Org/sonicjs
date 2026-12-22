@@ -145,8 +145,21 @@ export async function withoutInactiveCode(c: Context<{ Bindings: Bindings }>): P
   if (!(await isInactiveEmail(c.env.DB, body.email))) return request
   const headers = new Headers(request.headers)
   headers.delete('content-length')
-  headers.set('content-type', 'application/json')
-  return new Request(request.url, { method: 'POST', headers, body: JSON.stringify({ ...body, otp: crypto.randomUUID() }) })
+  const wrong = { ...body, otp: crypto.randomUUID() }
+  // Sent on in the format it came in, with the same header: Better Auth refuses most and repeats the header in its answer.
+  const [type, ...parameters] = (headers.get('content-type') ?? '').split(';')
+  let text = JSON.stringify(wrong)
+  if (type!.trim().toLowerCase() === 'application/x-www-form-urlencoded') text = new URLSearchParams(wrong as never).toString()
+  if (type!.trim().toLowerCase() === 'multipart/form-data') {
+    const form = new FormData()
+    for (const [name, value] of Object.entries(wrong)) form.append(name, value as string)
+    const encoded = new Response(form)
+    const boundaryOf = (header: string) => /boundary="?([^";]+)/i.exec(header)?.[1] ?? ''
+    const boundary = boundaryOf(encoded.headers.get('content-type') ?? '')
+    text = (await encoded.text()).replaceAll(boundary, () => boundaryOf(parameters.join(';')))
+  }
+  // As bytes: a string without a content type would get one.
+  return new Request(request.url, { method: 'POST', headers, body: new TextEncoder().encode(text) })
 }
 
 /**

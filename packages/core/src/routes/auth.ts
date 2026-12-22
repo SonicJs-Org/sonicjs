@@ -1242,14 +1242,15 @@ authRoutes.post('/request-password-reset',
         password_reset_token = ?,
         password_reset_expires = ?,
         updated_at = ?
-      WHERE id = ? AND is_active = 1
+      WHERE id = ? AND is_active = 1 AND email = ?
     `)
 
     const stored = await updateStmt.bind(
       resetToken,
       resetExpires,
       Date.now(),
-      user.id
+      user.id,
+      user.email
     ).run()
     if (stored?.meta?.changes === 0) {
       return c.json({

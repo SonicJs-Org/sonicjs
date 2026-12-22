@@ -1588,11 +1588,16 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
 
     // Delete the user record (since they haven't activated yet)
     const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ? AND is_active = 0 AND invitation_token = ?`)
-    const deleted = await deleteStmt.bind(userId, invitedUser.invitation_token).run()
+    await ensureAccessValidAfterColumn(db)
+    const [, deleted] = await db.batch([
+      cancelPendingSignIns(db, userId), // an emailed link left over could create the account again
+      deleteStmt.bind(userId, invitedUser.invitation_token),
+    ])
     // Accepted, resent or removed since it was read above.
-    if (!deleted.meta.changes) {
+    if (!deleted!.meta.changes) {
       return c.json({ error: 'User not found or invitation not valid' }, 404)
     }
+    await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'), invitedUser.email)
 
     // Log the activity
     await logActivity(

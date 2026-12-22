@@ -16,13 +16,8 @@ import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
 import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
 import { cancelPendingSignIns, endUserAccess, nextAccessStart } from '../auth/account-status'
 
-/** An open invitation, or an invitee who was removed before ever using the account. */
-const CAN_BE_INVITED_AGAIN = `(
-  invitation_token IS NOT NULL
-  OR (invited_at IS NOT NULL AND accepted_invitation_at IS NULL AND password_hash IS NULL
-      AND email_verified = 0 AND access_valid_after IS NULL
-      AND NOT EXISTS (SELECT 1 FROM auth_account WHERE user_id = auth_user.id))
-)`
+/** Stops the link that was sent, while the invitee can still be invited again. Stays NULL without an invitation. */
+const WITHDRAWN_INVITATION = `invitation_token || '-' || hex(randomblob(16))`
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -214,7 +209,8 @@ userRoutes.put('/profile', async (c) => {
       UPDATE auth_user SET
         first_name = ?, last_name = ?, email = ?,
         phone = ?, bio = ?, timezone = ?, language = ?,
-        email_notifications = ?, updated_at = ?
+        email_notifications = ?, updated_at = ?,
+        password_reset_token = CASE WHEN email <> ? THEN NULL ELSE password_reset_token END
       WHERE id = ?
     `)
 
@@ -222,6 +218,7 @@ userRoutes.put('/profile', async (c) => {
       firstName, lastName, email,
       phone, bio, timezone, language,
       emailNotifications ? 1 : 0, Date.now(),
+      email, // a link sent to the old address stops working
       user!.userId
     ).run()
 
@@ -444,7 +441,7 @@ userRoutes.post('/profile/password', async (c) => {
     // Update user password (and the credential row Better Auth signs in with)
     const [changed] = await db.batch([
       db.prepare(`
-        UPDATE auth_user SET password_hash = ?, updated_at = ?
+        UPDATE auth_user SET password_hash = ?, password_reset_token = NULL, updated_at = ?
         WHERE id = ? AND is_active = 1 AND password_hash IS ?
       `).bind(newPasswordHash, Date.now(), user!.userId, userData.password_hash),
       ...syncCredentialPassword(db, user!.userId, newPasswordHash),
@@ -1186,7 +1183,7 @@ userRoutes.put('/users/:id', async (c) => {
         updated_at = ?,
         access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
         password_reset_token = CASE WHEN ? = 0 OR email <> ? THEN NULL ELSE password_reset_token END,
-        invitation_token = CASE WHEN is_active = 1 OR ? = 1 OR email <> ? THEN NULL ELSE invitation_token END
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL WHEN email <> ? THEN ${WITHDRAWN_INVITATION} ELSE invitation_token END
       WHERE id = ?
     `)
     const newActive = setsActive ? (isActive ? 1 : 0) : null
@@ -1211,7 +1208,7 @@ userRoutes.put('/users/:id', async (c) => {
       ...(newActive === null ? [] : [cancelPendingSignIns(db, userId, validAfter, previousEmail)]),
       ...(passwordHash === null ? [] : [
         db.prepare(`
-          UPDATE auth_user SET password_hash = ?, updated_at = ? WHERE id = ?
+          UPDATE auth_user SET password_hash = ?, password_reset_token = NULL, updated_at = ? WHERE id = ?
         `).bind(passwordHash, Date.now(), userId),
         ...syncCredentialPassword(db, userId, passwordHash),
       ]),
@@ -1297,7 +1294,7 @@ userRoutes.post('/users/:id/toggle', async (c) => {
         is_active = ?,
         access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
         password_reset_token = CASE WHEN ? = 0 THEN NULL ELSE password_reset_token END,
-        invitation_token = NULL, updated_at = ?
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE ${WITHDRAWN_INVITATION} END, updated_at = ?
       WHERE id = ?
     `)
     const flag = active ? 1 : 0
@@ -1306,7 +1303,7 @@ userRoutes.post('/users/:id/toggle', async (c) => {
     if (active) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
     const validAfter = active ? await nextAccessStart() : 0
     await db.batch([
-      toggleStmt.bind(flag, flag, validAfter, flag, Date.now(), userId),
+      toggleStmt.bind(flag, flag, validAfter, flag, flag, Date.now(), userId),
       cancelPendingSignIns(db, userId, validAfter),
     ])
     if (!active) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
@@ -1385,7 +1382,9 @@ userRoutes.delete('/users/:id', async (c) => {
     } else {
       // Soft delete - deactivate by setting is_active = 0
       const deleteStmt = db.prepare(`
-        UPDATE auth_user SET is_active = 0, invitation_token = NULL, password_reset_token = NULL, updated_at = ? WHERE id = ?
+        UPDATE auth_user SET is_active = 0, password_reset_token = NULL, updated_at = ?,
+          invitation_token = CASE WHEN is_active = 1 THEN NULL ELSE ${WITHDRAWN_INVITATION} END
+        WHERE id = ?
       `)
       await db.batch([deleteStmt.bind(Date.now(), userId), cancelPendingSignIns(db, userId)])
       await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
@@ -1512,7 +1511,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
     const userStmt = db.prepare(`
       SELECT id, email, first_name, last_name, role, invitation_token
       FROM auth_user 
-      WHERE id = ? AND is_active = 0 AND ${CAN_BE_INVITED_AGAIN}
+      WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL
     `)
     const invitedUser = await userStmt.bind(userId).first() as any
 
@@ -1529,7 +1528,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
         invitation_token = ?, 
         invited_at = ?, 
         updated_at = ?
-      WHERE id = ? AND is_active = 0 AND invitation_token IS ? AND ${CAN_BE_INVITED_AGAIN}
+      WHERE id = ? AND is_active = 0 AND invitation_token = ?
     `)
 
     const updated = await updateStmt.bind(

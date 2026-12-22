@@ -82,10 +82,25 @@ export const accountStatusPlugin = (db: D1Database) => {
       throw new APIError('FORBIDDEN', { code: 'ACCOUNT_DEACTIVATED', message: 'Account is deactivated' })
     }
   }
+  // Only the sign-ins: deleting the user has to delete the logins too.
+  const beforeDelete = async (account: { userId: string }, context?: { path?: string } | null) => {
+    if (context?.path === '/magic-link/verify' || context?.path === '/sign-in/email-otp') await before(account)
+  }
+  // Better Auth's own password reset stores the user's id. Not stored, its link doesn't work, and the answer is the same.
+  const beforeVerification = async ({ value }: { value: string }) => {
+    const inactive = await db.prepare('SELECT 1 FROM auth_user WHERE id = ? AND is_active = 0').bind(value).first()
+    return inactive ? false : undefined
+  }
   return {
     id: 'sonicjs-account-status',
     init: () => ({
-      options: { databaseHooks: { session: { create: { before } }, account: { create: { before }, delete: { before } } } },
+      options: {
+        databaseHooks: {
+          session: { create: { before } },
+          account: { create: { before }, delete: { before: beforeDelete } },
+          verification: { create: { before: beforeVerification } },
+        },
+      },
     }),
   }
 }
@@ -110,7 +125,12 @@ async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> 
   return row !== null && row.is_active !== 1
 }
 
-const CODE_PATHS = new Set(['/auth/sign-in/email-otp', '/auth/email-otp/reset-password', '/auth/email-otp/verify-email'])
+const CODE_PATHS = new Set([
+  '/auth/sign-in/email-otp',
+  '/auth/email-otp/check-verification-otp',
+  '/auth/email-otp/reset-password',
+  '/auth/email-otp/verify-email',
+])
 
 /**
  * The request with a wrong code in place of the one sent, if the account is inactive. A right one could
@@ -125,6 +145,7 @@ export async function withoutInactiveCode(c: Context<{ Bindings: Bindings }>): P
   if (!(await isInactiveEmail(c.env.DB, body.email))) return request
   const headers = new Headers(request.headers)
   headers.delete('content-length')
+  headers.set('content-type', 'application/json')
   return new Request(request.url, { method: 'POST', headers, body: JSON.stringify({ ...body, otp: crypto.randomUUID() }) })
 }
 

@@ -19,7 +19,7 @@ import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { bootstrapDocumentTypes } from '../services/document-types-seed'
 import { isDemoModeActive } from '../services/demo-mode'
-import { isActiveAccount, nextAccessStart } from '../auth/account-status'
+import { cancelPendingSignIns, endUserAccess, isActiveAccount, nextAccessStart } from '../auth/account-status'
 import { ensureAccessValidAfterColumn } from '../services/migrations'
 
 const JWT_SECRET_FALLBACK = 'your-super-secret-jwt-key-change-in-production'
@@ -1135,6 +1135,7 @@ authRoutes.post('/accept-invitation', async (c) => {
 
     // Activate user account (and sync credential row Better Auth signs in with)
     await ensureAccessValidAfterColumn(db)
+    await endUserAccess(c.env, invitedUser.id, new URL(c.req.url).origin, c.get('extendBetterAuth'))
     const validAfter = await nextAccessStart()
     const [activated] = await db.batch([
       db.prepare(`
@@ -1156,6 +1157,7 @@ authRoutes.post('/accept-invitation', async (c) => {
         token
       ),
       ...syncCredentialPassword(db, invitedUser.id as string, passwordHash),
+      cancelPendingSignIns(db, invitedUser.id, validAfter),
     ])
     // Read again: an administrator may have changed the account while the password was being hashed.
     const account = await db

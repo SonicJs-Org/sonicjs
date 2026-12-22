@@ -38,6 +38,7 @@ vi.mock('../../utils/sanitize', () => ({
 vi.mock('../../templates/pages/admin-user-edit.template', () => ({
   renderUserEditPage: (data: any) => JSON.stringify(data),
   renderWasActive: () => '',
+  renderActiveCheckbox: () => '',
   UserEditPageData: {},
   UserEditData: {},
   UserProfileData: {}

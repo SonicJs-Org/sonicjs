@@ -77,16 +77,6 @@ const INITIATE_PATHS: Record<string, Record<string, boolean>> = {
 const COMPLETE_PATHS = new Set(['/auth/sign-in/email-otp'])
 
 /**
- * Also refused for a deactivated account, but not for an enrolled one: a password reset by code signs
- * nobody in, yet would change the password the account has once it is reactivated.
- */
-const RESET_INITIATE_PATHS: Record<string, Record<string, boolean>> = {
-  '/auth/email-otp/request-password-reset': { success: true },
-  '/auth/forget-password/email-otp': { success: true },
-}
-const RESET_COMPLETE_PATHS = new Set(['/auth/email-otp/reset-password'])
-
-/**
  * Strip trailing slashes before matching.
  *
  * The guarded paths are compared exactly, and Hono's `/auth/*` catch-all happily matches
@@ -131,8 +121,10 @@ export async function guardPasswordlessSecondFactor(
   c: Context<{ Bindings: { DB: D1Database } }>
 ): Promise<Response | null> {
   const path = normalizeAuthPath(new URL(c.req.url).pathname)
-  const initiateResponse = new Map(Object.entries({ ...INITIATE_PATHS, ...RESET_INITIATE_PATHS })).get(path)
-  const isComplete = COMPLETE_PATHS.has(path) || RESET_COMPLETE_PATHS.has(path)
+  const initiateResponse = Object.prototype.hasOwnProperty.call(INITIATE_PATHS, path)
+    ? INITIATE_PATHS[path]
+    : undefined
+  const isComplete = COMPLETE_PATHS.has(path)
   if (!initiateResponse && !isComplete) return null
   if (c.req.method !== 'POST') return null
 
@@ -146,13 +138,6 @@ export async function guardPasswordlessSecondFactor(
 
   const email = typeof body.email === 'string' ? body.email.trim() : ''
   if (!email) return null
-
-  // Better Auth would drop an unverified account's password and links before its session is refused.
-  if (await isInactiveEmail(c.env.DB, email)) {
-    console.warn('[account-status] emailed sign-in or reset refused for an inactive account:', path)
-    return initiateResponse ? c.json(initiateResponse) : c.json(BA_INVALID_OTP, 400)
-  }
-  if (path in RESET_INITIATE_PATHS || RESET_COMPLETE_PATHS.has(path)) return null
 
   // Only the sign-in variant of send-verification-otp leads to a session.
   if (path === '/auth/email-otp/send-verification-otp' && body.type !== OTP_SIGN_IN_TYPE) {
@@ -180,17 +165,6 @@ export async function guardPasswordlessSecondFactor(
   return c.json(BA_INVALID_OTP, 400)
 }
 
-/** Whether the account Better Auth would use for this email is inactive, or can't be read. */
-async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> {
-  try {
-    const row = await db.prepare('SELECT is_active FROM auth_user WHERE email = lower(?)').bind(email).first<{ is_active: number }>()
-    return row !== null && row.is_active !== 1
-  } catch (error) {
-    console.error('[account-status] could not read the account', error)
-    return true
-  }
-}
-
 /**
  * Parse the request body as JSON, falling back to form encodings.
  *
@@ -200,7 +174,7 @@ async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> 
  * on `/sign-in/magic-link` or `/sign-in/email-otp`, or an app widens `allowedMediaTypes` through
  * `extendBetterAuth`, the block still applies instead of silently opening.
  */
-async function readBody(
+export async function readBody(
   c: Context<{ Bindings: { DB: D1Database } }>
 ): Promise<Record<string, unknown> | null> {
   const contentType = c.req.header('Content-Type') ?? ''

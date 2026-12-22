@@ -1,8 +1,10 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types'
 import { APIError } from 'better-auth/api'
+import type { Context } from 'hono'
 import type { Bindings } from '../app'
 import type { ExtendBetterAuth, SonicJSAuth } from './config'
 import { retryTransientD1 } from '../services/d1-retry'
+import { normalizeAuthPath, readBody } from './passwordless-second-factor-guard'
 
 type Account = { is_active: number; access_valid_after?: number | null }
 
@@ -60,7 +62,7 @@ export function cancelPendingSignIns(db: D1Database, userId: string, validAfter 
     .prepare(
       `DELETE FROM auth_verification WHERE EXISTS (
          SELECT 1 FROM auth_user WHERE id = ? AND (is_active = 0 OR access_valid_after = ?) AND (
-           lower(auth_verification.identifier) IN ('sign-in-otp-' || lower(email), 'forget-password-otp-' || lower(email))
+           lower(auth_verification.identifier) IN (${CODE_TYPES.map((type) => `'${type}-otp-' || lower(email)`).join(', ')})
            OR auth_verification.value = auth_user.id
            OR lower(CASE WHEN json_valid(auth_verification.value) THEN json_extract(auth_verification.value, '$.email') END) = lower(email)
          )
@@ -89,11 +91,41 @@ export const accountStatusPlugin = (db: D1Database) => ({
   }),
 })
 
+const CODE_TYPES = ['sign-in', 'forget-password', 'email-verification']
+
+/** Clears emailed codes through Better Auth, which also finds them when an app stores their identifiers hashed. */
+async function clearEmailedCodes(auth: SonicJSAuth, email: string): Promise<void> {
+  const { internalAdapter } = await auth.$context
+  for (const type of CODE_TYPES) await internalAdapter.deleteVerificationByIdentifier(`${type}-otp-${email.toLowerCase()}`)
+}
+
+/** Whether the account Better Auth would use for this email is inactive. Unknown emails are not. */
+export async function isInactiveEmail(db: D1Database, email: string): Promise<boolean> {
+  const row = await retryTransientD1(
+    () => db.prepare('SELECT is_active FROM auth_user WHERE email = lower(?)').bind(email).first<{ is_active: number }>(),
+    3,
+  )
+  return row !== null && row.is_active !== 1
+}
+
+const CODE_PATHS = new Set(['/auth/sign-in/email-otp', '/auth/email-otp/reset-password', '/auth/email-otp/verify-email'])
+
 /**
- * Clears a user's stored sessions, and the emailed codes cancelPendingSignIns can't recognise when an
- * app stores their identifiers hashed. isActiveAccount is what refuses the sessions, now and after reactivation.
+ * Drops an inactive account's codes before Better Auth handles a request that would use one: it could
+ * change the password, or delete it, before the session is refused. Better Auth then answers as it
+ * does for any wrong code, so nobody can tell that the account is inactive.
  */
-export async function endUserSessions(
+export async function dropCodesOfInactiveAccount(c: Context<{ Bindings: Bindings }>, auth: SonicJSAuth): Promise<void> {
+  if (c.req.method !== 'POST' || !CODE_PATHS.has(normalizeAuthPath(new URL(c.req.url).pathname))) return
+  const email = (await readBody(c as never))?.email
+  if (typeof email === 'string' && (await isInactiveEmail(c.env.DB, email))) await clearEmailedCodes(auth, email)
+}
+
+/**
+ * Clears an inactive user's emailed codes and stored sessions; does nothing while they are active. Only a clean-up for the sessions:
+ * isActiveAccount is what refuses them, now and after reactivation.
+ */
+export async function endUserAccess(
   env: Bindings,
   userId: string,
   baseURL: string,
@@ -101,14 +133,16 @@ export async function endUserSessions(
 ): Promise<void> {
   try {
     const { createAuth } = await import('./config')
-    const { internalAdapter } = await createAuth(env, extendBetterAuth, baseURL).$context
-    await internalAdapter.deleteUserSessions(userId)
-    const user = await env.DB.prepare('SELECT email FROM auth_user WHERE id = ?').bind(userId).first<{ email: string }>()
-    for (const type of user ? ['sign-in', 'forget-password'] : []) {
-      await internalAdapter.deleteVerificationByIdentifier(`${type}-otp-${user!.email.toLowerCase()}`)
-    }
+    const auth = createAuth(env, extendBetterAuth, baseURL)
+    const user = await env.DB.prepare('SELECT email FROM auth_user WHERE id = ? AND is_active = 0').bind(userId).first<{ email: string }>()
+    if (!user) return
+    const results = await Promise.allSettled([
+      clearEmailedCodes(auth, user.email),
+      auth.$context.then(({ internalAdapter }) => internalAdapter.deleteUserSessions(userId)),
+    ])
+    for (const result of results) if (result.status === 'rejected') throw result.reason
   } catch (error) {
-    console.error('[account-status] could not end sessions', error)
+    console.error('[account-status] could not end sessions or codes', error)
   }
 }
 

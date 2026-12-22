@@ -19,6 +19,8 @@ async function sendViaEmailPlugin(
   subject: string,
   html: string
 ): Promise<void> {
+  // Not sent, and not said so in the answer either: that would tell anyone the account is inactive.
+  if (await isInactiveEmail(db, to).catch(() => true)) return
   try {
     const row = (await db
       .prepare("SELECT settings FROM plugins WHERE id = 'email'")
@@ -56,7 +58,7 @@ import { twoFactor } from 'better-auth/plugins/two-factor'
 import { drizzle } from 'drizzle-orm/d1'
 import { authUser, authSession, authAccount, authVerification, authTwoFactor, authTenant, authTenantMember, authTenantInvitation, authTenantTeam } from '../db/schema'
 import { isRegistrationEnabled, isFirstUserRegistration } from '../services/auth-validation'
-import { accountStatusPlugin } from './account-status'
+import { accountStatusPlugin, isInactiveEmail } from './account-status'
 import { getTwoFactorPolicy } from './two-factor-settings'
 import { createSecondaryStorage } from './secondary-storage'
 import type { Bindings } from '../app'

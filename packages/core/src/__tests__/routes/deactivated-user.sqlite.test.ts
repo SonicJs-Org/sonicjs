@@ -468,6 +468,67 @@ describe('ending access from the Users screen', () => {
       expect(pending()).toBe(0)
     })
 
+    it.each(['the deactivation', 'the reactivation'])('stored hashed are cancelled by %s, even when KV fails', async (by) => {
+      app = createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, verification: { ...o.verification, storeIdentifier: 'hashed' } }) } } as never)
+      if (by === 'the reactivation') db.raw.prepare('UPDATE auth_user SET is_active = 0 WHERE email = ?').run(USER)
+      store('x', 'x')
+      db.raw.prepare('DELETE FROM auth_verification').run()
+      const hashed = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`sign-in-otp-${USER}`))).toString('base64url')
+      store(hashed, '123456:0')
+      // Ending the sessions fails; that must not keep the codes.
+      const { get } = env.CACHE_KV
+      let failed = 0
+      env.CACHE_KV.get = async (k: string) => {
+        if (k.includes(idOf(USER))) { failed++; throw new Error('KV down') }
+        return get(k)
+      }
+      await setActive(by === 'the reactivation')
+      env.CACHE_KV.get = get
+      expect(failed).toBeGreaterThan(0)
+      expect(pending()).toBe(0)
+    })
+
+    it('do not create the account again once it is permanently deleted', async () => {
+      link()
+      code('sign-in')
+      const id = idOf(USER)
+      expect((await send('DELETE', `/admin/users/${id}`, { cookie: admin, json: { hardDelete: true } })).status).toBe(200)
+      expect(cookies(await useLink())).toBe('')
+      expect(cookies(await useCode())).toBe('')
+      expect(db.raw.prepare('SELECT id FROM auth_user WHERE email = ?').get(USER)).toBeUndefined()
+    })
+
+    it('are answered the same for an inactive account as for an active one, whatever is sent', async () => {
+      const reset = '/auth/email-otp/reset-password'
+      const requests: [string, Record<string, unknown>][] = [
+        ['/auth/sign-in/magic-link', {}],
+        ['/auth/sign-in/magic-link', { callbackURL: 'https://evil.example' }],
+        ...['sign-in', 'forget-password', 'email-verification', 'change-email', 'bogus'].map(
+          (type): [string, Record<string, unknown>] => ['/auth/email-otp/send-verification-otp', { type }],
+        ),
+        ['/auth/email-otp/request-password-reset', {}],
+        ['/auth/forget-password/email-otp', {}],
+        ['/auth/sign-in/email-otp', { otp: '000000' }],
+        ['/auth/sign-in/email-otp', {}],
+        ['/auth/email-otp/verify-email', { otp: '000000' }],
+        [reset, { otp: '000000', password: 'x' }],
+        [reset, { otp: '000000', password: 'long-enough-password' }],
+        [reset, { otp: 1 }],
+      ]
+      const answers = async () => {
+        const all: unknown[] = []
+        for (const [path, body] of requests) {
+          db.raw.prepare('DELETE FROM auth_verification').run()
+          const res = await send('POST', path, { json: { email: USER, ...body } })
+          all.push([path, body, res.status, await res.text()])
+        }
+        return all
+      }
+      const active = await answers()
+      await setActive(false)
+      expect(await answers()).toEqual(active)
+    })
+
     it('include a sign-in that waits for its second factor', async () => {
       store('2fa-challenge', idOf(USER))
       store('2fa-other', idOf(ADMIN))
@@ -494,23 +555,32 @@ describe('ending access from the Users screen', () => {
     })
 
     it('are not sent to a deactivated user, and using one does not cost them their password', async () => {
+      const sent: unknown[] = []
+      vi.mocked(console.log).mockImplementation((...args) => { if (String(args[0]).includes('[Better Auth]') || args.some((a) => String(a).includes(USER))) sent.push(args) })
       await setActive(false)
       for (const [path, body, answer] of [
         ['/auth/sign-in/magic-link', { email: USER }, { status: true }],
         ['/auth/email-otp/send-verification-otp', { email: USER.toUpperCase(), type: 'sign-in' }, { success: true }],
         ['/auth/email-otp/send-verification-otp', { email: USER, type: 'forget-password' }, { success: true }],
+        ['/auth/email-otp/send-verification-otp', { email: USER, type: 'email-verification' }, { success: true }],
         ['/auth/email-otp/request-password-reset', { email: USER }, { success: true }],
         ['/auth/forget-password/email-otp', { email: USER }, { success: true }],
       ] as const) {
         const res = await send('POST', path, { json: body })
         expect([path, res.status, await res.json()]).toEqual([path, 200, answer])
       }
-      expect(pending()).toBe(0)
+      expect(sent).toEqual([])
+      db.raw.prepare('DELETE FROM auth_verification').run()
       code('sign-in')
-      code('forget-password')
       expect((await useCode()).status).toBe(400)
+      code('forget-password')
       expect((await resetByCode()).status).toBe(400)
+      code('email-verification')
+      expect((await send('POST', '/auth/email-otp/verify-email', { json: { email: USER, otp: '123456' } })).status).toBe(400)
+      expect(db.raw.prepare('SELECT email_verified AS v FROM auth_user WHERE email = ?').get(USER)).toEqual({ v: 0 })
       await setActive(true)
+      await send('POST', '/auth/sign-in/magic-link', { json: { email: USER } })
+      expect(sent).toHaveLength(1)
       expect(await passwordSignIn()).toBe(200)
     })
   })
@@ -554,7 +624,11 @@ describe('ending access from the Users screen', () => {
     it('does not lock out an invitee who accepted meanwhile', async () => {
       invite()
       await acceptInvitation()
-      expect(await (await save('invitee', '0', false)).text()).toContain('was activated after you opened this page')
+      const kept = await (await save('invitee', '0', false)).text()
+      expect(kept).toContain('was activated after you opened this page')
+      // The page now shows the account as it is, so the next save can switch it off.
+      expect(kept).toContain('name="was_active" value="1"')
+      expect(kept).toContain('value="1" checked hx-swap-oob="true"')
       expect((await send('POST', '/auth/sign-in/email', { json: { email: 'invitee@sonic.test', password: PASSWORD } })).status).toBe(200)
     })
 
@@ -569,6 +643,7 @@ describe('ending access from the Users screen', () => {
     it('still changes the status when the admin changed the box, twice from the same page', async () => {
       const off = await (await save(idOf(USER), '1', false)).text()
       expect(off).toContain('name="was_active" value="0" hx-swap-oob="true"')
+      expect(off).toContain('id="is_active" name="is_active" value="1"  hx-swap-oob="true"')
       expect((await signIn(USER)).status).toBe(403)
       expect(await (await save(idOf(USER), '0', true)).text()).toContain('User updated successfully!')
       expect((await signIn(USER)).status).toBe(200)

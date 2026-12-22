@@ -224,6 +224,16 @@ function renderTenantMembershipsSection(
     </details>`
 }
 
+/** The status the form was opened with. Saving swaps in a new one, because the page stays open. */
+export function renderWasActive(isActive: boolean, swap = false): string {
+  return `<input type="hidden" id="was_active" name="was_active" value="${isActive ? '1' : '0'}"${swap ? ' hx-swap-oob="true"' : ''} />`
+}
+
+/** Swapped in after saving too, so the box shows the status that was kept. */
+export function renderActiveCheckbox(isActive: boolean, swap = false): string {
+  return `<input type="checkbox" id="is_active" name="is_active" value="1" ${isActive ? 'checked' : ''}${swap ? ' hx-swap-oob="true"' : ''} class="col-start-1 row-start-1 appearance-none rounded border border-zinc-950/10 dark:border-white/10 bg-white dark:bg-white/5 checked:border-indigo-500 checked:bg-indigo-500 indeterminate:border-indigo-500 indeterminate:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:border-zinc-950/5 dark:disabled:border-white/5 disabled:bg-zinc-950/10 dark:disabled:bg-white/10 disabled:checked:bg-zinc-950/10 dark:disabled:checked:bg-white/10 forced-colors:appearance-auto" />`
+}
+
 export function renderUserEditPage(data: UserEditPageData): string {
   const pageContent = `
     <div>
@@ -272,6 +282,7 @@ export function renderUserEditPage(data: UserEditPageData): string {
         <div class="lg:col-span-2">
           <div class="rounded-xl bg-white dark:bg-zinc-900 shadow-sm ring-1 ring-zinc-950/5 dark:ring-white/10 p-8">
             <form id="user-edit-form" hx-put="/admin/users/${data.userToEdit.id}" hx-target="#form-messages">
+              ${renderWasActive(data.userToEdit.isActive)}
 
               <!-- Basic Information -->
               <div class="mb-8">
@@ -394,14 +405,7 @@ export function renderUserEditPage(data: UserEditPageData): string {
                   <div class="flex gap-3">
                     <div class="flex h-6 shrink-0 items-center">
                       <div class="group grid size-4 grid-cols-1">
-                        <input
-                          type="checkbox"
-                          id="is_active"
-                          name="is_active"
-                          value="1"
-                          ${data.userToEdit.isActive ? 'checked' : ''}
-                          class="col-start-1 row-start-1 appearance-none rounded border border-zinc-950/10 dark:border-white/10 bg-white dark:bg-white/5 checked:border-indigo-500 checked:bg-indigo-500 indeterminate:border-indigo-500 indeterminate:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:border-zinc-950/5 dark:disabled:border-white/5 disabled:bg-zinc-950/10 dark:disabled:bg-white/10 disabled:checked:bg-zinc-950/10 dark:disabled:checked:bg-white/10 forced-colors:appearance-auto"
-                        />
+                        ${renderActiveCheckbox(data.userToEdit.isActive)}
                         <svg viewBox="0 0 14 14" fill="none" class="pointer-events-none col-start-1 row-start-1 size-3.5 self-center justify-self-center stroke-white group-has-[:disabled]:stroke-zinc-950/25 dark:group-has-[:disabled]:stroke-white/25">
                           <path d="M3 8L6 11L11 3.5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="opacity-0 group-has-[:checked]:opacity-100" />
                           <path d="M3 7H11" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="opacity-0 group-has-[:indeterminate]:opacity-100" />

@@ -56,6 +56,7 @@ import { twoFactor } from 'better-auth/plugins/two-factor'
 import { drizzle } from 'drizzle-orm/d1'
 import { authUser, authSession, authAccount, authVerification, authTwoFactor, authTenant, authTenantMember, authTenantInvitation, authTenantTeam } from '../db/schema'
 import { isRegistrationEnabled, isFirstUserRegistration } from '../services/auth-validation'
+import { accountStatusPlugin } from './account-status'
 import { getTwoFactorPolicy } from './two-factor-settings'
 import { createSecondaryStorage } from './secondary-storage'
 import type { Bindings } from '../app'
@@ -416,7 +417,10 @@ export function createAuth(env: Bindings, extendBetterAuth?: ExtendBetterAuth, r
     )
   }
 
-  return betterAuth(options as Parameters<typeof betterAuth>[0])
+  return betterAuth({
+    ...options,
+    plugins: [...(options.plugins ?? []), accountStatusPlugin(env.DB)],
+  } as Parameters<typeof betterAuth>[0])
 }
 
 export type SonicJSAuth = ReturnType<typeof createAuth>

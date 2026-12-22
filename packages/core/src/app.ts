@@ -55,6 +55,7 @@ import { stripePlugin } from './plugins/core-plugins/stripe-plugin'
 import { formsPlugin } from './plugins/core-plugins/forms-plugin'
 import { requireAuth, requireRole, requireRbac, AuthManager } from './middleware/auth'
 import { createAuth } from './auth/config'
+import { isActiveAccount, withoutInactiveCode, withoutSession } from './auth/account-status'
 import { guardPasswordlessSecondFactor } from './auth/passwordless-second-factor-guard'
 import { adminRbacRoutes } from './routes/admin-rbac'
 import { pluginMenuMiddleware } from './middleware/plugin-menu'
@@ -128,6 +129,10 @@ export interface Variables {
     iat: number
   }
   session?: { id: string; userId: string; token: string; expiresAt: number; createdAt: number; updatedAt: number }
+  /** The request's session belongs to a deactivated account, or could not be checked. */
+  sessionRefused?: boolean
+  /** The app's Better Auth options, for routes that build their own instance. */
+  extendBetterAuth?: import('./auth/config').ExtendBetterAuth
   rbacPerms?: string[]
   requestId?: string
   startTime?: number
@@ -543,12 +548,20 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // the Better Auth session so existing requireAuth/requireRole and every
   // c.get('user') consumer keep working unchanged.
   app.use('*', async (c, next) => {
+    c.set('extendBetterAuth', config.auth?.extendBetterAuth)
+    // Refused until shown otherwise, so a failed lookup or check refuses too.
+    c.set('sessionRefused', true)
     try {
       const reqUrl = new URL(c.req.url)
       const requestBaseURL = `${reqUrl.protocol}//${reqUrl.host}`
       const auth = createAuth(c.env, config.auth?.extendBetterAuth, requestBaseURL)
       const session = await auth.api.getSession({ headers: c.req.raw.headers })
-      if (session?.user) {
+      if (!session?.user) {
+        c.set('sessionRefused', false)
+      } else if (!(await isActiveAccount(c.env.DB, session.user.id, new Date(session.session.createdAt).getTime()))) {
+        await (await auth.$context).internalAdapter.deleteSession(session.session.token)
+      } else {
+        c.set('sessionRefused', false)
         const u = session.user as { id: string; email: string; role?: string; isSuperAdmin?: boolean }
         const s = session.session as {
           id: string; userId: string; token: string
@@ -595,7 +608,7 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
         try {
           const secret = (c.env as any)?.JWT_SECRET
           const payload = await AuthManager.verifyToken(token, secret)
-          if (payload) {
+          if (payload && (await isActiveAccount(c.env.DB, payload.userId, payload.iat * 1000))) {
             c.set('user', {
               userId: payload.userId,
               email: payload.email,
@@ -846,7 +859,10 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
     const reqUrl = new URL(c.req.url)
     const requestBaseURL = `${reqUrl.protocol}//${reqUrl.host}`
     const auth = createAuth(c.env, config.auth?.extendBetterAuth, requestBaseURL)
-    return auth.handler(c.req.raw)
+    const request = await withoutInactiveCode(c as never)
+    // Signing out stays possible: it only ends the session.
+    const hideSession = c.get('sessionRefused') && reqUrl.pathname !== '/auth/sign-out'
+    return auth.handler(hideSession ? await withoutSession(request, auth) : request)
   })
 
   // Test cleanup routes (only for development/test environments)

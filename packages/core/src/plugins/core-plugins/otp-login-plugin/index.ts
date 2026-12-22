@@ -13,6 +13,7 @@ import type { DefinedPlugin } from '../../sdk/define-plugin'
 import { OTPService, type OTPSettings } from './otp-service'
 import { renderOTPEmail } from './email-templates'
 import { AuthManager } from '../../../middleware'
+import { isActiveAccount } from '../../../auth/account-status'
 import { getEmailService, hasEmailService } from '../../../services/email/email-service-singleton'
 import { getJwtExpirySecondsFromDb } from '../../../middleware/auth'
 import { hasVerifiedSecondFactor } from '../../../auth/second-factor-guard'
@@ -114,18 +115,13 @@ function buildOtpApi(): Hono {
         WHERE email = ?
       `).bind(normalizedEmail).first() as any
 
+      // An inactive account gets a code like any other, so nobody can tell; /verify refuses it.
       if (!user && !settings.allowNewUserRegistration) {
         // Don't reveal if user exists or not (security)
         return c.json({
           message: 'If an account exists for this email, you will receive a verification code shortly.',
           expiresIn: settings.codeExpiryMinutes * 60
         })
-      }
-
-      if (user && !user.is_active) {
-        return c.json({
-          error: 'This account has been deactivated.'
-        }, 403)
       }
 
       // Get IP and user agent
@@ -287,6 +283,10 @@ function buildOtpApi(): Hono {
         return c.json({
           error: 'Account is deactivated'
         }, 403)
+      }
+      // A code from before the account was last reactivated.
+      if (!(await isActiveAccount(db, user.id, verification.createdAt))) {
+        return c.json({ error: 'Invalid or expired code' }, 401)
       }
 
       // Second-factor gate. This route mints a session WITHOUT Better Auth, so BA's second-factor

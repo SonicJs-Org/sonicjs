@@ -4,7 +4,7 @@ import { sanitizeInput } from '../utils/sanitize'
 import { renderProfilePage, renderAvatarImage, type UserProfile, type ProfilePageData } from '../templates/pages/admin-profile.template'
 import { renderAlert } from '../templates/components/alert.template'
 import { renderActivityLogsPage, type ActivityLogsPageData, type ActivityLog } from '../templates/pages/admin-activity-logs.template'
-import { renderUserEditPage, type UserEditPageData, type UserEditData, type UserProfileData } from '../templates/pages/admin-user-edit.template'
+import { renderActiveCheckbox, renderUserEditPage, renderWasActive, type UserEditPageData, type UserEditData, type UserProfileData } from '../templates/pages/admin-user-edit.template'
 import { renderUserNewPage, type UserNewPageData } from '../templates/pages/admin-user-new.template'
 import { renderUsersListPage, type UsersListPageData, type User } from '../templates/pages/admin-users-list.template'
 import type { Bindings, Variables } from '../app'
@@ -13,7 +13,11 @@ import { TenantService, VALID_MEMBER_ROLES } from '../plugins/core-plugins/multi
 import { RbacService } from '../services/rbac'
 import { syncCredentialPassword } from '../auth/credential-account'
 import { MAX_PASSWORD_LENGTH } from '../services/auth-validation'
-import { ensureTwoFactorRequiredColumn } from '../services/migrations'
+import { ensureAccessValidAfterColumn, ensureTwoFactorRequiredColumn } from '../services/migrations'
+import { cancelPendingSignIns, endUserAccess, nextAccessStart } from '../auth/account-status'
+
+/** Stops the link that was sent, while the invitee can still be invited again. Stays NULL without an invitation. */
+const WITHDRAWN_INVITATION = `invitation_token || '-' || hex(randomblob(16))`
 
 const userRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -205,7 +209,8 @@ userRoutes.put('/profile', async (c) => {
       UPDATE auth_user SET
         first_name = ?, last_name = ?, email = ?,
         phone = ?, bio = ?, timezone = ?, language = ?,
-        email_notifications = ?, updated_at = ?
+        email_notifications = ?, updated_at = ?,
+        password_reset_token = CASE WHEN email <> ? THEN NULL ELSE password_reset_token END
       WHERE id = ?
     `)
 
@@ -213,6 +218,7 @@ userRoutes.put('/profile', async (c) => {
       firstName, lastName, email,
       phone, bio, timezone, language,
       emailNotifications ? 1 : 0, Date.now(),
+      email, // a link sent to the old address stops working
       user!.userId
     ).run()
 
@@ -433,13 +439,15 @@ userRoutes.post('/profile/password', async (c) => {
     ).run()
 
     // Update user password (and the credential row Better Auth signs in with)
-    await db.batch([
+    const [changed] = await db.batch([
       db.prepare(`
-        UPDATE auth_user SET password_hash = ?, updated_at = ?
-        WHERE id = ?
-      `).bind(newPasswordHash, Date.now(), user!.userId),
+        UPDATE auth_user SET password_hash = ?, password_reset_token = NULL, updated_at = ?
+        WHERE id = ? AND is_active = 1 AND password_hash IS ?
+      `).bind(newPasswordHash, Date.now(), user!.userId, userData.password_hash),
       ...syncCredentialPassword(db, user!.userId, newPasswordHash),
     ])
+    // Deactivated, or given another password, while this one was being hashed.
+    if (changed?.meta?.changes === 0) throw new Error('the account changed meanwhile')
 
     // Log the activity
     await logActivity(
@@ -1078,6 +1086,9 @@ userRoutes.put('/users/:id', async (c) => {
     const validRoles = (await new RbacService(db).getRoles()).map((r) => r.id)
     const role = validRoles.includes(roleInput) ? roleInput : (validRoles[0] ?? 'admin')
     const isActive = formData.get('is_active') === '1'
+    // What the form showed when it was opened: an unchanged box must not undo a change made since.
+    const wasActive = formData.get('was_active')
+    const setsActive = wasActive === null || (wasActive === '1') !== isActive
     const emailVerified = formData.get('email_verified') === '1'
 
     // Optional password change
@@ -1098,6 +1109,10 @@ userRoutes.put('/users/:id', async (c) => {
         return c.html(renderAlert({ type: 'error', message: errorMessages, dismissible: true }), 400)
       }
       sanitizedCustom = sanitized
+    }
+
+    if (userId === user!.userId && !isActive) {
+      return c.html(renderAlert({ type: 'error', message: 'You cannot deactivate your own account.', dismissible: true }))
     }
 
     // Validate required fields
@@ -1160,30 +1175,45 @@ userRoutes.put('/users/:id', async (c) => {
     }
 
     // Update user (removed bio - now in profile)
+    await ensureAccessValidAfterColumn(db)
     const updateStmt = db.prepare(`
       UPDATE auth_user SET
         first_name = ?, last_name = ?, email = ?,
-        phone = ?, role = ?, is_active = ?, email_verified = ?,
-        updated_at = ?
+        phone = ?, role = ?, is_active = COALESCE(?, is_active), email_verified = ?,
+        updated_at = ?,
+        access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
+        password_reset_token = CASE WHEN ? = 0 OR email <> ? THEN NULL ELSE password_reset_token END,
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL WHEN email <> ? THEN ${WITHDRAWN_INVITATION} ELSE invitation_token END
       WHERE id = ?
     `)
+    const newActive = setsActive ? (isActive ? 1 : 0) : null
 
-    await updateStmt.bind(
+    // The password goes with the status, so a reactivated account never has the old one.
+    const passwordHash = newPassword ? await AuthManager.hashPassword(newPassword) : null
+    const origin = new URL(c.req.url).origin
+    const previousEmail = (await db.prepare('SELECT email FROM auth_user WHERE id = ?').bind(userId).first<{ email: string }>())?.email
+    if (newActive === 1) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
+    const validAfter = newActive === 1 ? await nextAccessStart() : 0
+    const update = updateStmt.bind(
       firstName, lastName, email,
-      phone, role, isActive ? 1 : 0, emailVerified ? 1 : 0,
-      Date.now(), userId
-    ).run()
-
-    // Update password if provided (and the credential row Better Auth signs in with)
-    if (newPassword) {
-      const passwordHash = await AuthManager.hashPassword(newPassword)
-      await db.batch([
+      phone, role, newActive, emailVerified ? 1 : 0,
+      Date.now(),
+      newActive, validAfter,
+      newActive, email, // a link sent to the old address stops working
+      newActive, email, // only a pending invitee who stays inactive keeps their invitation
+      userId
+    )
+    await db.batch([
+      update,
+      ...(newActive === null ? [] : [cancelPendingSignIns(db, userId, validAfter, previousEmail)]),
+      ...(passwordHash === null ? [] : [
         db.prepare(`
-          UPDATE auth_user SET password_hash = ?, updated_at = ? WHERE id = ?
+          UPDATE auth_user SET password_hash = ?, password_reset_token = NULL, updated_at = ? WHERE id = ?
         `).bind(passwordHash, Date.now(), userId),
         ...syncCredentialPassword(db, userId, passwordHash),
-      ])
-    }
+      ]),
+    ])
+    if (newActive === 0) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'), previousEmail)
 
     // Check if any profile field has data
     const hasProfileData = profileDisplayName
@@ -1204,12 +1234,18 @@ userRoutes.put('/users/:id', async (c) => {
       c.req.header('user-agent')
     )
 
-    return c.html(renderAlert({
-      type: 'success',
-      message: 'User updated successfully!',
-      dismissible: true,
-      className: 'mb-4'
-    }))
+    const stored = setsActive
+      ? null
+      : await db.prepare('SELECT is_active FROM auth_user WHERE id = ?').bind(userId).first<{ is_active: number }>()
+    const nowActive = stored ? Boolean(stored.is_active) : isActive
+    const message = nowActive === isActive
+      ? 'User updated successfully!'
+      : `User updated. Their account was ${nowActive ? 'activated' : 'deactivated'} after you opened this page, and that was kept.`
+    return c.html(
+      renderAlert({ type: 'success', message, dismissible: true, className: 'mb-4' }) +
+        renderWasActive(nowActive, true) +
+        renderActiveCheckbox(nowActive, true)
+    )
 
   } catch (error) {
     console.error('User update error:', error)
@@ -1230,8 +1266,11 @@ userRoutes.post('/users/:id/toggle', async (c) => {
   const userId = c.req.param('id')
 
   try {
-    const body = await c.req.json().catch(() => ({ active: true }))
-    const active = body.active === true
+    const body = await c.req.json().catch(() => null)
+    const active = body?.active
+    if (typeof active !== 'boolean') {
+      return c.json({ error: '"active" must be true or false' }, 400)
+    }
 
     // Prevent self-deactivation
     if (userId === user!.userId && !active) {
@@ -1249,10 +1288,25 @@ userRoutes.post('/users/:id/toggle', async (c) => {
     }
 
     // Toggle user status
+    await ensureAccessValidAfterColumn(db)
     const toggleStmt = db.prepare(`
-      UPDATE auth_user SET is_active = ?, updated_at = ? WHERE id = ?
+      UPDATE auth_user SET
+        is_active = ?,
+        access_valid_after = CASE WHEN is_active = 0 AND ? = 1 THEN ? ELSE access_valid_after END,
+        password_reset_token = CASE WHEN ? = 0 THEN NULL ELSE password_reset_token END,
+        invitation_token = CASE WHEN is_active = 1 OR ? = 1 THEN NULL ELSE ${WITHDRAWN_INVITATION} END, updated_at = ?
+      WHERE id = ?
     `)
-    await toggleStmt.bind(active ? 1 : 0, Date.now(), userId).run()
+    const flag = active ? 1 : 0
+    const origin = new URL(c.req.url).origin
+    // Also before activating: codes left from when the account was inactive must not work once it isn't.
+    if (active) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
+    const validAfter = active ? await nextAccessStart() : 0
+    await db.batch([
+      toggleStmt.bind(flag, flag, validAfter, flag, flag, Date.now(), userId),
+      cancelPendingSignIns(db, userId, validAfter),
+    ])
+    if (!active) await endUserAccess(c.env, userId, origin, c.get('extendBetterAuth'))
 
     // Log the activity
     await logActivity(
@@ -1301,12 +1355,17 @@ userRoutes.delete('/users/:id', async (c) => {
       return c.json({ error: 'User not found' }, 404)
     }
 
+    await ensureAccessValidAfterColumn(db)
     if (hardDelete) {
       // Hard delete - permanently remove from database
-      const deleteStmt = db.prepare(`
-        DELETE FROM auth_user WHERE id = ?
-      `)
-      await deleteStmt.bind(userId).run()
+      // Switched off first, because an emailed link left over could create the account again. In one
+      // batch, so that a delete the database refuses changes nothing.
+      await db.batch([
+        db.prepare('UPDATE auth_user SET is_active = 0 WHERE id = ?').bind(userId),
+        cancelPendingSignIns(db, userId),
+        db.prepare('DELETE FROM auth_user WHERE id = ?').bind(userId),
+      ])
+      await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'), userToDelete.email)
 
       // Log the activity
       await logActivity(
@@ -1323,9 +1382,12 @@ userRoutes.delete('/users/:id', async (c) => {
     } else {
       // Soft delete - deactivate by setting is_active = 0
       const deleteStmt = db.prepare(`
-        UPDATE auth_user SET is_active = 0, updated_at = ? WHERE id = ?
+        UPDATE auth_user SET is_active = 0, password_reset_token = NULL, updated_at = ?,
+          invitation_token = CASE WHEN is_active = 1 THEN NULL ELSE ${WITHDRAWN_INVITATION} END
+        WHERE id = ?
       `)
-      await deleteStmt.bind(Date.now(), userId).run()
+      await db.batch([deleteStmt.bind(Date.now(), userId), cancelPendingSignIns(db, userId)])
+      await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'))
 
       // Log the activity
       await logActivity(
@@ -1445,6 +1507,7 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
 
   try {
     // Check if user exists and is invited but not active
+    await ensureAccessValidAfterColumn(db)
     const userStmt = db.prepare(`
       SELECT id, email, first_name, last_name, role, invitation_token
       FROM auth_user 
@@ -1465,15 +1528,20 @@ userRoutes.post('/resend-invitation/:id', async (c) => {
         invitation_token = ?, 
         invited_at = ?, 
         updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND is_active = 0 AND invitation_token = ?
     `)
 
-    await updateStmt.bind(
+    const updated = await updateStmt.bind(
       newInvitationToken,
       Date.now(),
       Date.now(),
-      userId
+      userId,
+      invitedUser.invitation_token
     ).run()
+    // Removed, accepted or resent since it was read above.
+    if (!updated.meta.changes) {
+      return c.json({ error: 'User not found or invitation not valid' }, 404)
+    }
 
     // Log the activity
     await logActivity(
@@ -1509,7 +1577,7 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
   try {
     // Check if user exists and is invited but not active
     const userStmt = db.prepare(`
-      SELECT id, email FROM auth_user 
+      SELECT id, email, invitation_token FROM auth_user 
       WHERE id = ? AND is_active = 0 AND invitation_token IS NOT NULL
     `)
     const invitedUser = await userStmt.bind(userId).first() as any
@@ -1519,8 +1587,17 @@ userRoutes.delete('/cancel-invitation/:id', async (c) => {
     }
 
     // Delete the user record (since they haven't activated yet)
-    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ?`)
-    await deleteStmt.bind(userId).run()
+    const deleteStmt = db.prepare(`DELETE FROM auth_user WHERE id = ? AND is_active = 0 AND invitation_token = ?`)
+    await ensureAccessValidAfterColumn(db)
+    const [, deleted] = await db.batch([
+      cancelPendingSignIns(db, userId), // an emailed link left over could create the account again
+      deleteStmt.bind(userId, invitedUser.invitation_token),
+    ])
+    // Accepted, resent or removed since it was read above.
+    if (!deleted!.meta.changes) {
+      return c.json({ error: 'User not found or invitation not valid' }, 404)
+    }
+    await endUserAccess(c.env, userId, new URL(c.req.url).origin, c.get('extendBetterAuth'), invitedUser.email)
 
     // Log the activity
     await logActivity(

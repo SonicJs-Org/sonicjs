@@ -37,6 +37,8 @@ vi.mock('../../utils/sanitize', () => ({
 // Mock template modules — return JSON-stringified data for inspection
 vi.mock('../../templates/pages/admin-user-edit.template', () => ({
   renderUserEditPage: (data: any) => JSON.stringify(data),
+  renderWasActive: () => '',
+  renderActiveCheckbox: () => '',
   UserEditPageData: {},
   UserEditData: {},
   UserProfileData: {}
@@ -93,6 +95,7 @@ import { userRoutes } from '../../routes/admin-users'
 const createOrderedMockDb = (results: Array<{ first?: any; run?: any; all?: any }>) => {
   let callIndex = 0
   return {
+    batch: vi.fn(async (statements: any[]) => Promise.all(statements.map((s) => s.run()))),
     prepare: vi.fn().mockImplementation(() => {
       const result = results[callIndex++] || {}
       const terminals = {
@@ -367,7 +370,8 @@ describe('Admin Users - Profile on Edit Page', () => {
       mockDb = createOrderedMockDb([
         { all: { results: [] } },       // call 0: RbacService.getRoles() — no custom roles
         { first: null },                // call 1: uniqueness check, no conflict
-        { run: { success: true } }      // call 2: UPDATE users SET ...
+        { all: { results: [] } },       // call 2: is auth_user.access_valid_after there?
+        { run: { success: true } }      // call 3: UPDATE users SET ...
       ])
 
       app = createApp(mockDb)
@@ -393,8 +397,9 @@ describe('Admin Users - Profile on Edit Page', () => {
 
       // No profile fields + no custom config → profile write skipped entirely.
       expect(writeProfileData).not.toHaveBeenCalled()
-      // Only 3 prepare calls: getRoles (role validation) + uniqueness check + user update.
-      expect(mockDb.prepare.mock.calls.length).toBe(3)
+      // Only 6 prepare calls: getRoles (role validation) + uniqueness check + column check + user update
+      // + the old email + cancelling pending sign-ins.
+      expect(mockDb.prepare.mock.calls.length).toBe(6)
     })
 
     it('should write custom profile data even when no standard profile fields are set (issue #768)', async () => {

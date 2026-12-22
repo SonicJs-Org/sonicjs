@@ -1,4 +1,5 @@
 import { D1Database } from '@cloudflare/workers-types'
+import { accessValidAfter, isActiveAccount } from '../../../../auth/account-status'
 import type { Document, QueryableField } from '../../../../schemas/document'
 import { createDocumentSchema } from '../../../../schemas/document'
 import { DocumentsService } from '../../../../services/documents'
@@ -91,15 +92,16 @@ export class ApiKeyService {
     })
   }
 
-  /** Count a user's active (non-revoked) keys — used to enforce the per-user cap. */
+  /** Count a user's usable keys (not revoked, not from before a reactivation) — used to enforce the per-user cap. */
   async countForUser(userId: string): Promise<number> {
     const row = await this.db
       .prepare(
         `SELECT COUNT(*) AS c FROM documents
          WHERE type_id = 'api_key' AND tenant_id = ? AND is_current_draft = 1
-           AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0`,
+           AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0
+           AND created_at * 1000 >= ?`,
       )
-      .bind(this.tenantId, userId)
+      .bind(this.tenantId, userId, await accessValidAfter(this.db, userId))
       .first<{ c: number }>()
     return row?.c ?? 0
   }
@@ -138,16 +140,17 @@ export class ApiKeyService {
     return { id: doc.rootId, key: secret, name, prefix, expiresAt }
   }
 
-  /** List a user's non-revoked keys (metadata only — never the secret or hash). */
+  /** List the keys countForUser counts (metadata only — never the secret or hash). */
   async list(userId: string): Promise<ApiKeySummary[]> {
     const res = await this.db
       .prepare(
         `SELECT root_id, data, created_at FROM documents
          WHERE type_id = 'api_key' AND tenant_id = ? AND is_current_draft = 1
            AND deleted_at IS NULL AND q_apikey_user_id = ? AND q_apikey_revoked = 0
+           AND created_at * 1000 >= ?
          ORDER BY created_at DESC`,
       )
-      .bind(this.tenantId, userId)
+      .bind(this.tenantId, userId, await accessValidAfter(this.db, userId))
       .all<{ root_id: string; data: string; created_at: number }>()
 
     return (res.results ?? []).map((row) => {
@@ -184,7 +187,7 @@ export class ApiKeyService {
 
   /**
    * Resolve a presented secret to its owning user, or null. Rejects unknown,
-   * revoked, expired keys and inactive users. Best-effort updates lastUsedAt.
+   * revoked, expired keys, inactive users and keys from before a user was last reactivated. Best-effort updates lastUsedAt.
    */
   async resolve(secret: string): Promise<ResolvedApiKeyUser | null> {
     if (!secret || !secret.startsWith(KEY_PREFIX)) return null
@@ -192,23 +195,23 @@ export class ApiKeyService {
 
     const keyRow = await this.db
       .prepare(
-        `SELECT root_id, data FROM documents
+        `SELECT root_id, data, created_at FROM documents
          WHERE type_id = 'api_key' AND tenant_id = ? AND is_current_draft = 1 AND deleted_at IS NULL
            AND q_apikey_hash = ? AND q_apikey_revoked = 0
          LIMIT 1`,
       )
       .bind(this.tenantId, keyHash)
-      .first<{ root_id: string; data: string }>()
+      .first<{ root_id: string; data: string; created_at: number }>()
     if (!keyRow) return null
 
     const d = JSON.parse(keyRow.data) as Record<string, any>
     if (d.expiresAt != null && Date.now() > Number(d.expiresAt)) return null
 
     const user = await this.db
-      .prepare(`SELECT id, email, role, is_active, is_super_admin FROM auth_user WHERE id = ?`)
+      .prepare(`SELECT id, email, role, is_super_admin FROM auth_user WHERE id = ?`)
       .bind(d.userId)
-      .first<{ id: string; email: string; role: string; is_active: number; is_super_admin: number }>()
-    if (!user || user.is_active !== 1) return null
+      .first<{ id: string; email: string; role: string; is_super_admin: number }>()
+    if (!user || !(await isActiveAccount(this.db, user.id, keyRow.created_at * 1000))) return null
 
     // Best-effort usage stamp; never block auth on a write failure.
     try {

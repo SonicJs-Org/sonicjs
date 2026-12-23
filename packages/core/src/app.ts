@@ -109,6 +109,15 @@ export interface Bindings {
   JWT_EXPIRES_IN?: string
   JWT_REFRESH_GRACE_SECONDS?: string
   BUCKET_NAME?: string
+  /**
+   * Optional base URL for serving media. When set, a media item's `public_url`
+   * is built as `${MEDIA_PUBLIC_BASE}/${r2_key}` instead of the default
+   * `https://pub-${BUCKET_NAME}.r2.dev/${r2_key}` (media API) or
+   * `/files/${r2_key}` (admin / derived URLs). Use this to serve media from a
+   * custom domain, CDN, or a Worker route while keeping the R2 bucket private.
+   * May be absolute (`https://cdn.example.com/media`) or root-relative (`/media`).
+   */
+  MEDIA_PUBLIC_BASE?: string
   GOOGLE_MAPS_API_KEY?: string
   BETTER_AUTH_SECRET?: string
   BETTER_AUTH_URL?: string

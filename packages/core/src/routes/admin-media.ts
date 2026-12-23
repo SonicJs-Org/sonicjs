@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware'
 import { renderMediaLibraryPage, MediaLibraryPageData, FolderStats, TypeStats } from '../templates/pages/admin-media-library.template'
 import { renderMediaFileDetails, MediaFileDetailsData } from '../templates/components/media-file-details.template'
 import { MediaFile, renderMediaGrid } from '../templates/components/media-grid.template'
-import { MediaDocumentService, mediaDocToFile } from '../services/media-documents'
+import { MediaDocumentService, mediaDocToFile, mediaUploadedAt, deriveMediaPublicUrl, findReferencedR2Keys } from '../services/media-documents'
 import { getRequestTenant } from '../services/document-request-context'
 import { PluginService } from '../services/plugin-service'
 import type { Bindings, Variables } from '../app'
@@ -53,7 +53,7 @@ adminMediaRoutes.get('/', async (c) => {
 
     const mediaSvc = new MediaDocumentService(c.env.DB, getRequestTenant(c))
     const { files, total, folders: folderAgg, types: typeAgg } = await mediaSvc.list({ folder, type, limit, offset })
-    const mediaFiles: MediaFile[] = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles: MediaFile[] = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     const pageData: MediaLibraryPageData = {
       files: mediaFiles,
@@ -91,7 +91,7 @@ adminMediaRoutes.get('/selector', async (c) => {
 
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
     const { files } = await mediaSvc.list({ search: search.trim() || undefined, limit: 24 })
-    const mediaFiles = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     // Render media selector grid
     return c.html(html`
@@ -190,7 +190,7 @@ adminMediaRoutes.get('/search', async (c) => {
     
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
     const { files } = await mediaSvc.list({ folder, type, search: search.trim() || undefined, limit: 24 })
-    const mediaFiles = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     // Render through the same component the page uses, not a second copy of the card markup.
     // The local copy this replaced interpolated `original_name`, `alt`, `public_url` and `tags`
@@ -226,10 +226,12 @@ adminMediaRoutes.get('/:id/details', async (c) => {
     }
 
     const d = doc.data as Record<string, any>
-    const base = mediaDocToFile(doc)
+    const base = mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE })
     const file: MediaFile & { width?: number; height?: number; folder: string; uploadedAt: string } = {
       ...base,
-      uploadedAt: new Date((doc.createdAt ?? 0) * 1000).toLocaleString(),
+      // Immutable payload upload time, not the revision's created_at (which
+      // resets when a move/metadata edit replaces the published row).
+      uploadedAt: new Date(mediaUploadedAt(doc) * 1000).toLocaleString(),
       width: d.width ?? undefined,
       height: d.height ?? undefined,
       folder: d.folder ?? 'uploads',
@@ -350,7 +352,8 @@ adminMediaRoutes.post('/upload', async (c) => {
         const fileId = doc.rootId
 
         // R12: also write legacy media row (decommission after read-flip is stable).
-        const publicUrl = `/files/${r2Key}`
+        // MEDIA_PUBLIC_BASE override; defaults to the /files/<r2Key> serving route.
+        const publicUrl = deriveMediaPublicUrl(r2Key, { publicBase: c.env.MEDIA_PUBLIC_BASE })
         const thumbnailUrl = file.type.startsWith('image/') ? publicUrl : null
         try {
           await c.env.DB.prepare(`
@@ -522,28 +525,117 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
     const allMediaStmt = db.prepare('SELECT id, r2_key, filename FROM media WHERE deleted_at IS NULL')
     const { results: allMedia } = await allMediaStmt.all<{ id: string; r2_key: string; filename: string }>()
 
-    // Find media files referenced in document content.
-    const contentStmt = db.prepare("SELECT data FROM documents WHERE tenant_id = ? AND deleted_at IS NULL").bind(getRequestTenant(c))
+    // Find media files referenced in document content. Exclude media_asset
+    // documents: their payload contains their own r2Key, which is not a
+    // content reference. A reference may use any URL base — legacy /files/,
+    // the configured MEDIA_PUBLIC_BASE, or r2.dev — so match on the r2_key
+    // itself (see findReferencedR2Keys), not one known prefix; otherwise files
+    // selected into content via a configured base look unused and get deleted.
+    const contentStmt = db.prepare("SELECT data FROM documents WHERE tenant_id = ? AND type_id != 'media_asset' AND deleted_at IS NULL").bind(getRequestTenant(c))
     const { results: contentRecords } = await contentStmt.all<{ data: unknown }>()
+    const contentStrings = (contentRecords || [])
+      .filter(record => record.data)
+      .map(record => typeof record.data === 'string' ? record.data : JSON.stringify(record.data))
 
-    // Extract all media URLs from content
-    const referencedUrls = new Set<string>()
-    for (const record of contentRecords || []) {
-      if (record.data) {
-        const dataStr = typeof record.data === 'string' ? record.data : JSON.stringify(record.data)
-        // Find all /files/ URLs in the content
-        const urlMatches = dataStr.matchAll(/\/files\/([^\s"',]+)/g)
-        for (const match of urlMatches) {
-          referencedUrls.add(match[1]!)
-        }
+    // Find media files whose legacy key is unreferenced. The reference index
+    // is built once and scans each content string a single time, however
+    // many media files there are, instead of rescanning all content per file.
+    const mediaRows = allMedia || []
+    const referencedKeys = findReferencedR2Keys(contentStrings, mediaRows.map(file => file.r2_key))
+    const candidates = mediaRows.filter((file) => !referencedKeys.has(file.r2_key))
+
+    // Resolve each candidate's canonical media_asset document before
+    // deleting anything: its rootId is not reliably the legacy row id (the
+    // legacy backfill generates a fresh rootId), so soft-deleting by file.id
+    // would leave a backfilled asset's document pointing at the deleted
+    // object. A null document is a genuine legacy-only row, unless the
+    // filename matched several documents ambiguously — then which document
+    // is this asset is unknown and the file is left untouched. A lookup
+    // failure likewise aborts that file. Resolution also has to precede
+    // the reference decision: a partially completed move can leave the
+    // document and the legacy row pointing at different keys, and the
+    // selector serves the document's current key, so content may reference
+    // that key while the legacy row's key looks unused. Checking only the
+    // legacy key would delete a used asset from the library.
+    const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
+    const errors: Array<{ filename: string; error: string }> = []
+    const resolved: Array<{
+      file: (typeof candidates)[number]
+      canonical: Awaited<ReturnType<typeof mediaSvc.findCanonicalForLegacy>>
+      canonicalKey: string
+    }> = []
+
+    // Batch-resolve every candidate's canonical document before the loop:
+    // the resolver's unindexed json_extract predicates would otherwise
+    // rescan the tenant's media documents once per file during a large
+    // cleanup. A batch failure fails every candidate closed (nothing is
+    // deleted) rather than deleting around unresolved documents. The
+    // namesake check likewise uses the rows already loaded above instead
+    // of a query per file.
+    let resolutions: Awaited<ReturnType<typeof mediaSvc.resolveCanonicalForLegacyBatch>> = []
+    try {
+      resolutions = await mediaSvc.resolveCanonicalForLegacyBatch(
+        candidates.map(file => ({ legacyId: file.id, r2Keys: [file.r2_key], filename: file.filename })),
+      )
+    } catch (error) {
+      console.error('Failed to resolve media documents for cleanup:', error)
+      for (const file of candidates) {
+        errors.push({
+          filename: file.filename,
+          error: error instanceof Error ? error.message : 'Unknown error'
+        })
       }
     }
+    const filenameCounts = new Map<string, number>()
+    for (const file of mediaRows) {
+      if (file.filename) filenameCounts.set(file.filename, (filenameCounts.get(file.filename) ?? 0) + 1)
+    }
 
-    // Find unreferenced media files
-    const mediaRows = allMedia || []
-    const unusedFiles = mediaRows.filter((file) => !referencedUrls.has(file.r2_key))
+    candidates.forEach((file, index) => {
+      const resolution = resolutions[index]
+      if (!resolution) return // batch failure already reported per file above
+      try {
+        const { document: canonical, ambiguousFilename } = resolution
+        if (ambiguousFilename) {
+          throw new Error('Multiple media documents share this filename; cannot reconcile media document')
+        }
+        // A filename-only match must not be claimed when another legacy row
+        // shares the filename; the association would be a guess.
+        const canonicalData = (canonical?.data ?? {}) as Record<string, any>
+        if (
+          canonical &&
+          canonical.rootId !== file.id &&
+          canonicalData.legacyMediaId !== file.id &&
+          canonicalData.r2Key !== file.r2_key &&
+          file.filename &&
+          (filenameCounts.get(file.filename) ?? 0) > 1
+        ) {
+          throw new Error('Multiple files share this filename; cannot reconcile media document')
+        }
+        resolved.push({
+          file,
+          canonical,
+          canonicalKey: typeof canonicalData.r2Key === 'string' ? canonicalData.r2Key : '',
+        })
+      } catch (error) {
+        console.error(`Failed to delete ${file.filename}:`, error)
+        errors.push({
+          filename: file.filename,
+          error: error instanceof Error ? error.message : 'Unknown error'
+        })
+      }
+    })
 
-    if (unusedFiles.length === 0) {
+    // Keep any candidate whose document's current key is referenced, even
+    // though its legacy key is not. One more single-pass index over just
+    // those keys, not a rescan per file.
+    const referencedCanonicalKeys = findReferencedR2Keys(
+      contentStrings,
+      resolved.map(({ canonicalKey }) => canonicalKey),
+    )
+    const unusedFiles = resolved.filter(({ canonicalKey }) => !referencedCanonicalKeys.has(canonicalKey))
+
+    if (unusedFiles.length === 0 && errors.length === 0) {
       return c.html(html`
         <div class="bg-blue-100 border border-blue-400 text-blue-700 px-4 py-3 rounded">
           No unused media files found. All files are referenced in content.
@@ -558,14 +650,23 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
 
     // Delete unused files from R2 and database
     let deletedCount = 0
-    const errors = []
 
-    for (const file of unusedFiles) {
+    for (const { file, canonical, canonicalKey } of unusedFiles) {
       try {
-        // Delete from R2
+        // Delete from R2 (idempotent, so a retry after a later step fails is
+        // safe). When the document and legacy row diverged, both objects are
+        // this asset's and both are unreferenced, so remove both instead of
+        // leaking the document's copy.
         await c.env.MEDIA_BUCKET.delete(file.r2_key)
+        if (canonicalKey && canonicalKey !== file.r2_key) {
+          await c.env.MEDIA_BUCKET.delete(canonicalKey)
+        }
 
-        // Soft delete in database
+        // Soft-delete the canonical document before the legacy row: if this
+        // fails, the legacy row still lists the file and cleanup can be
+        // retried; the reverse order would strand the document.
+        if (canonical) await mediaSvc.softDeleteRoot(canonical.rootId)
+
         const deleteStmt = db.prepare('UPDATE media SET deleted_at = ? WHERE id = ?')
         await deleteStmt.bind(Math.floor(Date.now() / 1000), file.id).run()
 

@@ -185,6 +185,7 @@ interface Bindings {
   IMAGES_API_TOKEN?: string   // Cloudflare Images token
   ENVIRONMENT?: string        // Environment name (dev, staging, prod)
   BUCKET_NAME?: string        // R2 bucket name
+  MEDIA_PUBLIC_BASE?: string  // Optional public base URL for media (custom domain / CDN / Worker route)
 
   // AI Search bindings (optional)
   AI?: any                    // Workers AI binding
@@ -236,6 +237,7 @@ Runtime configuration via environment variables.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `BUCKET_NAME` | - | R2 bucket name |
+| `MEDIA_PUBLIC_BASE` | - | Optional base URL prepended to a media item's R2 key to build its `public_url` (e.g. `https://cdn.example.com` for an R2 custom domain; a path prefix such as `https://cdn.example.com/media` or `/media` only works if that prefix/route actually serves the bucket's keys, e.g. via a rewrite or Worker route). When unset, media API uploads use `https://pub-{BUCKET_NAME}.r2.dev/{key}` (`BUCKET_NAME` itself defaults to `sonicjs-media-dev`, i.e. `https://pub-sonicjs-media-dev.r2.dev/{key}`) and admin/derived URLs use `/files/{key}`. Changing it does not rewrite already-stored `public_url` values — only newly uploaded or moved media and URLs derived at read time use the new base |
 | `MAX_FILE_SIZE` | `10485760` | Max upload size (bytes) |
 | `ALLOWED_FILE_TYPES` | `image/*,video/*,application/pdf` | Allowed MIME types |
 

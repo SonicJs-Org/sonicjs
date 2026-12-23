@@ -75,4 +75,36 @@ describe('HookSystem recursion guard (async-execution-scoped)', () => {
     await hs.execute('content:before:create', {})
     expect(seen).toEqual(['before', 'after', 'before', 'after'])
   })
+
+  it('does not suppress a nested execution on a DIFFERENT hook system', async () => {
+    const a = new HookSystemImpl()
+    const b = new HookSystemImpl()
+    const seen: string[] = []
+    b.register('content:before:create', async (d: any) => { seen.push('b'); return d })
+    a.register('content:before:create', async (d: any) => {
+      seen.push('a')
+      await b.execute('content:before:create', d) // independent bus: must run
+      return d
+    })
+    await a.execute('content:before:create', {})
+    expect(seen).toEqual(['a', 'b'])
+  })
+
+  it('lets a handler schedule a delayed dispatch of the same hook after it finishes', async () => {
+    const hs = new HookSystemImpl()
+    let calls = 0
+    let delayed: Promise<unknown> | undefined
+    hs.register('content:after:create', async (d: any) => {
+      calls++
+      if (calls === 1) {
+        // Inherits the ALS context of the first execution, but runs after it
+        // settles — a retry/follow-up, not recursion.
+        delayed = new Promise((resolve) => setTimeout(() => resolve(hs.execute('content:after:create', d)), 5))
+      }
+      return d
+    })
+    await hs.execute('content:after:create', {})
+    await delayed
+    expect(calls).toBe(2)
+  })
 })

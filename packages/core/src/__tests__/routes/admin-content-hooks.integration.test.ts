@@ -52,8 +52,6 @@ function form(obj: Record<string, string>) {
   return fd
 }
 
-// after-hooks are fire-and-forget; give the queued dispatch a chance to run.
-const flush = () => new Promise((r) => setTimeout(r, 20))
 
 describe('admin-content lifecycle hooks — integration', () => {
   let db: any
@@ -67,6 +65,10 @@ describe('admin-content lifecycle hooks — integration', () => {
     return payload
   }
   const fired = (event: string) => events.filter((e) => e.event === event)
+  // after-hooks are fire-and-forget; wait for the expected dispatch instead of
+  // sleeping a fixed interval (timing-dependent under load).
+  const waitForEvent = (event: string, count = 1) =>
+    vi.waitFor(() => expect(fired(event)).toHaveLength(count))
 
   beforeEach(async () => {
     db = createTestD1()
@@ -104,7 +106,8 @@ describe('admin-content lifecycle hooks — integration', () => {
 
     const res = await createPost('hooked')
     expect([200, 302]).toContain(res.status)
-    await flush()
+    await waitForEvent('content:after:create')
+    await waitForEvent('content:after:publish')
 
     const rootId = rootOf('hooked')
     expect(rootId).toBeTruthy()
@@ -163,7 +166,8 @@ describe('admin-content lifecycle hooks — integration', () => {
 
     // draft → published: publish transition fires.
     expect([200, 302]).toContain((await update('published')).status)
-    await flush()
+    await waitForEvent('content:after:update')
+    await waitForEvent('content:after:publish')
     expect(draftData(rootId).og_image).toBe('/og/evolving-v2.png')
     expect(fired('content:after:update')).toHaveLength(1)
     expect(fired('content:after:update')[0].payload).toMatchObject({ collection: 'blog_post', id: rootId })
@@ -171,7 +175,7 @@ describe('admin-content lifecycle hooks — integration', () => {
 
     // Already published → saving again is an update, not a new publish.
     expect([200, 302]).toContain((await update('published')).status)
-    await flush()
+    await waitForEvent('content:after:update', 2)
     expect(fired('content:after:update')).toHaveLength(2)
     expect(fired('content:after:publish')).toHaveLength(1)
   })
@@ -203,7 +207,7 @@ describe('admin-content lifecycle hooks — integration', () => {
       body: form({ collection: COLL, referrer: '' }),
     })
     expect([200, 302]).toContain(res.status)
-    await flush()
+    await waitForEvent('content:after:delete')
     expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id=? AND is_current_draft=1').get(rootId).deleted_at).not.toBeNull()
 
     // Delete payloads carry the current draft's data (cleanup use cases),
@@ -236,7 +240,7 @@ describe('admin-content lifecycle hooks — integration', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.success).toBe(true)
-    await flush()
+    await waitForEvent('content:after:create')
 
     expect(draftData(body.id).duplicated).toBe(true)
     const after = fired('content:after:create')
@@ -265,7 +269,7 @@ describe('admin-content lifecycle hooks — integration', () => {
       body: form({ title: 'Doc Post', slug: 'doc-post', 'data[author]': 'Ada' }),
     })
     expect([200, 302]).toContain(created.status)
-    await flush()
+    await waitForEvent('content:after:create')
     const rootId = rootOf('doc-post')
     expect(rootId).toBeTruthy()
     expect(draftData(rootId).derived).toBe('from-hook')
@@ -278,7 +282,7 @@ describe('admin-content lifecycle hooks — integration', () => {
       body: form({ _method: 'PUT', title: 'Doc Post', slug: 'doc-post', 'data[author]': 'Ada' }),
     })
     expect([200, 302]).toContain(saved.status)
-    await flush()
+    await waitForEvent('content:after:update')
     expect(draftData(rootId).derived).toBe('updated-by-hook')
     expect(fired('content:after:update')).toHaveLength(1)
 
@@ -286,7 +290,7 @@ describe('admin-content lifecycle hooks — integration', () => {
     const draftId = db.raw.prepare('SELECT id FROM documents WHERE root_id=? AND is_current_draft=1').get(rootId).id
     const published = await app.request(`/admin/content/documents/blog_post/${draftId}/publish`, { method: 'POST' })
     expect([200, 302]).toContain(published.status)
-    await flush()
+    await waitForEvent('content:after:publish')
     expect(fired('content:after:publish')).toHaveLength(1)
     expect(fired('content:after:publish')[0].payload.id).toBe(rootId)
 
@@ -296,10 +300,79 @@ describe('admin-content lifecycle hooks — integration', () => {
       body: form({ referrer: '' }),
     })
     expect([200, 302]).toContain(deleted.status)
-    await flush()
+    await waitForEvent('content:after:delete')
     expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id=? AND is_current_draft=1').get(rootId).deleted_at).not.toBeNull()
     expect(fired('content:before:delete')).toHaveLength(1)
     expect(fired('content:before:delete')[0].payload.data.author).toBe('Ada')
     expect(fired('content:after:delete')).toHaveLength(1)
+  })
+
+  it('submitted data fields named title/slug/status are preserved, not overwritten by the envelope', async () => {
+    hooks.register('content:before:create', record('content:before:create'))
+    const res = await app.request('/admin/content/documents/blog_post/new', {
+      method: 'POST',
+      body: form({
+        title: 'Envelope Title', slug: 'envelope-slug',
+        'data[title]': 'Field Title', 'data[slug]': 'field-slug', 'data[status]': 'review',
+        'data[author]': 'Ada',
+      }),
+    })
+    expect([200, 302]).toContain(res.status)
+    const rootId = rootOf('envelope-slug')
+    expect(rootId).toBeTruthy()
+    const data = draftData(rootId)
+    expect(data.title).toBe('Field Title')
+    expect(data.slug).toBe('field-slug')
+    expect(data.status).toBe('review')
+    // The submitted fields shadow the envelope values in the payload too.
+    expect(fired('content:before:create')[0].payload.data.status).toBe('review')
+  })
+
+  it('deleting an already soft-deleted root does not fire delete hooks again', async () => {
+    await createPost('twice-deleted')
+    const rootId = rootOf('twice-deleted')
+    hooks.register('content:before:delete', record('content:before:delete'))
+    hooks.register('content:after:delete', record('content:after:delete'))
+
+    const first = await app.request(`/admin/content/documents/blog_post/${rootId}/delete`, {
+      method: 'POST', body: form({ referrer: '' }),
+    })
+    expect([200, 302]).toContain(first.status)
+    await waitForEvent('content:after:delete')
+
+    // Double submit on both delete surfaces: no second before/after pair.
+    await app.request(`/admin/content/documents/blog_post/${rootId}/delete`, {
+      method: 'POST', body: form({ referrer: '' }),
+    })
+    await app.request(`/admin/content/${rootId}/delete`, {
+      method: 'POST', body: form({ collection: COLL, referrer: '' }),
+    })
+    expect(fired('content:before:delete')).toHaveLength(1)
+    expect(fired('content:after:delete')).toHaveLength(1)
+  })
+
+  it('CRITICAL before:create on the document route re-renders with a 400; nothing is written', async () => {
+    hooks.register('content:before:create', async () => { throw new Error('CRITICAL: no') })
+    const res = await app.request('/admin/content/documents/blog_post/new', {
+      method: 'POST',
+      body: form({ title: 'Nope', slug: 'nope', 'data[author]': 'Ada' }),
+    })
+    expect(res.status).toBe(400)
+    expect(await res.text()).toContain('Write cancelled by plugin')
+    expect(rootOf('nope')).toBeUndefined()
+  })
+
+  it('CRITICAL before:delete on the document route redirects back to the edit page with the message', async () => {
+    await createPost('held')
+    const rootId = rootOf('held')
+    hooks.register('content:before:delete', async () => { throw new Error('CRITICAL: legal hold') })
+    const res = await app.request(`/admin/content/documents/blog_post/${rootId}/delete`, {
+      method: 'POST', body: form({ referrer: '' }),
+    })
+    expect(res.status).toBe(302)
+    const location = res.headers.get('location') ?? ''
+    expect(location).toContain(`/admin/content/documents/blog_post/${rootId}/edit?message=`)
+    expect(decodeURIComponent(location)).toContain('Delete cancelled by plugin')
+    expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id=? AND is_current_draft=1').get(rootId).deleted_at).toBeNull()
   })
 })

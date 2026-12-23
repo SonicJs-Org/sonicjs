@@ -17,9 +17,16 @@ import { HookSystem, HookHandler, PluginHook, HookContext } from '../types'
 // Loaded dynamically (same pattern as utils/request-trace) so builds without
 // nodejs_compat still bundle; where AsyncLocalStorage is unavailable we fall
 // back to the previous instance-level Set guard rather than no guard at all.
+// One entry per in-flight execute() call. `owner` scopes the guard to a single
+// HookSystemImpl (independent hook buses sharing this module-level storage must
+// not suppress each other), and `active` is cleared when the execution settles
+// so an async callback a handler scheduled for later (which inherits this ALS
+// context) is not mistaken for recursion after the original call finished.
+type HookExecutionEntry = { owner: HookSystemImpl; hookName: string; active: boolean }
+
 type HookExecutionStorage = {
-  run<R>(store: Set<string>, fn: () => R): R
-  getStore(): Set<string> | undefined
+  run<R>(store: Set<HookExecutionEntry>, fn: () => R): R
+  getStore(): Set<HookExecutionEntry> | undefined
 }
 
 let hookExecutionStoragePromise: Promise<HookExecutionStorage | null> | null = null
@@ -76,15 +83,21 @@ export class HookSystemImpl implements HookSystem {
 
     const storage = await loadHookExecutionStorage()
     if (storage) {
-      // Prevent infinite recursion — only within the SAME async execution chain.
+      // Prevent infinite recursion — only within the SAME async execution chain,
+      // on THIS hook system, while that execution is still running.
       const stack = storage.getStore()
-      if (stack?.has(hookName)) {
+      if (stack && [...stack].some((e) => e.owner === this && e.hookName === hookName && e.active)) {
         console.warn(`Hook recursion detected for: ${hookName}`)
         return data
       }
+      const entry: HookExecutionEntry = { owner: this, hookName, active: true }
       const nextStack = new Set(stack)
-      nextStack.add(hookName)
-      return storage.run(nextStack, () => this.runHandlers(hookName, hooks, data, context))
+      nextStack.add(entry)
+      try {
+        return await storage.run(nextStack, () => this.runHandlers(hookName, hooks, data, context))
+      } finally {
+        entry.active = false
+      }
     }
 
     // No AsyncLocalStorage (no nodejs_compat): instance-level guard. Concurrent
@@ -187,10 +200,10 @@ export class HookSystemImpl implements HookSystem {
    * Clear all hooks (useful for testing)
    */
   clear(): void {
+    // Registrations only: clearing execution state here would drop the
+    // recursion guard for executions still in flight. Each execute() removes
+    // its own fallback entry in its finally block.
     this.hooks.clear()
-    // Only the no-AsyncLocalStorage fallback keeps execution state to clear;
-    // the ALS guard is scoped per async execution chain.
-    this.executing.clear()
   }
 
   /**

@@ -389,7 +389,7 @@ async function getDocBackingType(db: D1Database, collectionName?: string | null)
 async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: string, rootId: string): Promise<string | Response | null> {
   // Prefer the current draft row so the delete hooks below can carry its data.
   const docDel = await db
-    .prepare("SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? ORDER BY is_current_draft DESC LIMIT 1")
+    .prepare("SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? AND deleted_at IS NULL ORDER BY is_current_draft DESC LIMIT 1")
     .bind(rootId, tenantId).first() as any
 
   const docDelType = docDel ? await getDocBackingType(db, docDel.type_id) : null
@@ -405,10 +405,10 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
   // Unlike the API (which sends data: {}), the payload carries the current
   // draft's data so handlers can clean up derived assets keyed by its fields.
   const deleteData = {
-    ...parseStoredData(docDel.data),
     title: docDel.title,
     slug: docDel.slug,
     status: docDel.status,
+    ...parseStoredData(docDel.data),
   }
   try {
     await dispatchHookEvent(
@@ -544,9 +544,12 @@ type ContentBeforeEvent = 'content:before:create' | 'content:before:update' | 'c
 /**
  * Run a before-hook and return the data to persist. The payload's `data`
  * carries title/slug/status merged in (matching the API payload) so handlers
- * can see them; envelope keys that were not part of the submitted data are
- * stripped back out afterwards, so merely dispatching the hook does not change
- * the stored data shape, and rewriting payload.data.title/slug/status does not
+ * can see them — but submitted data fields with those names are ordinary
+ * fields and shadow the envelope values (the API's merge order), so saving
+ * never overwrites them with the document's title/slug/status. Envelope keys
+ * that were not part of the submitted data are stripped back out afterwards,
+ * so merely dispatching the hook does not change the stored data shape, and
+ * rewriting an envelope-only payload.data.title/slug/status does not
  * rename/republish the document (same as the API — extraction is a separate
  * design question). Throws when a handler cancels with a CRITICAL error.
  */
@@ -564,10 +567,10 @@ async function runContentBeforeHook(
   }
 ): Promise<Record<string, any>> {
   const payloadData: Record<string, unknown> = {
-    ...opts.data,
     title: opts.title ?? opts.data.title,
     slug: opts.slug ?? opts.data.slug,
     status: opts.status,
+    ...opts.data,
   }
   const beforePayload = await dispatchHookEvent(
     c,
@@ -2590,11 +2593,19 @@ adminContentRoutes.post('/documents/:typeId/new', async (c) => {
     if (denied) return denied
     const formData = await c.req.formData()
     const { title, slug, data } = parseDocFormData(formData, docType.queryableFields)
-    // content:before:create (in-band) — a CRITICAL throw lands in the catch
-    // below, which re-renders the form with the cancellation as its message.
-    const hookData = await runContentBeforeHook(c, 'content:before:create', {
-      collection: typeId, title, slug, status: 'draft', data, user,
-    }).catch((err) => { throw new Error(`Write cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`) })
+    // content:before:create (in-band) — a CRITICAL throw cancels: re-render
+    // the form with the cancellation as its message and a 400, so the response
+    // is distinguishable from a successful create (the generic catch below
+    // re-renders form errors with a 200).
+    let hookData: Record<string, any>
+    try {
+      hookData = await runContentBeforeHook(c, 'content:before:create', {
+        collection: typeId, title, slug, status: 'draft', data, user,
+      })
+    } catch (err) {
+      const message = `Write cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`
+      return c.html(renderDocumentFormPage({ docType, isEdit: false, user: userCtx(c), message, messageType: 'error' }), 400)
+    }
     const doc = await svc.create(createDocumentSchema.parse({
       typeId, tenantId, locale: 'default',
       title: title ?? undefined, slug: slug ?? undefined, data: hookData,
@@ -2692,9 +2703,7 @@ adminContentRoutes.post('/documents/:typeId/:documentId/publish', async (c) => {
     const { svc, docType } = await getDocService(db, typeId, tenantId)
     const denied = await refuseWrite(c, db, docType, row.root_id, ['publish'])
     if (denied) return denied
-    const wasPublished = !!(await db
-      .prepare('SELECT 1 FROM documents WHERE root_id = ? AND is_published = 1 AND tenant_id = ?')
-      .bind(row.root_id, tenantId).first())
+    const wasPublished = !!(await new DocumentRepository(db, tenantId).getPublished(row.root_id))
     const published = await svc.publish(documentId, user?.userId)
     // Publish event only on the draft → published transition (API semantics).
     if (!wasPublished) {
@@ -2799,7 +2808,7 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
 
     // Prefer the current draft row so the delete hooks below can carry its data.
     const rootRow = await db
-      .prepare('SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? ORDER BY is_current_draft DESC LIMIT 1')
+      .prepare('SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? AND deleted_at IS NULL ORDER BY is_current_draft DESC LIMIT 1')
       .bind(rootId, tenantId).first() as any
     // The URL's :typeId picks which DocumentsService/eligibility rules apply below — so verify it
     // actually matches the root being deleted, or a caller could delete an unrelated root (e.g. an
@@ -2815,21 +2824,27 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
     const denied = await refuseWrite(c, db, docType, rootId, ['delete'])
     if (denied) return denied
 
-    // content:before:delete (in-band) — a CRITICAL throw lands in the catch
-    // below, which redirects back with the cancellation as its message.
-    // Payload carries the current draft's data (see softDeleteDocumentRoot).
+    // content:before:delete (in-band) — a CRITICAL throw cancels: redirect
+    // back to the still-existing document's edit page, which renders the
+    // message (the content list does not). Payload carries the current
+    // draft's data (see softDeleteDocumentRoot).
     const deleteData = {
-      ...parseStoredData(rootRow.data),
       title: rootRow.title,
       slug: rootRow.slug,
       status: rootRow.status,
+      ...parseStoredData(rootRow.data),
     }
-    await dispatchHookEvent(
-      c,
-      'content:before:delete',
-      { collection: typeId, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
-      'in-band'
-    ).catch((err) => { throw new Error(`Delete cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`) })
+    try {
+      await dispatchHookEvent(
+        c,
+        'content:before:delete',
+        { collection: typeId, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
+        'in-band'
+      )
+    } catch (err) {
+      const message = `Delete cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`
+      return c.redirect(`/admin/content/documents/${typeId}/${rootId}/edit?message=${encodeURIComponent(message)}`)
+    }
 
     if (docType.settings.pii) {
       await svc.erase(rootId, tenantId)

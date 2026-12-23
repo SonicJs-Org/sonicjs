@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { emailOTP } from 'better-auth/plugins/email-otp'
 import { createSonicJSApp } from '../../app'
+import { createAuth } from '../../auth/config'
 import { createTestD1 } from '../utils/d1-sqlite'
 
 let mails: string[]
@@ -30,10 +31,10 @@ const CACHE_KV = {
   delete: async (key: string) => void kv.delete(key),
   list: async () => ({ keys: [], list_complete: true }),
 }
+const env = () => ({ DB: db, CACHE_KV, JWT_SECRET: 'test-secret-at-least-32-characters-long', BETTER_AUTH_SECRET: 'test-secret-at-least-32-characters-long', ENVIRONMENT: 'development' })
 // A new IP address each time, unless given: the limit per IP address has its own test.
 const post = async (path: string, json: object, from = `192.0.2.${++ip % 250}`, contentType = 'application/json', cookie = '') => {
-  const env = { DB: db, CACHE_KV, JWT_SECRET: 'test-secret-at-least-32-characters-long', BETTER_AUTH_SECRET: 'test-secret-at-least-32-characters-long', ENVIRONMENT: 'development' }
-  return app.fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': contentType, Origin: 'http://localhost', 'cf-connecting-ip': from, Cookie: cookie }, body: JSON.stringify(json) }), env as never, { waitUntil() {}, passThroughOnException() {} } as never)
+  return app.fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': contentType, Origin: 'http://localhost', 'cf-connecting-ip': from, Cookie: cookie }, body: JSON.stringify(json) }), env() as never, { waitUntil() {}, passThroughOnException() {} } as never)
 }
 const send = async (email = EMAIL, type = 'sign-in', path = SEND) => {
   await new Promise((resolve) => setTimeout(resolve, 2)) // Better Auth takes the newest code, by the millisecond
@@ -189,6 +190,14 @@ describe("Better Auth's emailed codes", () => {
   it('all the ways to ask for a reset code share one count, apart from verification codes', async () => {
     for (const path of ['/auth/email-otp/request-password-reset', '/auth/forget-password/email-otp', SEND, SEND, SEND]) expect(await send(EMAIL, 'forget-password', path)).toBe(200)
     expect(await send(EMAIL, '', '/auth/email-otp/request-password-reset')).toBe(429)
+    expect(await send(EMAIL, 'email-verification')).toBe(200)
+  })
+
+  it("a code made by the app's own code counts as its kind", async () => {
+    const make = () => (createAuth(env() as never).api as any).createVerificationOTP({ body: { email: EMAIL, type: 'sign-in' } })
+    for (let i = 0; i < 5; i++) expect(await make()).toMatch(/^\d{6}$/)
+    await expect(make()).rejects.toThrow('Too many requests')
+    expect(await send()).toBe(429)
     expect(await send(EMAIL, 'email-verification')).toBe(200)
   })
 

@@ -43,6 +43,7 @@ export async function countEmailedCode(db: D1Database, identifier: string): Prom
 }
 
 /** The kind of code a route sends, unless the request names it. Any other route that sends one verifies the address. */
+const NAMES_KIND = new Set(['/email-otp/send-verification-otp', 'virtual:']) // `virtual:` is a call from the app's own code
 const RESET_PATHS = new Set(['/email-otp/request-password-reset', '/forget-password/email-otp'])
 
 type AuthContext = { path?: string; body?: { email?: unknown; type?: unknown } } | null
@@ -62,7 +63,8 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
   const sentCode = (context?: AuthContext) => {
     const { email, type } = context?.body ?? {}
     if (typeof email !== 'string') return null
-    const kind = context!.path === '/email-otp/send-verification-otp' ? type : RESET_PATHS.has(context!.path ?? '') ? 'forget-password' : 'email-verification'
+    const path = context!.path ?? ''
+    const kind = NAMES_KIND.has(path) ? type : RESET_PATHS.has(path) ? 'forget-password' : 'email-verification'
     return `${kind}-otp-${email.toLowerCase()}`
   }
   return {

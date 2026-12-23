@@ -125,6 +125,24 @@ export class DocumentRepository {
     return row ? rowToDocument(row) : null
   }
 
+  /**
+   * The live head of a root: its current draft when one exists, otherwise the
+   * highest undeleted version. Soft-deleted roots resolve to null. Delete
+   * handlers use this to identify the root and snapshot its data for the
+   * lifecycle hooks without building raw document SQL (R4).
+   */
+  async getRootHead(rootId: string): Promise<Document | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT * FROM documents
+         WHERE root_id = ? AND tenant_id = ? AND deleted_at IS NULL
+         ORDER BY is_current_draft DESC, version_number DESC LIMIT 1`,
+      )
+      .bind(rootId, this.tenantId)
+      .first<DocumentRow>()
+    return row ? rowToDocument(row) : null
+  }
+
   // Slug lookup for a single doc. Prefer the published row; fall back to the current
   // draft so a never-published doc is still reachable by slug (matches getById, which
   // resolves drafts too). ORDER BY makes the preference deterministic when both exist.

@@ -148,6 +148,27 @@ describe('DocumentsService — real SQLite (migration 037)', () => {
     expect(after.map((f) => f.value_text)).toEqual(['a', 'b'])
   })
 
+  it('getRootHead prefers the current draft, falls back to the latest live version, and hides deleted/other-tenant roots', async () => {
+    const s = svc(db)
+    const doc = await s.create({ typeId: 'testimonial', tenantId: 'default', title: 'Jane', data: { rating: 5 }, publishOnCreate: true })
+    const v2 = await s.saveDraft(doc.rootId, { data: { rating: 4 } })
+
+    const repo = new DocumentRepository(db, 'default')
+    const head = await repo.getRootHead(doc.rootId)
+    expect(head.id).toBe(v2.id)
+    expect(head.typeId).toBe('testimonial')
+    expect(head.data.rating).toBe(4)
+
+    // No current draft: the highest undeleted version is the head.
+    db.raw.prepare('UPDATE documents SET is_current_draft=0 WHERE root_id=?').run(doc.rootId)
+    expect((await repo.getRootHead(doc.rootId)).id).toBe(v2.id)
+
+    expect(await new DocumentRepository(db, 'other').getRootHead(doc.rootId)).toBeNull()
+
+    db.raw.prepare('UPDATE documents SET deleted_at=1 WHERE root_id=?').run(doc.rootId)
+    expect(await repo.getRootHead(doc.rootId)).toBeNull()
+  })
+
   it('erase removes every version row and all derived rows for a root', async () => {
     const s = svc(db)
     const doc = await s.create({ typeId: 'testimonial', tenantId: 'default', data: { rating: 5, tags: ['x'] } })

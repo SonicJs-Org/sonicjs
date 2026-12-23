@@ -388,11 +388,9 @@ async function getDocBackingType(db: D1Database, collectionName?: string | null)
 // Returns the deleted root's type id, a refusal response, or null when there is nothing deletable.
 async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: string, rootId: string): Promise<string | Response | null> {
   // Prefer the current draft row so the delete hooks below can carry its data.
-  const docDel = await db
-    .prepare("SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? AND deleted_at IS NULL ORDER BY is_current_draft DESC LIMIT 1")
-    .bind(rootId, tenantId).first() as any
+  const docDel = await new DocumentRepository(db, tenantId).getRootHead(rootId)
 
-  const docDelType = docDel ? await getDocBackingType(db, docDel.type_id) : null
+  const docDelType = docDel ? await getDocBackingType(db, docDel.typeId) : null
   // Internal/auth-backed types aren't user-manageable collections — block them here so neither
   // the HTMX DELETE nor the POST-from-confirmation-page caller can delete them by root_id alone.
   if (!docDel || !docDelType || docDelType.settings.internal || docDelType.isAuth) {
@@ -418,7 +416,7 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
     await dispatchHookEvent(
       c,
       'content:before:delete',
-      { collection: docDel.type_id, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
+      { collection: docDel.typeId, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
       'in-band'
     )
   } catch (err) {
@@ -437,13 +435,13 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
   await getCacheService(CACHE_CONFIGS.content!).invalidate('content:list:*')
   const apiCacheDel = getCacheService(CACHE_CONFIGS.api!)
   await apiCacheDel.invalidate('api:content-filtered:*')
-  await apiCacheDel.invalidate(`api:collection-content-filtered:${docDel.type_id}:*`)
+  await apiCacheDel.invalidate(`api:collection-content-filtered:${docDel.typeId}:*`)
 
   dispatchContentAfterHook(c, 'content:after:delete', {
-    collection: docDel.type_id, id: rootId, data: deleteData, user: c.get('user'),
+    collection: docDel.typeId, id: rootId, data: deleteData, user: c.get('user'),
   })
 
-  return docDel.type_id
+  return docDel.typeId
 }
 
 async function getCollectionByName(db: D1Database, name: string) {
@@ -2811,13 +2809,11 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
     const tenantId = reqTenant(c)
 
     // Prefer the current draft row so the delete hooks below can carry its data.
-    const rootRow = await db
-      .prepare('SELECT type_id, title, slug, status, data FROM documents WHERE root_id = ? AND tenant_id = ? AND deleted_at IS NULL ORDER BY is_current_draft DESC LIMIT 1')
-      .bind(rootId, tenantId).first() as any
+    const rootRow = await new DocumentRepository(db, tenantId).getRootHead(rootId)
     // The URL's :typeId picks which DocumentsService/eligibility rules apply below — so verify it
     // actually matches the root being deleted, or a caller could delete an unrelated root (e.g. an
     // internal/auth-backed one) by pairing its rootId with a harmless typeId.
-    if (!rootRow || rootRow.type_id !== typeId) {
+    if (!rootRow || rootRow.typeId !== typeId) {
       return c.redirect('/admin/content')
     }
 

@@ -404,11 +404,15 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
   // content:before:delete (in-band) — a CRITICAL throw cancels the delete.
   // Unlike the API (which sends data: {}), the payload carries the current
   // draft's data so handlers can clean up derived assets keyed by its fields.
+  // Exception: PII types are hard-erased below, so their stored fields are
+  // excluded from both delete payloads — handing the full personal data to
+  // the after-hook would defeat the erase. Only the title/slug/status
+  // envelope remains.
   const deleteData = {
     title: docDel.title,
     slug: docDel.slug,
     status: docDel.status,
-    ...parseStoredData(docDel.data),
+    ...(docDelType.settings.pii ? {} : parseStoredData(docDel.data)),
   }
   try {
     await dispatchHookEvent(
@@ -2827,12 +2831,13 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
     // content:before:delete (in-band) — a CRITICAL throw cancels: redirect
     // back to the still-existing document's edit page, which renders the
     // message (the content list does not). Payload carries the current
-    // draft's data (see softDeleteDocumentRoot).
+    // draft's data, except stored fields of PII types (see
+    // softDeleteDocumentRoot).
     const deleteData = {
       title: rootRow.title,
       slug: rootRow.slug,
       status: rootRow.status,
-      ...parseStoredData(rootRow.data),
+      ...(docType.settings.pii ? {} : parseStoredData(rootRow.data)),
     }
     try {
       await dispatchHookEvent(

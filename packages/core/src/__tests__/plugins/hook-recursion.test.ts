@@ -107,4 +107,27 @@ describe('HookSystem recursion guard (async-execution-scoped)', () => {
     await delayed
     expect(calls).toBe(2)
   })
+
+  it('repeated delayed dispatches inheriting the ALS context all run', async () => {
+    // Each dispatch is scheduled from inside the previous handler, so it
+    // inherits that execution's ALS set. Completed entries are deleted from
+    // the set (and pruned on copy), so the chain neither suppresses itself
+    // as recursion nor accumulates stale guard entries.
+    const hs = new HookSystemImpl()
+    let calls = 0
+    let finish!: () => void
+    const finished = new Promise<void>((resolve) => { finish = resolve })
+    hs.register('content:after:create', async (d: any) => {
+      calls++
+      if (calls < 25) {
+        setTimeout(() => { void hs.execute('content:after:create', d) }, 0)
+      } else {
+        finish()
+      }
+      return d
+    })
+    await hs.execute('content:after:create', {})
+    await finished
+    expect(calls).toBe(25)
+  })
 })

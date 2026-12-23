@@ -223,6 +223,50 @@ describe('admin-content lifecycle hooks — integration', () => {
     expect(after[0].payload.user.id).toBe('u1')
   })
 
+  it('PII delete payloads exclude stored fields on both admin delete surfaces', async () => {
+    await createPost('pii-one')
+    await createPost('pii-two')
+    const rootOne = rootOf('pii-one')
+    const rootTwo = rootOf('pii-two')
+    // Mark the type PII after creation: deletes now hard-erase, and neither
+    // delete hook may receive the stored personal fields (the after-hook
+    // especially — it fires after the erase).
+    db.raw.prepare("UPDATE document_types SET settings=json_set(settings, '$.pii', json('true')) WHERE id='blog_post'").run()
+    hooks.register('content:before:delete', record('content:before:delete'))
+    hooks.register('content:after:delete', record('content:after:delete'))
+
+    // Surface 1: softDeleteDocumentRoot (POST /admin/content/:rootId/delete).
+    const first = await app.request(`/admin/content/${rootOne}/delete`, {
+      method: 'POST', body: form({ collection: COLL, referrer: '' }),
+    })
+    expect([200, 302]).toContain(first.status)
+    await waitForEvent('content:after:delete')
+
+    // Surface 2: POST /admin/content/documents/:typeId/:rootId/delete.
+    const second = await app.request(`/admin/content/documents/blog_post/${rootTwo}/delete`, {
+      method: 'POST', body: form({ referrer: '' }),
+    })
+    expect([200, 302]).toContain(second.status)
+    await waitForEvent('content:after:delete', 2)
+
+    // Hard-erased, not soft-deleted.
+    for (const rootId of [rootOne, rootTwo]) {
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents WHERE root_id=?').get(rootId).n).toBe(0)
+    }
+    // Both payloads on both surfaces: envelope only, no stored fields.
+    for (const event of ['content:before:delete', 'content:after:delete']) {
+      const payloads = fired(event)
+      expect(payloads).toHaveLength(2)
+      for (const { payload } of payloads) {
+        expect(Object.keys(payload.data).sort()).toEqual(['slug', 'status', 'title'])
+        expect(payload.data.author).toBeUndefined()
+        expect(payload.data.content).toBeUndefined()
+      }
+    }
+    expect(fired('content:after:delete').map((e) => e.payload.data.slug).sort())
+      .toEqual(['pii-one', 'pii-two'])
+  })
+
   it('duplicate fires before/after:create for the copy and persists the mutation', async () => {
     await createPost('original')
     const rootId = rootOf('original')

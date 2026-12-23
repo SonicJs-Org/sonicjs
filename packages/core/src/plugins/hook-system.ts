@@ -21,7 +21,11 @@ import { HookSystem, HookHandler, PluginHook, HookContext } from '../types'
 // HookSystemImpl (independent hook buses sharing this module-level storage must
 // not suppress each other), and `active` is cleared when the execution settles
 // so an async callback a handler scheduled for later (which inherits this ALS
-// context) is not mistaken for recursion after the original call finished.
+// context) is not mistaken for recursion after the original call finished. The
+// settled entry is also deleted from its set (and inactive entries inherited
+// from ancestor executions are pruned when copying), so repeated delayed
+// dispatches inheriting the context don't accumulate completed entries and
+// make every recursion scan/copy slower.
 type HookExecutionEntry = { owner: HookSystemImpl; hookName: string; active: boolean }
 
 type HookExecutionStorage = {
@@ -91,12 +95,16 @@ export class HookSystemImpl implements HookSystem {
         return data
       }
       const entry: HookExecutionEntry = { owner: this, hookName, active: true }
-      const nextStack = new Set(stack)
+      // Prune completed entries inherited from ancestor executions: their
+      // finally blocks delete them from their own sets, but copies made for
+      // nested executions still hold the (now inactive) references.
+      const nextStack = new Set(stack ? [...stack].filter((e) => e.active) : undefined)
       nextStack.add(entry)
       try {
         return await storage.run(nextStack, () => this.runHandlers(hookName, hooks, data, context))
       } finally {
         entry.active = false
+        nextStack.delete(entry)
       }
     }
 

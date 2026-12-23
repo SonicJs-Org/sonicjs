@@ -67,6 +67,24 @@ test.describe('OTP Routes (documents settings + otp_codes table) @smoke @auth', 
       expect(response.status()).toBeLessThan(500);
     });
 
+    test('refuses the right code after three wrong guesses @lock-auth-registration', async ({ request, resourceId }) => {
+      const email = `otp-guess-${resourceId}@test.sonicjs.com`.toLowerCase();
+      const post = (path: string, data: object) => request.post(path, { headers: JSON_HEADERS, data });
+      const signUp = await post('/auth/sign-up/email', { email, password: 'OtpGuess17!xyz', name: 'OTP Guess' });
+      expect(signUp.status(), await signUp.text()).toBe(200);
+
+      // The answer holds the code in development only, which is how these specs run.
+      const newCode = async () => (await (await post('/auth/otp/request', { email })).json()).dev_code as string;
+      const verify = async (code: string) => (await post('/auth/otp/verify', { email, code })).status();
+      const code = await newCode();
+      expect(code).toMatch(/^\d{6}$/);
+      const wrong = code === '000000' ? '000001' : '000000';
+      for (let i = 0; i < 3; i++) expect(await verify(wrong)).toBe(401);
+      expect(await verify(code)).toBe(401);
+
+      expect(await verify(await newCode())).toBe(200);
+    });
+
     test('rejects invalid email with 400', async ({ request }) => {
       const response = await request.post('/auth/otp/verify', {
         headers: JSON_HEADERS,
@@ -75,5 +93,15 @@ test.describe('OTP Routes (documents settings + otp_codes table) @smoke @auth', 
 
       expect(response.status()).toBe(400);
     });
+  });
+
+  test("Better Auth's emailed codes are limited per address", async ({ request, resourceId }) => {
+    const email = `otp-limit-${resourceId}@test.sonicjs.com`.toLowerCase();
+    const send = async () => (await request.post('/auth/email-otp/send-verification-otp', {
+      headers: JSON_HEADERS,
+      data: { email, type: 'sign-in' }
+    })).status();
+    for (let i = 0; i < 5; i++) expect(await send()).toBe(200);
+    expect(await send()).toBe(429);
   });
 });

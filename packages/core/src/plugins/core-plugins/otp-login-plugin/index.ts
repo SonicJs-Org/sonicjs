@@ -13,6 +13,7 @@ import type { DefinedPlugin } from '../../sdk/define-plugin'
 import { OTPService, type OTPSettings } from './otp-service'
 import { renderOTPEmail } from './email-templates'
 import { AuthManager } from '../../../middleware'
+import { rateLimit } from '../../../middleware/rate-limit'
 import { getEmailService, hasEmailService } from '../../../services/email/email-service-singleton'
 import { getJwtExpirySecondsFromDb } from '../../../middleware/auth'
 import { hasVerifiedSecondFactor } from '../../../auth/second-factor-guard'
@@ -46,8 +47,27 @@ const DEFAULT_SETTINGS: OTPSettings = {
   loginButtonText: ''
 }
 
+/** The limits as whole numbers in the range the settings page allows. It can save a blank field as 0, and the API any JSON. */
+function withValidLimits(settings: OTPSettings): OTPSettings {
+  const limit = (name: 'codeLength' | 'codeExpiryMinutes' | 'maxAttempts' | 'rateLimitPerHour', min: number, max: number) => {
+    const value = Math.floor(Number(settings[name]))
+    return value >= 1 ? Math.min(Math.max(value, min), max) : DEFAULT_SETTINGS[name]
+  }
+  return {
+    ...settings,
+    codeLength: limit('codeLength', 4, 8),
+    codeExpiryMinutes: limit('codeExpiryMinutes', 1, 60),
+    maxAttempts: limit('maxAttempts', 1, 10),
+    rateLimitPerHour: limit('rateLimitPerHour', 1, 20),
+  }
+}
+
 function buildOtpApi(): Hono {
   const otpAPI = new Hono()
+
+  // Per IP address, like the other sign-in routes. The limits per email are in OTPService.
+  otpAPI.use('/request', rateLimit({ max: 30, windowMs: 60 * 1000, keyPrefix: 'otp-request' }))
+  otpAPI.use('/verify', rateLimit({ max: 30, windowMs: 60 * 1000, keyPrefix: 'otp-verify' }))
 
   /**
    * Load OTP plugin settings.
@@ -64,7 +84,7 @@ function buildOtpApi(): Hono {
       let saved: unknown = plugin?.settings ?? null
       if (typeof saved === 'string') saved = JSON.parse(saved)
       if (saved && typeof saved === 'object') {
-        return { ...DEFAULT_SETTINGS, ...(saved as Partial<OTPSettings>) }
+        return withValidLimits({ ...DEFAULT_SETTINGS, ...(saved as Partial<OTPSettings>) })
       }
     } catch {
       // missing plugin document / unparseable settings — use defaults
@@ -139,6 +159,11 @@ function buildOtpApi(): Hono {
         ipAddress,
         userAgent
       )
+      if (!otpCode) {
+        return c.json({
+          error: 'Too many requests. Please try again in an hour.'
+        }, 429)
+      }
 
       // Send email via Email plugin
       try {
@@ -238,13 +263,7 @@ function buildOtpApi(): Hono {
       const verification = await otpService.verifyCode(normalizedEmail, code, settings)
 
       if (!verification.valid) {
-        // Increment attempts on failure
-        await otpService.incrementAttempts(normalizedEmail, code)
-
-        return c.json({
-          error: verification.error || 'Invalid code',
-          attemptsRemaining: verification.attemptsRemaining
-        }, 401)
+        return c.json({ error: verification.error || 'Invalid code' }, 401)
       }
 
       // Code is valid - get user

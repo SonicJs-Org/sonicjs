@@ -58,6 +58,7 @@ import { authUser, authSession, authAccount, authVerification, authTwoFactor, au
 import { isRegistrationEnabled, isFirstUserRegistration } from '../services/auth-validation'
 import { getTwoFactorPolicy } from './two-factor-settings'
 import { createSecondaryStorage } from './secondary-storage'
+import { emailedCodeLimitPlugin } from './emailed-code-limit'
 import type { Bindings } from '../app'
 
 /**
@@ -416,7 +417,11 @@ export function createAuth(env: Bindings, extendBetterAuth?: ExtendBetterAuth, r
     )
   }
 
-  return betterAuth(options as Parameters<typeof betterAuth>[0])
+  return betterAuth({
+    ...options,
+    // Added here, so that extendBetterAuth can't leave it out.
+    plugins: [...(options.plugins ?? []), emailedCodeLimitPlugin(env.DB)],
+  } as Parameters<typeof betterAuth>[0])
 }
 
 export type SonicJSAuth = ReturnType<typeof createAuth>

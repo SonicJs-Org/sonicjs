@@ -53,14 +53,15 @@ export class OTPService {
   }
 
   /**
-   * Create and store a new OTP code
+   * Create and store a new OTP code, or null when the hourly limit is reached. Checked in the INSERT too:
+   * requests sent at the same time all pass checkRateLimit, and every extra code is another chance to guess.
    */
   async createOTPCode(
     email: string,
     settings: OTPSettings,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<OTPCode> {
+  ): Promise<OTPCode | null> {
     const code = this.generateCode(settings.codeLength)
     const id = crypto.randomUUID()
     const now = Date.now()
@@ -79,11 +80,12 @@ export class OTPService {
       created_at: now
     }
 
-    await this.db.prepare(`
+    const stored = await this.db.prepare(`
       INSERT INTO otp_codes (
         id, user_email, code, expires_at, used, used_at,
         ip_address, user_agent, attempts, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM otp_codes WHERE user_email = ? AND created_at > ?) < ?
     `).bind(
       otpCode.id,
       otpCode.user_email,
@@ -94,69 +96,49 @@ export class OTPService {
       otpCode.ip_address,
       otpCode.user_agent,
       otpCode.attempts,
-      otpCode.created_at
+      otpCode.created_at,
+      otpCode.user_email,
+      now - 60 * 60 * 1000,
+      settings.rateLimitPerHour
     ).run()
 
-    return otpCode
+    return stored.meta?.changes === 0 ? null : otpCode
   }
 
   /**
-   * Verify an OTP code
+   * Verify an OTP code. Every guess counts against each of the email's open codes, in the same statement
+   * that checks it, so guesses sent at the same time can't get past `maxAttempts`. The error is always the
+   * same: another one would tell a caller that the email has a code, and so an account.
    */
   async verifyCode(
     email: string,
     code: string,
     settings: OTPSettings
-  ): Promise<{ valid: boolean; attemptsRemaining?: number; error?: string }> {
-    const normalizedEmail = email.toLowerCase()
+  ): Promise<{ valid: boolean; error?: string }> {
     const now = Date.now()
-
-    // Find the most recent unused code for this email
-    const otpCode = await this.db.prepare(`
-      SELECT * FROM otp_codes
-      WHERE user_email = ? AND code = ? AND used = 0
-      ORDER BY created_at DESC
-      LIMIT 1
-    `).bind(normalizedEmail, code).first() as OTPCode | null
-
-    if (!otpCode) {
-      return { valid: false, error: 'Invalid or expired code' }
-    }
-
-    // Check if expired
-    if (now > otpCode.expires_at) {
-      return { valid: false, error: 'Code has expired' }
-    }
-
-    // Check attempts
-    if (otpCode.attempts >= settings.maxAttempts) {
-      return { valid: false, error: 'Maximum attempts exceeded' }
-    }
-
-    // Code is valid - mark as used
-    await this.db.prepare(`
-      UPDATE otp_codes
-      SET used = 1, used_at = ?, attempts = attempts + 1
-      WHERE id = ?
-    `).bind(now, otpCode.id).run()
-
-    return { valid: true }
-  }
-
-  /**
-   * Increment failed attempt count
-   */
-  async incrementAttempts(email: string, code: string): Promise<number> {
     const normalizedEmail = email.toLowerCase()
-
-    const result = await this.db.prepare(`
+    // One matching code is used up; signing in ends the others. Those expire rather than count as used,
+    // because the statistics count used codes as sign-ins.
+    const { results } = await this.db.prepare(`
       UPDATE otp_codes
-      SET attempts = attempts + 1
-      WHERE user_email = ? AND code = ? AND used = 0
-      RETURNING attempts
-    `).bind(normalizedEmail, code).first() as { attempts: number } | null
-
-    return result?.attempts || 0
+      SET attempts = attempts + 1,
+        used = otp_codes.id IS hit.id,
+        used_at = CASE WHEN otp_codes.id = hit.id THEN ? END,
+        expires_at = CASE WHEN otp_codes.id <> hit.id THEN 0 ELSE expires_at END
+      FROM (SELECT (
+        SELECT id FROM otp_codes
+        WHERE user_email = ? AND code = ? AND used = 0 AND expires_at >= ? AND attempts < ?
+        LIMIT 1
+      ) AS id) AS hit
+      WHERE user_email = ? AND used = 0 AND expires_at >= ? AND attempts < ?
+      RETURNING used
+    `).bind(
+      now,
+      normalizedEmail, code, now, settings.maxAttempts,
+      normalizedEmail, now, settings.maxAttempts
+    ).all<{ used: number }>()
+    if (!results.some((row) => row.used === 1)) return { valid: false, error: 'Invalid or expired code' }
+    return { valid: true }
   }
 
   /**
@@ -191,15 +173,15 @@ export class OTPService {
   }
 
   /**
-   * Clean up expired codes (for maintenance)
+   * Clean up expired codes (for maintenance). Codes from the last hour stay: the hourly limit counts them.
    */
   async cleanupExpiredCodes(): Promise<number> {
     const now = Date.now()
 
     const result = await this.db.prepare(`
       DELETE FROM otp_codes
-      WHERE expires_at < ? OR (used = 1 AND used_at < ?)
-    `).bind(now, now - (30 * 24 * 60 * 60 * 1000)).run() // Keep used codes for 30 days
+      WHERE (expires_at < ? AND created_at < ?) OR (used = 1 AND used_at < ?)
+    `).bind(now, now - 60 * 60 * 1000, now - (30 * 24 * 60 * 60 * 1000)).run() // Keep used codes for 30 days
 
     return result.meta.changes || 0
   }

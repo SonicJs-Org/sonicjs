@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware'
 import { renderMediaLibraryPage, MediaLibraryPageData, FolderStats, TypeStats } from '../templates/pages/admin-media-library.template'
 import { renderMediaFileDetails, MediaFileDetailsData } from '../templates/components/media-file-details.template'
 import { MediaFile, renderMediaGrid } from '../templates/components/media-grid.template'
-import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl } from '../services/media-documents'
+import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl, isR2KeyReferenced } from '../services/media-documents'
 import { getRequestTenant } from '../services/document-request-context'
 import { PluginService } from '../services/plugin-service'
 import type { Bindings, Variables } from '../app'
@@ -523,26 +523,21 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
     const allMediaStmt = db.prepare('SELECT id, r2_key, filename FROM media WHERE deleted_at IS NULL')
     const { results: allMedia } = await allMediaStmt.all<{ id: string; r2_key: string; filename: string }>()
 
-    // Find media files referenced in document content.
-    const contentStmt = db.prepare("SELECT data FROM documents WHERE tenant_id = ? AND deleted_at IS NULL").bind(getRequestTenant(c))
+    // Find media files referenced in document content. Exclude media_asset
+    // documents: their payload contains their own r2Key, which is not a
+    // content reference. A reference may use any URL base — legacy /files/,
+    // the configured MEDIA_PUBLIC_BASE, or r2.dev — so match on the r2_key
+    // itself (see isR2KeyReferenced), not one known prefix; otherwise files
+    // selected into content via a configured base look unused and get deleted.
+    const contentStmt = db.prepare("SELECT data FROM documents WHERE tenant_id = ? AND type_id != 'media_asset' AND deleted_at IS NULL").bind(getRequestTenant(c))
     const { results: contentRecords } = await contentStmt.all<{ data: unknown }>()
-
-    // Extract all media URLs from content
-    const referencedUrls = new Set<string>()
-    for (const record of contentRecords || []) {
-      if (record.data) {
-        const dataStr = typeof record.data === 'string' ? record.data : JSON.stringify(record.data)
-        // Find all /files/ URLs in the content
-        const urlMatches = dataStr.matchAll(/\/files\/([^\s"',]+)/g)
-        for (const match of urlMatches) {
-          referencedUrls.add(match[1]!)
-        }
-      }
-    }
+    const contentStrings = (contentRecords || [])
+      .filter(record => record.data)
+      .map(record => typeof record.data === 'string' ? record.data : JSON.stringify(record.data))
 
     // Find unreferenced media files
     const mediaRows = allMedia || []
-    const unusedFiles = mediaRows.filter((file) => !referencedUrls.has(file.r2_key))
+    const unusedFiles = mediaRows.filter((file) => !isR2KeyReferenced(contentStrings, file.r2_key))
 
     if (unusedFiles.length === 0) {
       return c.html(html`
@@ -566,9 +561,13 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
         // Delete from R2
         await c.env.MEDIA_BUCKET.delete(file.r2_key)
 
-        // Soft delete in database
+        // Soft delete in database (legacy row + canonical media_asset document,
+        // whose derived URLs would otherwise keep pointing at the deleted object)
         const deleteStmt = db.prepare('UPDATE media SET deleted_at = ? WHERE id = ?')
         await deleteStmt.bind(Math.floor(Date.now() / 1000), file.id).run()
+        try {
+          await new MediaDocumentService(db, getRequestTenant(c)).softDeleteRoot(file.id)
+        } catch { /* media_asset document may not exist for legacy-only rows */ }
 
         deletedCount++
       } catch (error) {

@@ -35,10 +35,18 @@ describe('buildMediaPublicUrl', () => {
       .toBe('https://pub-my-bucket.r2.dev/uploads/a.png')
   })
 
-  it('does not produce a double slash for a leading-slash key or a root base', () => {
-    expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: 'https://cdn.example.com/media//' }), '/uploads/a.png'))
+  it('trims base trailing slashes; a root base collapses to /<key>', () => {
+    expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: 'https://cdn.example.com/media//' }), 'uploads/a.png'))
       .toBe('https://cdn.example.com/media/uploads/a.png')
     expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: '/' }), 'uploads/a.png'))
       .toBe('/uploads/a.png')
+  })
+
+  it('preserves a leading-slash r2Key exactly (folder="/uploads" stores "/uploads/<file>")', () => {
+    // Stripping the slash would address a different R2 object than the one stored.
+    expect(buildMediaPublicUrl(env({ BUCKET_NAME: 'my-bucket' }), '/uploads/a.png'))
+      .toBe('https://pub-my-bucket.r2.dev//uploads/a.png')
+    expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: 'https://cdn.example.com/media' }), '/uploads/a.png'))
+      .toBe('https://cdn.example.com/media//uploads/a.png')
   })
 })

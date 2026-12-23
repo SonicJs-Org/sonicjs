@@ -12,6 +12,7 @@ import {
   mediaDocToFile,
   deriveMediaPublicUrl,
   deriveMediaThumbnailUrl,
+  isR2KeyReferenced,
 } from '../../services/media-documents'
 
 const META = {
@@ -137,6 +138,36 @@ describe('media-as-document (Phase 6)', () => {
       .toBe('https://cdn.example.com/media/uploads/hero.jpg')
     expect(mediaDocToRecord(doc, { publicBase: 'https://cdn.example.com/media' }).public_url)
       .toBe('https://cdn.example.com/media/uploads/hero.jpg')
+  })
+
+  it('deriveMediaPublicUrl preserves a leading-slash r2Key exactly', () => {
+    expect(deriveMediaPublicUrl('/uploads/hero.jpg')).toBe('/files//uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('/uploads/hero.jpg', { r2PublicHost: 'pub-x.r2.dev' }))
+      .toBe('https://pub-x.r2.dev//uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('/uploads/hero.jpg', { publicBase: '/media' }))
+      .toBe('/media//uploads/hero.jpg')
+  })
+
+  it('isR2KeyReferenced recognises references under any URL base (cleanup safety)', () => {
+    const key = 'uploads/hero.jpg'
+    expect(isR2KeyReferenced([JSON.stringify({ img: '/files/uploads/hero.jpg' })], key)).toBe(true)
+    expect(isR2KeyReferenced([JSON.stringify({ img: '/media/uploads/hero.jpg' })], key)).toBe(true)
+    expect(isR2KeyReferenced([JSON.stringify({ img: 'https://cdn.example.com/media/uploads/hero.jpg' })], key)).toBe(true)
+    expect(isR2KeyReferenced([JSON.stringify({ img: 'https://pub-x.r2.dev/uploads/hero.jpg' })], key)).toBe(true)
+    expect(isR2KeyReferenced([JSON.stringify({ key: 'uploads/hero.jpg' })], key)).toBe(true)
+    expect(isR2KeyReferenced([JSON.stringify({ img: '/files/uploads/other.jpg' })], key)).toBe(false)
+    expect(isR2KeyReferenced([], key)).toBe(false)
+    expect(isR2KeyReferenced(['anything'], '')).toBe(false)
+  })
+
+  it('updateLocation moves the media_asset document to the new folder/r2Key', async () => {
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload(META, 'u1')
+    await svc.updateLocation(doc.rootId, { folder: 'archive', r2Key: 'archive/hero.jpg' }, 'u1')
+    const moved = await svc.getByRootId(doc.rootId)
+    expect((moved.data as any).folder).toBe('archive')
+    expect((moved.data as any).r2Key).toBe('archive/hero.jpg')
+    expect(mediaDocToFile(moved).public_url).toBe('/files/archive/hero.jpg')
   })
 
   it('thumbnail only for images with an Images account', () => {

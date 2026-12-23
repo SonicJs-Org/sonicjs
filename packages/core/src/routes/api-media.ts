@@ -581,6 +581,14 @@ apiMediaRoutes.post('/bulk-move', async (c) => {
           fileId
         ).run()
 
+        // Keep the canonical media_asset document in sync: admin views derive
+        // URLs from its r2Key, so updating only the legacy row would leave
+        // them pointing at the deleted old object.
+        try {
+          await new MediaDocumentService(c.env.DB, getRequestTenant(c))
+            .updateLocation(fileId, { folder: targetFolder, r2Key: newR2Key }, user.userId)
+        } catch { /* media_asset document may not exist for legacy-only rows */ }
+
         results.push({
           fileId,
           filename: fileRecord.original_name,

@@ -48,9 +48,30 @@ export const MEDIA_QUERYABLE: QueryableField[] = [
 ]
 
 function joinPublicBase(base: string, r2Key: string): string {
-  // Trim trailing slashes so 'https://cdn.example.com/media/' + '/uploads/a.png'
-  // does not produce a double slash. A base of '/' collapses to '/<r2Key>'.
-  return `${base.trim().replace(/\/+$/, '')}/${r2Key.replace(/^\/+/, '')}`
+  // Trim trailing slashes on the base only. The stored r2Key is preserved
+  // exactly (including any leading slash, e.g. an upload with folder='/uploads'
+  // stores '/uploads/<file>'): stripping it would address a different R2 object.
+  // A base of '/' collapses to '/<r2Key>'.
+  return `${base.trim().replace(/\/+$/, '')}/${r2Key}`
+}
+
+/**
+ * Whether any content string references the given R2 key. Cleanup must not
+ * delete a file still referenced from content, whatever base its stored URL
+ * was built with — the legacy `/files/<key>` route, a configured
+ * MEDIA_PUBLIC_BASE (CDN/custom domain/Worker route), or the r2.dev URL — so
+ * match on the key as a path suffix (`/<key>`) rather than one known prefix.
+ * A bare quoted key (a field storing the key itself) also counts. Callers
+ * should exclude the media_asset documents themselves, whose payload contains
+ * their own r2Key. False positives only keep a file; false negatives delete
+ * a used one, so err towards keeping.
+ */
+export function isR2KeyReferenced(content: string[], r2Key: string): boolean {
+  if (!r2Key) return false
+  const variants = [...new Set([r2Key, encodeURI(r2Key)])]
+  return content.some(text =>
+    variants.some(key => text.includes(`/${key}`) || text.includes(`"${key}"`) || text.includes(`'${key}'`)),
+  )
 }
 
 /**
@@ -68,7 +89,7 @@ export function buildMediaPublicUrl(
 ): string {
   if (env.MEDIA_PUBLIC_BASE?.trim()) return joinPublicBase(env.MEDIA_PUBLIC_BASE, r2Key)
   const bucketName = env.BUCKET_NAME || 'sonicjs-media-dev'
-  return `https://pub-${bucketName}.r2.dev/${r2Key.replace(/^\/+/, '')}`
+  return `https://pub-${bucketName}.r2.dev/${r2Key}`
 }
 
 export function deriveMediaPublicUrl(r2Key: string, opts: MediaUrlOptions = {}): string {
@@ -76,8 +97,7 @@ export function deriveMediaPublicUrl(r2Key: string, opts: MediaUrlOptions = {}):
   // Otherwise the default matches the admin media library's serving route
   // (/files/<r2Key>); pass r2PublicHost for the public R2 domain instead.
   if (opts.publicBase?.trim()) return joinPublicBase(opts.publicBase, r2Key)
-  const key = r2Key.replace(/^\/+/, '')
-  return opts.r2PublicHost ? `https://${opts.r2PublicHost.replace(/\/+$/, '')}/${key}` : `/files/${key}`
+  return opts.r2PublicHost ? `https://${opts.r2PublicHost.replace(/\/+$/, '')}/${r2Key}` : `/files/${r2Key}`
 }
 
 export function deriveMediaThumbnailUrl(r2Key: string, mimeType: string, opts: MediaUrlOptions = {}): string | null {
@@ -298,6 +318,17 @@ export class MediaDocumentService {
   ): Promise<Document> {
     const svc = new DocumentsService(this.db, { queryableFields: MEDIA_QUERYABLE, tenantId: this.tenantId, maxVersionsPerRoot: 5 })
     const newDraft = await svc.saveDraft(rootId, { data: meta }, updatedBy)
+    return svc.publish(newDraft.id, updatedBy)
+  }
+
+  /** Update folder/r2Key on a media_asset document after a bulk move (saveDraft + publish). */
+  async updateLocation(
+    rootId: string,
+    loc: { folder: string; r2Key: string },
+    updatedBy?: string,
+  ): Promise<Document> {
+    const svc = new DocumentsService(this.db, { queryableFields: MEDIA_QUERYABLE, tenantId: this.tenantId, maxVersionsPerRoot: 5 })
+    const newDraft = await svc.saveDraft(rootId, { data: loc }, updatedBy)
     return svc.publish(newDraft.id, updatedBy)
   }
 

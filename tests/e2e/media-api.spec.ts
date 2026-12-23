@@ -60,13 +60,19 @@ test.describe("Source: 81-media-document-model.spec.ts", () => {
       const uploadRes = await context.request.post('/api/media/upload', { multipart: fd })
       expect(uploadRes.ok()).toBeTruthy()
       const body = await uploadRes.json()
-      expect(body.success).toBe(true)
-      expect(body.file.r2_key).toBeTruthy()
-      expect(body.file.publicUrl.endsWith(`/${body.file.r2_key}`)).toBe(true)
-      expect(body.file.publicUrl).not.toContain('//uploads/')
-
-      const del = await context.request.delete(`/api/media/${body.file.id}`)
-      expect(del.ok()).toBeTruthy()
+      try {
+        expect(body.success).toBe(true)
+        expect(body.file.r2_key).toBeTruthy()
+        expect(body.file.publicUrl.endsWith(`/${body.file.r2_key}`)).toBe(true)
+        expect(body.file.publicUrl).not.toContain('//uploads/')
+      } finally {
+        // Always clean up, even when an assertion above fails, so failed runs
+        // do not leak documents/R2 objects into the shared E2E resources.
+        if (body.file?.id) {
+          const del = await context.request.delete(`/api/media/${body.file.id}`)
+          expect(del.ok()).toBeTruthy()
+        }
+      }
     })
 
     test('API upload-multiple creates document-backed files; bulk-delete removes them', async ({ context }) => {

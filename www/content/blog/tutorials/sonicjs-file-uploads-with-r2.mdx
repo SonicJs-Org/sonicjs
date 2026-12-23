@@ -83,7 +83,7 @@ ENVIRONMENT = "development"
 BUCKET_NAME = "my-cms-media"
 # Optional — serve media from a custom domain / CDN / Worker route instead of
 # the public r2.dev URL (see "Serving Files" below). The R2 key is appended.
-# MEDIA_PUBLIC_BASE = "https://cdn.example.com/media"
+# MEDIA_PUBLIC_BASE = "https://cdn.example.com"
 # Optional — enables Cloudflare Images thumbnails
 # IMAGES_ACCOUNT_ID = "your-account-hash"
 ```
@@ -265,10 +265,9 @@ Then tell SonicJS to generate media URLs on that domain by setting `MEDIA_PUBLIC
 ```toml
 [vars]
 MEDIA_PUBLIC_BASE = "https://cdn.example.com"
-# A path prefix or a root-relative Worker route works too:
-# MEDIA_PUBLIC_BASE = "https://cdn.example.com/media"
-# MEDIA_PUBLIC_BASE = "/media"
 ```
+
+The base must actually serve the bucket's keys at `{base}/{key}`. A path prefix (`https://cdn.example.com/media`) or a root-relative base (`/media`) therefore only works if you also add a rewrite or a Worker route that maps that prefix onto the bucket — SonicJS itself serves same-origin objects only through `/files/*`, and uploaded keys do not include such a prefix.
 
 New uploads (API and admin), bulk-moved files, and media-library URLs then use `{MEDIA_PUBLIC_BASE}/{key}` as their `publicUrl`, so the bucket's public `r2.dev` URL can stay disabled. A trailing slash on the base is trimmed. When `MEDIA_PUBLIC_BASE` is unset or blank, nothing changes: API uploads keep the `pub-{bucket}.r2.dev` URL and admin/derived URLs keep `/files/{key}`. Note that already-stored `public_url` values are not rewritten — only newly uploaded or moved media and URLs derived at read time pick up the new base.
 

@@ -32,8 +32,8 @@ const state = vi.hoisted(() => ({
   registered: [] as Array<{ name: string }>,
   loadCalls: 0,
   failNextLoad: false,
-  kvWiringCalls: 0,
-  catalogWiringCalls: 0,
+  kvWiringArgs: [] as unknown[],
+  catalogWiringArgs: [] as unknown[],
   catalogLoadCalls: 0,
 }))
 
@@ -62,13 +62,13 @@ vi.mock('../../services/document-types-seed', () => ({
   bootstrapDefaultContent: vi.fn(async () => {}),
 }))
 vi.mock('../../plugins/cache/services/cache', () => ({
-  setGlobalKVNamespace: vi.fn(() => {
-    state.kvWiringCalls += 1
+  setGlobalKVNamespace: vi.fn((kv: unknown) => {
+    state.kvWiringArgs.push(kv)
   }),
 }))
 vi.mock('../../plugins/cache/services/catalog', () => ({
-  setGlobalCatalogKv: vi.fn(() => {
-    state.catalogWiringCalls += 1
+  setGlobalCatalogKv: vi.fn((kv: unknown) => {
+    state.catalogWiringArgs.push(kv)
   }),
   loadKvCatalog: vi.fn(async () => {
     state.catalogLoadCalls += 1
@@ -135,8 +135,8 @@ async function freshMiddleware() {
   state.registered = []
   state.loadCalls = 0
   state.failNextLoad = false
-  state.kvWiringCalls = 0
-  state.catalogWiringCalls = 0
+  state.kvWiringArgs = []
+  state.catalogWiringArgs = []
   state.catalogLoadCalls = 0
   const { bootstrapMiddleware } = await import('../../middleware/bootstrap')
   return bootstrapMiddleware({})
@@ -151,10 +151,11 @@ async function run(
 ) {
   const probe: Probe = { kvGets: [], d1Queries: [] }
   let nextCalled = false
-  await mw(makeContext(method, path, probe, env, headers), async () => {
+  const context = makeContext(method, path, probe, env, headers)
+  await mw(context, async () => {
     nextCalled = true
   })
-  return { ...probe, nextCalled }
+  return { ...probe, nextCalled, cacheKv: context.env.CACHE_KV }
 }
 
 describe('bootstrapMiddleware skips bootstrap for read-only collection reads', () => {
@@ -216,8 +217,13 @@ describe('bootstrapMiddleware skips bootstrap for read-only collection reads', (
     expect(first.kvGets).toEqual([])
     expect(second.kvGets).toEqual([])
 
-    expect(state.kvWiringCalls).toBe(1)
-    expect(state.catalogWiringCalls).toBe(1)
+    // Exactly once, and with the first request's CACHE_KV binding itself —
+    // a setter called with anything else (undefined, a stale binding)
+    // would leave the cache unwired while still counting as a call.
+    expect(state.kvWiringArgs).toHaveLength(1)
+    expect(state.kvWiringArgs[0]).toBe(first.cacheKv)
+    expect(state.catalogWiringArgs).toHaveLength(1)
+    expect(state.catalogWiringArgs[0]).toBe(first.cacheKv)
     expect(state.catalogLoadCalls).toBe(1)
   })
 

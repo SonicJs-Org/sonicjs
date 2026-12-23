@@ -209,6 +209,47 @@ export function isBetterAuthSessionPath(path: string): boolean {
   );
 }
 
+/**
+ * Read-only public collection reads: `GET|HEAD /api/collections` and
+ * `GET|HEAD /api/collections/<collection>/content`. These only read
+ * already-synced D1 tables (plus the in-memory collection registry), so they
+ * must not carry the cold-isolate bootstrap tax — see the skip in
+ * `bootstrapMiddleware`. Writes to the same prefix, and every other path,
+ * still bootstrap.
+ */
+export function isCollectionReadPath(method: string, path: string): boolean {
+  return (
+    (method === "GET" || method === "HEAD") &&
+    (path === "/api/collections" || path.startsWith("/api/collections/"))
+  );
+}
+
+// The in-flight (or completed) registry population for the collection-read
+// skip below. Held so concurrent cold reads share one load, and kept after
+// success so a deployment with zero code collections does not reload on
+// every read. Cleared on failure so the next read retries.
+let readPathRegistryPromise: Promise<void> | null = null;
+
+/**
+ * Populate the in-memory collection registry from code-defined configs —
+ * no D1. The collection read routes resolve collections from this registry,
+ * which otherwise only bootstrap fills, so skipping bootstrap without this
+ * would serve an empty list (and 404s for content) on a cold isolate.
+ */
+async function ensureCollectionRegistryFromCode(): Promise<void> {
+  if (getCollectionRegistry().size() > 0) return;
+  if (!readPathRegistryPromise) {
+    readPathRegistryPromise = (async () => {
+      const configs = await loadCollectionConfigs();
+      getCollectionRegistry().register(configs);
+    })().catch((error) => {
+      readPathRegistryPromise = null;
+      throw error;
+    });
+  }
+  await readPathRegistryPromise;
+}
+
 // Per-isolate memo so verifySecurityConfig logs warnings once but throws on
 // every production request with a bad JWT_SECRET.
 let lastSecurityBindings: string | null = null
@@ -297,6 +338,35 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
     // latter self-seeds its own prerequisites — neither is a hot cold-start path
     // that 500s.) The full bootstrap still runs on the next non-auth request.
     if (isBetterAuthSessionPath(path)) {
+      return next();
+    }
+
+    // Skip bootstrap for read-only public collection reads. They only read
+    // already-synced D1 tables, but on a cold isolate they otherwise wait for
+    // the whole bootstrap — schema repairs, document-type sync, RBAC/plugin
+    // seeding, ~90 serial D1 round trips, measured at 1-3s on a low-traffic
+    // deployment (enough to exceed a 2500ms downstream timeout and drop
+    // content from a sitemap). The KV fast path does not save them either:
+    // it still costs KV reads plus a seed check before routing, and it is
+    // absent entirely when CACHE_KV is not bound.
+    //
+    // The one piece of bootstrap these routes do need is the in-memory
+    // collection registry — `/api/collections` lists from it and
+    // `/api/collections/:collection/content` resolves the collection from
+    // it — so populate it from code config first (no D1). Everything else
+    // (document-type sync, RBAC seed, plugin bootstrap) still runs on the
+    // first write/admin request, exactly as with the auth skip above.
+    // verifySecurityConfigMemoized already ran above, so a bad production
+    // JWT_SECRET still fails closed on these reads.
+    if (isCollectionReadPath(c.req.method, path)) {
+      try {
+        await ensureCollectionRegistryFromCode();
+      } catch (error) {
+        // Mirror the KV fast path: a registry load failure must not 500 the
+        // read. The route will serve whatever the registry holds, and the
+        // next read retries the load.
+        console.error("[Bootstrap] Error populating collection registry for read path:", error);
+      }
       return next();
     }
 
@@ -680,6 +750,7 @@ async function isSystemSeedPresent(db: D1Database, requirePlugins: boolean): Pro
 export function resetBootstrap(complete?: boolean) {
   bootstrapComplete = complete ?? false;
   bootstrapInFlight = null;
+  readPathRegistryPromise = null;
   bootstrapStartedAt = 0;
   lastBootstrapFailureAt = 0;
   BOOTSTRAP_DEADLINE_MS = 20_000;

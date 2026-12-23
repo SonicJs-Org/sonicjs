@@ -53,7 +53,7 @@ describe('one-time code guesses', () => {
 
   it('a guess counts against every open code, an earlier code still works, and signing in ends the others', async () => {
     const [first, second] = [await create(), await create()]
-    await guess([first.code, second.code].includes('000000') ? '999999' : '000000')
+    await guess(['000000', '000001', '000002'].find((code) => code !== first.code && code !== second.code)!)
     expect([row(first.id).attempts, row(second.id).attempts]).toEqual([1, 1])
     if (first.code !== second.code) {
       expect(await guess(first.code)).toBe(true)

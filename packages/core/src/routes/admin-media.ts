@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware'
 import { renderMediaLibraryPage, MediaLibraryPageData, FolderStats, TypeStats } from '../templates/pages/admin-media-library.template'
 import { renderMediaFileDetails, MediaFileDetailsData } from '../templates/components/media-file-details.template'
 import { MediaFile, renderMediaGrid } from '../templates/components/media-grid.template'
-import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl, isR2KeyReferenced } from '../services/media-documents'
+import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl, findReferencedR2Keys } from '../services/media-documents'
 import { getRequestTenant } from '../services/document-request-context'
 import { PluginService } from '../services/plugin-service'
 import type { Bindings, Variables } from '../app'
@@ -527,7 +527,7 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
     // documents: their payload contains their own r2Key, which is not a
     // content reference. A reference may use any URL base — legacy /files/,
     // the configured MEDIA_PUBLIC_BASE, or r2.dev — so match on the r2_key
-    // itself (see isR2KeyReferenced), not one known prefix; otherwise files
+    // itself (see findReferencedR2Keys), not one known prefix; otherwise files
     // selected into content via a configured base look unused and get deleted.
     const contentStmt = db.prepare("SELECT data FROM documents WHERE tenant_id = ? AND type_id != 'media_asset' AND deleted_at IS NULL").bind(getRequestTenant(c))
     const { results: contentRecords } = await contentStmt.all<{ data: unknown }>()
@@ -535,9 +535,12 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
       .filter(record => record.data)
       .map(record => typeof record.data === 'string' ? record.data : JSON.stringify(record.data))
 
-    // Find unreferenced media files
+    // Find unreferenced media files. The reference index is built once and
+    // scans each content string a single time, however many media files
+    // there are, instead of rescanning all content per file.
     const mediaRows = allMedia || []
-    const unusedFiles = mediaRows.filter((file) => !isR2KeyReferenced(contentStrings, file.r2_key))
+    const referencedKeys = findReferencedR2Keys(contentStrings, mediaRows.map(file => file.r2_key))
+    const unusedFiles = mediaRows.filter((file) => !referencedKeys.has(file.r2_key))
 
     if (unusedFiles.length === 0) {
       return c.html(html`

@@ -67,11 +67,81 @@ function joinPublicBase(base: string, r2Key: string): string {
  * a used one, so err towards keeping.
  */
 export function isR2KeyReferenced(content: string[], r2Key: string): boolean {
-  if (!r2Key) return false
-  const variants = [...new Set([r2Key, encodeURI(r2Key)])]
-  return content.some(text =>
-    variants.some(key => text.includes(`/${key}`) || text.includes(`"${key}"`) || text.includes(`'${key}'`)),
-  )
+  return findReferencedR2Keys(content, [r2Key]).has(r2Key)
+}
+
+/**
+ * Which of `r2Keys` are referenced by any content string, using the same
+ * matching rules as {@link isR2KeyReferenced}. Cleanup checks every media
+ * file against every document, so this builds one Aho-Corasick automaton over
+ * all key patterns (`/<key>`, `"<key>"`, `'<key>'`, raw and URI-encoded) and
+ * scans each content string exactly once, instead of rescanning all content
+ * per media file. Each string is scanned separately, so a reference split
+ * across two documents never matches.
+ */
+export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>): Set<string> {
+  const keys = [...new Set(r2Keys)].filter(Boolean)
+  const referenced = new Set<string>()
+  if (keys.length === 0 || content.length === 0) return referenced
+
+  // Trie nodes: transitions, failure link, and keys whose pattern ends here
+  // (including via failure links, merged in during construction).
+  const next: Array<Map<string, number>> = [new Map()]
+  const fail: number[] = [0]
+  const output: string[][] = [[]]
+  const addNode = (): number => {
+    next.push(new Map())
+    fail.push(0)
+    output.push([])
+    return next.length - 1
+  }
+
+  for (const r2Key of keys) {
+    for (const variant of new Set([r2Key, encodeURI(r2Key)])) {
+      for (const pattern of [`/${variant}`, `"${variant}"`, `'${variant}'`]) {
+        let node = 0
+        for (let i = 0; i < pattern.length; i++) {
+          const ch = pattern[i]!
+          let child = next[node]!.get(ch)
+          if (child === undefined) {
+            child = addNode()
+            next[node]!.set(ch, child)
+          }
+          node = child
+        }
+        if (!output[node]!.includes(r2Key)) output[node]!.push(r2Key)
+      }
+    }
+  }
+
+  // Failure links, breadth-first so a node's link is final before its children.
+  const queue: number[] = []
+  for (const child of next[0]!.values()) queue.push(child)
+  for (let head = 0; head < queue.length; head++) {
+    const node = queue[head]!
+    for (const [ch, child] of next[node]!) {
+      let fallback = fail[node]!
+      while (fallback !== 0 && !next[fallback]!.has(ch)) fallback = fail[fallback]!
+      const failChild = next[fallback]!.get(ch) ?? 0
+      fail[child] = failChild === child ? 0 : failChild
+      for (const key of output[fail[child]!]!) {
+        if (!output[child]!.includes(key)) output[child]!.push(key)
+      }
+      queue.push(child)
+    }
+  }
+
+  for (const text of content) {
+    let node = 0
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!
+      while (node !== 0 && !next[node]!.has(ch)) node = fail[node]!
+      node = next[node]!.get(ch) ?? 0
+      for (const key of output[node]!) referenced.add(key)
+      if (referenced.size === keys.length) return referenced
+    }
+  }
+  return referenced
 }
 
 /**

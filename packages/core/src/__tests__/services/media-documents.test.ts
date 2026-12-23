@@ -13,6 +13,7 @@ import {
   deriveMediaPublicUrl,
   deriveMediaThumbnailUrl,
   isR2KeyReferenced,
+  findReferencedR2Keys,
 } from '../../services/media-documents'
 
 const META = {
@@ -158,6 +159,34 @@ describe('media-as-document (Phase 6)', () => {
     expect(isR2KeyReferenced([JSON.stringify({ img: '/files/uploads/other.jpg' })], key)).toBe(false)
     expect(isR2KeyReferenced([], key)).toBe(false)
     expect(isR2KeyReferenced(['anything'], '')).toBe(false)
+  })
+
+  it('findReferencedR2Keys indexes all keys in one pass with the same matching rules', () => {
+    const keys = [
+      'uploads/hero.jpg',
+      'uploads/my photo.jpg',
+      'hero.jpg',
+      'uploads/unused.jpg',
+      'uploads/split.jpg',
+      '',
+      'uploads/hero.jpg',
+    ]
+    const content = [
+      JSON.stringify({ img: 'https://cdn.example.com/media/uploads/hero.jpg' }),
+      JSON.stringify({ img: '/files/uploads/my%20photo.jpg' }),
+      JSON.stringify({ key: 'uploads/split' }),
+      JSON.stringify({ tail: '.jpg' }),
+    ]
+    const referenced = findReferencedR2Keys(content, keys)
+    // hero.jpg matches as a path suffix of the longer key's URL, the spaced
+    // key matches its URI-encoded form, and a reference split across two
+    // documents does not match.
+    expect([...referenced].sort()).toEqual(['hero.jpg', 'uploads/hero.jpg', 'uploads/my photo.jpg'])
+    for (const key of new Set(keys)) {
+      expect(referenced.has(key)).toBe(isR2KeyReferenced(content, key))
+    }
+    expect(findReferencedR2Keys([], keys).size).toBe(0)
+    expect(findReferencedR2Keys(content, []).size).toBe(0)
   })
 
   it('updateLocation moves the media_asset document to the new folder/r2Key', async () => {

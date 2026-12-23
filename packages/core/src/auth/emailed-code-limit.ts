@@ -53,11 +53,13 @@ type AuthContext = { path?: string; body?: { email?: unknown; type?: unknown } }
  * on guesses. It stores a code before it looks for the account, so the 429 doesn't tell whether there is one.
  */
 export const emailedCodeLimitPlugin = (db: D1Database) => {
-  // Per identifier, for this request only (createAuth runs once for each): Better Auth may store a code twice.
-  const allowed = new Map<string, boolean>()
-  const count = async (identifier: string) => {
-    if (!allowed.has(identifier)) allowed.set(identifier, await countEmailedCode(db, identifier))
-    if (!allowed.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
+  // Per request and identifier, as Better Auth may store a code twice.
+  const requests = new WeakMap<object, Map<string, boolean>>()
+  const count = async (identifier: string, context?: AuthContext) => {
+    const counted = (context && requests.get(context)) ?? new Map<string, boolean>()
+    if (context) requests.set(context, counted)
+    if (!counted.has(identifier)) counted.set(identifier, await countEmailedCode(db, identifier))
+    if (!counted.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
   }
   // The kind and address of a code. An app may store the identifier in its own way.
   const sentCode = (context?: AuthContext) => {
@@ -76,18 +78,21 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
             create: {
               // A new code ends in its number of wrong guesses, 0.
               before: async ({ identifier, value }: { identifier: string; value: string }, context?: AuthContext) => {
-                if (value.endsWith(':0') && !STORES_AGAIN.test(context?.path ?? '')) await count(sentCode(context) ?? identifier)
+                if (value.endsWith(':0') && !STORES_AGAIN.test(context?.path ?? '')) await count(sentCode(context) ?? identifier, context)
               },
             },
             update: {
               // With `resendStrategy: 'reuse'`, sending a code again only updates it.
               before: async (_data: object, context?: AuthContext) => {
                 const code = sentCode(context)
-                if (code) await count(code)
+                if (code) await count(code, context)
               },
             },
             // When a code can't be stored, Better Auth deletes the previous one and tries again. Keep that one.
-            delete: { before: async () => ([...allowed.values()].includes(false) ? false : undefined) },
+            delete: {
+              before: async (_data: object, context?: AuthContext) =>
+                context && [...(requests.get(context)?.values() ?? [])].includes(false) ? false : undefined,
+            },
           },
         },
       },

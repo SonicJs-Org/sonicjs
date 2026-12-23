@@ -193,12 +193,26 @@ describe("Better Auth's emailed codes", () => {
     expect(await send(EMAIL, 'email-verification')).toBe(200)
   })
 
-  it("a code made by the app's own code counts as its kind", async () => {
-    const make = () => (createAuth(env() as never).api as any).createVerificationOTP({ body: { email: EMAIL, type: 'sign-in' } })
+  it("a code made by the app's own code counts as its kind, also when it keeps one auth object", async () => {
+    const { api } = createAuth(env() as never) as any
+    const make = () => api.createVerificationOTP({ body: { email: EMAIL, type: 'sign-in' } })
     for (let i = 0; i < 5; i++) expect(await make()).toMatch(/^\d{6}$/)
     await expect(make()).rejects.toThrow('Too many requests')
     expect(await send()).toBe(429)
     expect(await send(EMAIL, 'email-verification')).toBe(200)
+    db.raw.exec("UPDATE auth_verification SET expires_at = 0 WHERE identifier LIKE 'sent:%'")
+    expect(await make()).toMatch(/^\d{6}$/)
+  })
+
+  it.each([
+    ['/auth/sign-in/email-otp', 'sign-in', {}],
+    ['/auth/email-otp/reset-password', 'forget-password', { password: 'New-Pass-123!' }],
+  ])('three wrong guesses on %s still end a code when no more verification codes can be sent', async (path, type, more) => {
+    for (let i = 0; i < 5; i++) await send(EMAIL, 'email-verification')
+    await send(EMAIL, type)
+    const seen: number[] = []
+    for (let i = 0; i < 4; i++) seen.push((await post(path, { email: EMAIL, otp: 'wrong1', ...more })).status)
+    expect(seen).toEqual([400, 400, 400, 403])
   })
 
   it('requests that are refused do not count', async () => {

@@ -42,7 +42,8 @@ export async function countEmailedCode(db: D1Database, identifier: string): Prom
   return meta.changes > 0
 }
 
-const SENDS = new Set(['/email-otp/send-verification-otp', '/email-otp/request-password-reset', '/forget-password/email-otp'])
+/** The kind of code a route sends, unless the request names it. Any other route that sends one verifies the address. */
+const RESET_PATHS = new Set(['/email-otp/request-password-reset', '/forget-password/email-otp'])
 
 type AuthContext = { path?: string; body?: { email?: unknown; type?: unknown } } | null
 
@@ -57,11 +58,12 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
     if (!allowed.has(identifier)) allowed.set(identifier, await countEmailedCode(db, identifier))
     if (!allowed.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
   }
-  // On the routes that send a code: its kind and address. An app may store the identifier hashed.
+  // The kind and address of a code. An app may store the identifier in its own way.
   const sentCode = (context?: AuthContext) => {
     const { email, type } = context?.body ?? {}
-    if (typeof email !== 'string' || !SENDS.has(context?.path ?? '')) return null
-    return `${type ?? 'forget-password'}-otp-${email.toLowerCase()}`
+    if (typeof email !== 'string') return null
+    const kind = context!.path === '/email-otp/send-verification-otp' ? type : RESET_PATHS.has(context!.path ?? '') ? 'forget-password' : 'email-verification'
+    return `${kind}-otp-${email.toLowerCase()}`
   }
   return {
     id: 'sonicjs-emailed-code-limit',

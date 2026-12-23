@@ -121,14 +121,22 @@ describe("Better Auth's emailed codes", () => {
     expect(mails).toHaveLength(5)
   })
 
-  it('sent and sign-up codes share one count, also when identifiers are stored hashed, and no address is stored', async () => {
+  it.each([
+    ['hashed', 'hashed', {}],
+    ["in the app's own way", { hash: async (id: string) => `own-${[...id].reverse().join('')}` }, {}],
+    ['hashed, and codes are reused', 'hashed', { resendStrategy: 'reuse', overrideDefaultEmailVerification: true }],
+  ])('sent and sign-up codes share one count when identifiers are stored %s, and no address is stored', async (_name, storeIdentifier, options) => {
     app = extended((o) => ({
-      ...withEmailOTP({ sendVerificationOnSignUp: true })(o),
+      ...withEmailOTP({ sendVerificationOnSignUp: true, ...options })(o),
       emailAndPassword: { ...o.emailAndPassword, requireEmailVerification: true },
-      verification: { ...o.verification, storeIdentifier: 'hashed' },
+      emailVerification: { ...o.emailVerification, sendOnSignUp: true },
+      verification: { ...o.verification, storeIdentifier },
     }))
     const signUp = async () => (await post('/auth/sign-up/email', { email: 'New@sonic.test', password: 'Sign-Up-Pass-1!', name: 'New' })).status
-    for (let i = 0; i < 2; i++) expect(await signUp()).toBe(200)
+    expect(await signUp()).toBe(200)
+    if ('resendStrategy' in options) expect((await post('/auth/send-verification-email', { email: 'new@sonic.test' })).status).toBe(200)
+    else expect(await signUp()).toBe(200)
+    expect(mails).toHaveLength(2)
     for (let i = 0; i < 3; i++) expect(await send('new@sonic.test', 'email-verification')).toBe(200)
     expect(await send('new@sonic.test', 'email-verification')).toBe(429)
     expect(db.raw.prepare("SELECT identifier FROM auth_verification WHERE identifier LIKE '%sonic.test%'").all()).toEqual([])
@@ -176,6 +184,12 @@ describe("Better Auth's emailed codes", () => {
   it.each(['/auth/email-otp/request-password-reset', '/auth/forget-password/email-otp'])('a made-up type does not get past the limit on %s', async (path) => {
     for (let i = 0; i < 5; i++) expect(await send(EMAIL, `made-up-${i}`, path)).toBe(200)
     expect(await send(EMAIL, 'another', path)).toBe(429)
+  })
+
+  it('all the ways to ask for a reset code share one count, apart from verification codes', async () => {
+    for (const path of ['/auth/email-otp/request-password-reset', '/auth/forget-password/email-otp', SEND, SEND, SEND]) expect(await send(EMAIL, 'forget-password', path)).toBe(200)
+    expect(await send(EMAIL, '', '/auth/email-otp/request-password-reset')).toBe(429)
+    expect(await send(EMAIL, 'email-verification')).toBe(200)
   })
 
   it('requests that are refused do not count', async () => {

@@ -81,11 +81,14 @@ bucket_name = "my-cms-media"
 [vars]
 ENVIRONMENT = "development"
 BUCKET_NAME = "my-cms-media"
+# Optional — serve media from a custom domain / CDN / Worker route instead of
+# the public r2.dev URL (see "Serving Files" below). The R2 key is appended.
+# MEDIA_PUBLIC_BASE = "https://cdn.example.com/media"
 # Optional — enables Cloudflare Images thumbnails
 # IMAGES_ACCOUNT_ID = "your-account-hash"
 ```
 
-The binding name **must** be `MEDIA_BUCKET`. SonicJS reads `c.env.MEDIA_BUCKET` directly in its upload handler, so anything else won't pick up your bucket. The `BUCKET_NAME` env var is used to build the default `pub-{bucket}.r2.dev` URL — set it to the same value as `bucket_name`.
+The binding name **must** be `MEDIA_BUCKET`. SonicJS reads `c.env.MEDIA_BUCKET` directly in its upload handler, so anything else won't pick up your bucket. The `BUCKET_NAME` env var is used to build the default `pub-{bucket}.r2.dev` URL — set it to the same value as `bucket_name`. If you set `MEDIA_PUBLIC_BASE` instead, media `publicUrl` values are built as `{MEDIA_PUBLIC_BASE}/{key}` and the bucket does not need public `r2.dev` access.
 
 Create the bucket with Wrangler:
 
@@ -257,6 +260,18 @@ This works the moment you enable the dev URL on the bucket. It's perfect for dev
 
 In the Cloudflare dashboard, attach a custom domain (e.g. `cdn.example.com`) to your R2 bucket. After DNS propagates, every R2 object is reachable at `https://cdn.example.com/<key>`. Egress is free, the `Cache-Control` headers SonicJS sets are honored at the edge, and you control the URL surface.
 
+Then tell SonicJS to generate media URLs on that domain by setting `MEDIA_PUBLIC_BASE` in `wrangler.toml`:
+
+```toml
+[vars]
+MEDIA_PUBLIC_BASE = "https://cdn.example.com"
+# A path prefix or a root-relative Worker route works too:
+# MEDIA_PUBLIC_BASE = "https://cdn.example.com/media"
+# MEDIA_PUBLIC_BASE = "/media"
+```
+
+New uploads (API and admin), bulk-moved files, and media-library URLs then use `{MEDIA_PUBLIC_BASE}/{key}` as their `publicUrl`, so the bucket's public `r2.dev` URL can stay disabled. A trailing slash on the base is trimmed. When `MEDIA_PUBLIC_BASE` is unset or blank, nothing changes: API uploads keep the `pub-{bucket}.r2.dev` URL and admin/derived URLs keep `/files/{key}`. Note that already-stored `public_url` values are not rewritten — only newly uploaded or moved media and URLs derived at read time pick up the new base.
+
 ### C. The Built-In `/files/*` Proxy
 
 SonicJS exposes a Worker-side route that streams from R2 with consistent headers, including `Cache-Control: public, max-age=31536000` (one year) and permissive CORS:
@@ -366,7 +381,7 @@ Before pointing real traffic at this:
 - **Tighten the MIME allowlist** — if your app only needs images, fork the validation schema in your project and remove video/audio types entirely.
 - **Drop the size cap** — for an avatar app, 50 MB is overkill; bring it down to 5 MB or less to limit abuse.
 - **Rate-limit `/api/media/upload`** — apply the built-in `rateLimit()` middleware so a single user can't burn through your R2 quota.
-- **Use a custom domain for assets** — `pub-*.r2.dev` is fine for development but slow to revoke if a bucket leaks. A custom domain on a Cloudflare zone gives you per-route firewall rules.
+- **Use a custom domain for assets** — `pub-*.r2.dev` is fine for development but slow to revoke if a bucket leaks. A custom domain on a Cloudflare zone gives you per-route firewall rules; set `MEDIA_PUBLIC_BASE` to it so generated `publicUrl` values use it.
 - **Audit deletes** — enable the security audit plugin to log who deleted what and when.
 
 ## Next Steps

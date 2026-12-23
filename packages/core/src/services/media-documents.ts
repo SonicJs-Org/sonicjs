@@ -25,6 +25,14 @@ export interface MediaUploadMeta {
 }
 
 export interface MediaUrlOptions {
+  /**
+   * Configured public base for media URLs (the `MEDIA_PUBLIC_BASE` binding), e.g.
+   * 'https://cdn.example.com/media' or the root-relative '/media'. When set (non-blank)
+   * it takes precedence over `r2PublicHost` and the default `/files/` route, so media
+   * can be served from a custom domain, CDN, or Worker route while the R2 bucket
+   * itself stays private.
+   */
+  publicBase?: string
   /** R2 public host, e.g. 'pub-xxxx.r2.dev' (matches the upload path's publicUrl). */
   r2PublicHost?: string
   /** Cloudflare Images account id for thumbnail delivery. */
@@ -39,10 +47,37 @@ export const MEDIA_QUERYABLE: QueryableField[] = [
   { name: 'tags', kind: 'facet', type: 'text' },
 ]
 
+function joinPublicBase(base: string, r2Key: string): string {
+  // Trim trailing slashes so 'https://cdn.example.com/media/' + '/uploads/a.png'
+  // does not produce a double slash. A base of '/' collapses to '/<r2Key>'.
+  return `${base.trim().replace(/\/+$/, '')}/${r2Key.replace(/^\/+/, '')}`
+}
+
+/**
+ * Build the public URL for a stored media object on the media-API path.
+ *
+ * When the `MEDIA_PUBLIC_BASE` binding is set, the URL is
+ * `${MEDIA_PUBLIC_BASE}/${r2Key}` — serve media from a custom domain, CDN, or a
+ * Worker route while keeping the R2 bucket private. When it is unset or blank the
+ * historical default is preserved: the bucket's r2.dev development URL
+ * (`https://pub-<BUCKET_NAME>.r2.dev/<r2Key>`).
+ */
+export function buildMediaPublicUrl(
+  env: { MEDIA_PUBLIC_BASE?: string; BUCKET_NAME?: string },
+  r2Key: string,
+): string {
+  if (env.MEDIA_PUBLIC_BASE?.trim()) return joinPublicBase(env.MEDIA_PUBLIC_BASE, r2Key)
+  const bucketName = env.BUCKET_NAME || 'sonicjs-media-dev'
+  return `https://pub-${bucketName}.r2.dev/${r2Key.replace(/^\/+/, '')}`
+}
+
 export function deriveMediaPublicUrl(r2Key: string, opts: MediaUrlOptions = {}): string {
-  // Default matches the admin media library's serving route (/files/<r2Key>); pass r2PublicHost for
-  // the public R2 domain instead.
-  return opts.r2PublicHost ? `https://${opts.r2PublicHost}/${r2Key}` : `/files/${r2Key}`
+  // A configured MEDIA_PUBLIC_BASE wins so derived URLs match the upload path.
+  // Otherwise the default matches the admin media library's serving route
+  // (/files/<r2Key>); pass r2PublicHost for the public R2 domain instead.
+  if (opts.publicBase?.trim()) return joinPublicBase(opts.publicBase, r2Key)
+  const key = r2Key.replace(/^\/+/, '')
+  return opts.r2PublicHost ? `https://${opts.r2PublicHost.replace(/\/+$/, '')}/${key}` : `/files/${key}`
 }
 
 export function deriveMediaThumbnailUrl(r2Key: string, mimeType: string, opts: MediaUrlOptions = {}): string | null {

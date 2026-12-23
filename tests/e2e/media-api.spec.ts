@@ -48,6 +48,27 @@ test.describe("Source: 81-media-document-model.spec.ts", () => {
       expect(del.ok()).toBeTruthy()
     })
 
+    test('API upload publicUrl ends with the R2 key (MEDIA_PUBLIC_BASE or default r2.dev base)', async ({ context }) => {
+      // The preview Worker does not set MEDIA_PUBLIC_BASE, so this exercises the
+      // default base; the configured-base branches are unit-tested in
+      // packages/core/src/__tests__/routes/api-media.public-url.test.ts.
+      // Either way the public URL must be <base>/<r2_key> with no double slash.
+      const fd = new FormData()
+      fd.append('file', new Blob([minimalJpeg], { type: 'image/jpeg' }), 'public-url-test.jpg')
+      fd.append('folder', 'uploads')
+
+      const uploadRes = await context.request.post('/api/media/upload', { multipart: fd })
+      expect(uploadRes.ok()).toBeTruthy()
+      const body = await uploadRes.json()
+      expect(body.success).toBe(true)
+      expect(body.file.r2_key).toBeTruthy()
+      expect(body.file.publicUrl.endsWith(`/${body.file.r2_key}`)).toBe(true)
+      expect(body.file.publicUrl).not.toContain('//uploads/')
+
+      const del = await context.request.delete(`/api/media/${body.file.id}`)
+      expect(del.ok()).toBeTruthy()
+    })
+
     test('API upload-multiple creates document-backed files; bulk-delete removes them', async ({ context }) => {
       const fd = new FormData()
       fd.append('files', new Blob([minimalJpeg], { type: 'image/jpeg' }), 'bulk-1.jpg')

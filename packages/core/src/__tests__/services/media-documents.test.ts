@@ -119,6 +119,26 @@ describe('media-as-document (Phase 6)', () => {
     }
   })
 
+  it('deriveMediaPublicUrl prefers a configured publicBase (MEDIA_PUBLIC_BASE)', () => {
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: 'https://cdn.example.com/media/' }))
+      .toBe('https://cdn.example.com/media/uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: '/media' }))
+      .toBe('/media/uploads/hero.jpg')
+    // publicBase wins over r2PublicHost; a blank base falls through to the defaults.
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: 'https://cdn.example.com', r2PublicHost: 'pub-x.r2.dev' }))
+      .toBe('https://cdn.example.com/uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: '  ', r2PublicHost: 'pub-x.r2.dev' }))
+      .toBe('https://pub-x.r2.dev/uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: '' }))
+      .toBe('/files/uploads/hero.jpg')
+
+    const doc = { rootId: 'r1', data: { ...META }, ownerId: 'u1', createdAt: 1000, updatedAt: 1000 }
+    expect(mediaDocToFile(doc, { publicBase: 'https://cdn.example.com/media' }).public_url)
+      .toBe('https://cdn.example.com/media/uploads/hero.jpg')
+    expect(mediaDocToRecord(doc, { publicBase: 'https://cdn.example.com/media' }).public_url)
+      .toBe('https://cdn.example.com/media/uploads/hero.jpg')
+  })
+
   it('thumbnail only for images with an Images account', () => {
     expect(deriveMediaThumbnailUrl('a/b.pdf', 'application/pdf', { imagesAccountId: 'x' })).toBeNull()
     expect(deriveMediaThumbnailUrl('a/b.jpg', 'image/jpeg', {})).toBeNull()

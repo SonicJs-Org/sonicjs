@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware'
 import { renderMediaLibraryPage, MediaLibraryPageData, FolderStats, TypeStats } from '../templates/pages/admin-media-library.template'
 import { renderMediaFileDetails, MediaFileDetailsData } from '../templates/components/media-file-details.template'
 import { MediaFile, renderMediaGrid } from '../templates/components/media-grid.template'
-import { MediaDocumentService, mediaDocToFile } from '../services/media-documents'
+import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl } from '../services/media-documents'
 import { getRequestTenant } from '../services/document-request-context'
 import { PluginService } from '../services/plugin-service'
 import type { Bindings, Variables } from '../app'
@@ -53,7 +53,7 @@ adminMediaRoutes.get('/', async (c) => {
 
     const mediaSvc = new MediaDocumentService(c.env.DB, getRequestTenant(c))
     const { files, total, folders: folderAgg, types: typeAgg } = await mediaSvc.list({ folder, type, limit, offset })
-    const mediaFiles: MediaFile[] = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles: MediaFile[] = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     const pageData: MediaLibraryPageData = {
       files: mediaFiles,
@@ -91,7 +91,7 @@ adminMediaRoutes.get('/selector', async (c) => {
 
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
     const { files } = await mediaSvc.list({ search: search.trim() || undefined, limit: 24 })
-    const mediaFiles = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     // Render media selector grid
     return c.html(html`
@@ -190,7 +190,7 @@ adminMediaRoutes.get('/search', async (c) => {
     
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
     const { files } = await mediaSvc.list({ folder, type, search: search.trim() || undefined, limit: 24 })
-    const mediaFiles = files.map(doc => mediaDocToFile(doc))
+    const mediaFiles = files.map(doc => mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE }))
 
     // Render through the same component the page uses, not a second copy of the card markup.
     // The local copy this replaced interpolated `original_name`, `alt`, `public_url` and `tags`
@@ -226,7 +226,7 @@ adminMediaRoutes.get('/:id/details', async (c) => {
     }
 
     const d = doc.data as Record<string, any>
-    const base = mediaDocToFile(doc)
+    const base = mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE })
     const file: MediaFile & { width?: number; height?: number; folder: string; uploadedAt: string } = {
       ...base,
       uploadedAt: new Date((doc.createdAt ?? 0) * 1000).toLocaleString(),
@@ -350,7 +350,8 @@ adminMediaRoutes.post('/upload', async (c) => {
         const fileId = doc.rootId
 
         // R12: also write legacy media row (decommission after read-flip is stable).
-        const publicUrl = `/files/${r2Key}`
+        // MEDIA_PUBLIC_BASE override; defaults to the /files/<r2Key> serving route.
+        const publicUrl = deriveMediaPublicUrl(r2Key, { publicBase: c.env.MEDIA_PUBLIC_BASE })
         const thumbnailUrl = file.type.startsWith('image/') ? publicUrl : null
         try {
           await c.env.DB.prepare(`

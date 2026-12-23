@@ -56,6 +56,7 @@
  * `oauth-providers` plugins) are mounted BEFORE this catch-all and so never reach it; they call
  * {@link hasVerifiedSecondFactor} directly in their own handlers.
  */
+import { countEmailedCode, TOO_MANY_CODES } from './emailed-code-limit'
 import type { Context } from 'hono'
 import type { D1Database } from '@cloudflare/workers-types'
 import { hasVerifiedSecondFactor } from './second-factor-guard'
@@ -158,6 +159,10 @@ export async function guardPasswordlessSecondFactor(
   if (!enrolled) return null
 
   if (initiateResponse) {
+    // Counted like a code that is sent, or no 429 would tell that the account has a second factor.
+    if (path === '/auth/email-otp/send-verification-otp' && !(await countEmailedCode(c.env.DB, `sign-in-otp-${email.toLowerCase()}`))) {
+      return c.json(TOO_MANY_CODES, 429)
+    }
     console.warn('[two-factor] passwordless initiation refused for an enrolled account:', path)
     return c.json(initiateResponse)
   }
@@ -174,7 +179,7 @@ export async function guardPasswordlessSecondFactor(
  * on `/sign-in/magic-link` or `/sign-in/email-otp`, or an app widens `allowedMediaTypes` through
  * `extendBetterAuth`, the block still applies instead of silently opening.
  */
-export async function readBody(
+async function readBody(
   c: Context<{ Bindings: { DB: D1Database } }>
 ): Promise<Record<string, unknown> | null> {
   const contentType = c.req.header('Content-Type') ?? ''

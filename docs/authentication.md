@@ -76,7 +76,7 @@ These are provided by Better Auth and handle session lifecycle:
 | GET | `/auth/get-session` | Fetch current session |
 | POST | `/auth/magic-link/send-link` | Send a magic link email |
 | POST | `/auth/magic-link/verify-link` | Verify a magic link |
-| POST | `/auth/email-otp/send-verification-otp` | Email a 6-digit code (at most 5 an hour per address, then `429`) |
+| POST | `/auth/email-otp/send-verification-otp` | Email a 6-digit code (at most 5 an hour for each address and `type`, then `429`; anyone can use these up, so keep another way to sign in) |
 | POST | `/auth/sign-in/email-otp` | Sign in with the code |
 | GET | `/auth/oauth/:provider` | Initiate OAuth flow (GitHub, Google) |
 

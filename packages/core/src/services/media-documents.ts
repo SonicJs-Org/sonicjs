@@ -89,7 +89,8 @@ export function isR2KeyReferenced(content: string[], r2Key: string): boolean {
  * Which of `r2Keys` are referenced by any content string, using the same
  * matching rules as {@link isR2KeyReferenced}. Cleanup checks every media
  * file against every document, so this builds one Aho-Corasick automaton over
- * all key patterns (`/<key>`, `"<key>"`, `'<key>'`, raw and URI-encoded) and
+ * all key patterns (`/<key>`, `"<key>"`, `'<key>'`; raw, URI-encoded, and
+ * HTML-escaped-ampersand forms) and
  * scans each content string exactly once, instead of rescanning all content
  * per media file. Each string is scanned separately, so a reference split
  * across two documents never matches.
@@ -122,7 +123,11 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
   }
 
   for (const r2Key of keys) {
-    for (const variant of new Set([r2Key, encodeURI(r2Key)])) {
+    // Raw, URI-encoded, and HTML-escaped-ampersand forms: stored markup may
+    // carry '/files/uploads/a&amp;b.jpg' for the key 'uploads/a&b.jpg'.
+    const variants = new Set([r2Key, encodeURI(r2Key)])
+    for (const variant of [...variants]) variants.add(variant.replace(/&/g, '&amp;'))
+    for (const variant of variants) {
       const patterns: Array<{ text: string; needsBoundary: boolean }> = [
         { text: `/${variant}`, needsBoundary: true },
         // A leading-slash key served from a root public base is referenced

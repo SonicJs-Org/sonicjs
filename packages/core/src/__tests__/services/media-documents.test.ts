@@ -189,6 +189,9 @@ describe('media-as-document (Phase 6)', () => {
     expect(isR2KeyReferenced(['![x](/uploads/hero.jpg)'], '/uploads/hero.jpg')).toBe(true)
     expect(isR2KeyReferenced(['/files//uploads/hero.jpg'], '/uploads/hero.jpg')).toBe(true)
     expect(isR2KeyReferenced(['/uploads/hero.jpg2'], '/uploads/hero.jpg')).toBe(false)
+    // An HTML-escaped ampersand in stored markup still references the key.
+    expect(isR2KeyReferenced(['<img src="/files/uploads/a&amp;b.jpg">'], 'uploads/a&b.jpg')).toBe(true)
+    expect(isR2KeyReferenced(['/files/uploads/a&amp;b.jpg2'], 'uploads/a&b.jpg')).toBe(false)
     // The multi-key index applies the same boundary rule.
     const referenced = findReferencedR2Keys(['/files/uploads/a.jpg/b.jpg'], ['uploads/a.jpg', 'uploads/a.jpg/b.jpg'])
     expect([...referenced]).toEqual(['uploads/a.jpg/b.jpg'])
@@ -268,7 +271,7 @@ describe('media-as-document (Phase 6)', () => {
     expect(mediaDocToRecord(moved).uploaded_at).toBe(originalCreatedAt)
   })
 
-  it('updateLocation seeds uploadedAt from the legacy row when the payload lacks it', async () => {
+  it('updateLocation seeds uploadedAt from the caller-provided legacy timestamp when the payload lacks it', async () => {
     const svc = new MediaDocumentService(db)
     // Backfilled asset: document created at backfill time, legacy row older.
     const doc = await svc.createFromUpload(META, 'u1')

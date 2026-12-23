@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { emailOTP } from 'better-auth/plugins/email-otp'
 import { createSonicJSApp } from '../../app'
 import { createTestD1 } from '../utils/d1-sqlite'
 
@@ -30,15 +31,23 @@ const CACHE_KV = {
   list: async () => ({ keys: [], list_complete: true }),
 }
 // A new IP address each time, unless given: the limit per IP address has its own test.
-const post = async (path: string, json: object, from = `192.0.2.${++ip % 250}`, contentType = 'application/json') => {
+const post = async (path: string, json: object, from = `192.0.2.${++ip % 250}`, contentType = 'application/json', cookie = '') => {
   const env = { DB: db, CACHE_KV, JWT_SECRET: 'test-secret-at-least-32-characters-long', BETTER_AUTH_SECRET: 'test-secret-at-least-32-characters-long', ENVIRONMENT: 'development' }
-  return app.fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': contentType, Origin: 'http://localhost', 'cf-connecting-ip': from }, body: JSON.stringify(json) }), env as never, { waitUntil() {}, passThroughOnException() {} } as never)
+  return app.fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': contentType, Origin: 'http://localhost', 'cf-connecting-ip': from, Cookie: cookie }, body: JSON.stringify(json) }), env as never, { waitUntil() {}, passThroughOnException() {} } as never)
 }
 const send = async (email = EMAIL, type = 'sign-in', path = SEND) => {
   await new Promise((resolve) => setTimeout(resolve, 2)) // Better Auth takes the newest code, by the millisecond
   return (await post(path, { email, type })).status
 }
 const lastCode = () => />(\d{6})</.exec(mails.at(-1)!)![1]!
+
+const TWO_FACTOR_USER = `INSERT INTO auth_user (id, email, first_name, last_name, role, is_active, two_factor_enabled, created_at, updated_at) VALUES ('two', 'two@sonic.test', 'T', 'F', 'viewer', 1, 1, 0, 0);
+      INSERT INTO auth_two_factor (id, user_id, secret, backup_codes, verified, created_at, updated_at) VALUES ('t', 'two', 's', 'b', 1, 0, 0)`
+const answers = async (email: string, path = SEND) => {
+  const seen: string[] = []
+  for (let i = 0; i < 6; i++) { const r = await post(path, { email, type: 'sign-in' }); seen.push(`${r.status} ${await r.text()}`) }
+  return seen
+}
 
 describe("Better Auth's emailed codes", () => {
   it('a new code no longer brings new guesses without end', async () => {
@@ -84,6 +93,60 @@ describe("Better Auth's emailed codes", () => {
     expect(await guess(lastCode())).toBe(200)
   })
 
+  const extended = (extend: (o: any) => object) => createSonicJSApp({ auth: { extendBetterAuth: (o: any) => ({ ...o, ...extend(o) }) } } as never)
+  const withEmailOTP = (options: object) => (o: any) => ({
+    plugins: [...o.plugins.filter((p: any) => p.id !== 'email-otp'), emailOTP({ sendVerificationOTP: async ({ otp }) => void mails.push(`>${otp}<`), ...options })],
+  })
+
+  it.each([
+    ['trailing slashes', (_o: any) => ({ advanced: { skipTrailingSlashes: true } }), `${SEND}/`],
+    ['reused codes', withEmailOTP({ resendStrategy: 'reuse' }), SEND],
+    ['both', (o: any) => ({ ...withEmailOTP({ resendStrategy: 'reuse' })(o), advanced: { skipTrailingSlashes: true } }), `${SEND}/`],
+  ])('also when an app turns on %s, with a second factor or not', async (_name, extend, path) => {
+    app = extended(extend)
+    db.raw.exec(TWO_FACTOR_USER)
+    const known = await answers(EMAIL, path)
+    expect(known.map((a) => a.slice(0, 3))).toEqual(['200', '200', '200', '200', '200', '429'])
+    expect(await answers('nobody@sonic.test', path)).toEqual(known)
+    expect(await answers('two@sonic.test', path)).toEqual(known)
+  })
+
+  it('counts codes sent by signing up again', async () => {
+    app = extended((o) => ({ ...withEmailOTP({ sendVerificationOnSignUp: true })(o), emailAndPassword: { ...o.emailAndPassword, requireEmailVerification: true } }))
+    const signUp = () => post('/auth/sign-up/email', { email: 'new@sonic.test', password: 'Sign-Up-Pass-1!', name: 'New' })
+    const statuses = []
+    for (let i = 0; i < 6; i++) statuses.push((await signUp()).status)
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 429])
+    expect(mails).toHaveLength(5)
+  })
+
+  it('a wrong code during an email change is not counted, and the right one still works', async () => {
+    app = extended((o) => ({ ...withEmailOTP({ changeEmail: { enabled: true, verifyCurrentEmail: true } })(o), user: { ...o.user, changeEmail: { enabled: true } } }))
+    await send()
+    const cookie = (await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() })).headers.getSetCookie().map((c) => c.split(';')[0]).join('; ')
+    for (let i = 0; i < 5; i++) await send(EMAIL, 'email-verification')
+    const change = async (otp: string) => (await post('/auth/email-otp/request-email-change', { newEmail: 'moved@sonic.test', otp }, undefined, undefined, cookie)).status
+    const right = lastCode()
+    expect(await change(right === '000000' ? '000001' : '000000')).toBe(400)
+    expect(await change(right)).toBe(200)
+  })
+
+  it('checking a code does not count, and storing one again after KV failed counts once', async () => {
+    await send()
+    const check = async (otp: string) => (await post('/auth/email-otp/check-verification-otp', { email: EMAIL, type: 'sign-in', otp })).status
+    for (let i = 0; i < 5; i++) expect(await check(lastCode())).toBe(200)
+    const { put } = CACHE_KV
+    for (let i = 0; i < 4; i++) {
+      let failed = false
+      CACHE_KV.put = async (key, value) => { if (!failed && key.includes('-otp-')) { failed = true; throw new Error('KV down') } return put(key, value) }
+      expect(await send()).toBe(200)
+      expect(failed).toBe(true)
+    }
+    CACHE_KV.put = put
+    expect(await send()).toBe(429)
+    expect((await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() })).status).toBe(200)
+  })
+
   it('requests that are refused do not count', async () => {
     for (let i = 0; i < 6; i++) {
       expect((await post(SEND, { email: EMAIL })).status).toBe(400)
@@ -101,13 +164,7 @@ describe("Better Auth's emailed codes", () => {
   })
 
   it('answers the same for unknown emails and accounts with a second factor', async () => {
-    db.raw.exec(`INSERT INTO auth_user (id, email, first_name, last_name, role, is_active, two_factor_enabled, created_at, updated_at) VALUES ('two', 'two@sonic.test', 'T', 'F', 'viewer', 1, 1, 0, 0);
-      INSERT INTO auth_two_factor (id, user_id, secret, backup_codes, verified, created_at, updated_at) VALUES ('t', 'two', 's', 'b', 1, 0, 0)`)
-    const answers = async (email: string) => {
-      const seen: string[] = []
-      for (let i = 0; i < 6; i++) { const r = await post(SEND, { email, type: 'sign-in' }); seen.push(`${r.status} ${await r.text()}`) }
-      return seen
-    }
+    db.raw.exec(TWO_FACTOR_USER)
     const known = await answers(EMAIL)
     expect(known[5]).toMatch(/^429 /)
     expect(await answers('nobody@sonic.test')).toEqual(known)

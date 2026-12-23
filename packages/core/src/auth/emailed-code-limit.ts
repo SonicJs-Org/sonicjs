@@ -5,13 +5,11 @@ const CODES_PER_HOUR = 5
 const HOUR_MS = 60 * 60 * 1000
 export const TOO_MANY_CODES = { message: 'Too many requests. Please try again in an hour.', code: 'TOO_MANY_REQUESTS' }
 
-/** Better Auth's routes that email a code. The others store a code again after a wrong guess. */
-const SEND_PATHS = new Set([
-  '/email-otp/send-verification-otp',
-  '/email-otp/request-password-reset',
-  '/forget-password/email-otp',
-  '/email-otp/request-email-change',
-])
+/**
+ * Routes that store the same code again after checking it. Not those of the phone and second-factor plugins,
+ * whose codes aren't emailed or have their own limit.
+ */
+const STORES_AGAIN = /^\/(email-otp\/(check-verification-otp|reset-password)|two-factor\/.*|phone-number\/.*)$/
 
 /**
  * Counts a code for this identifier (its kind and address), unless the hour's are used up. In one statement,
@@ -34,13 +32,20 @@ export async function countEmailedCode(db: D1Database, identifier: string): Prom
   return meta.changes > 0
 }
 
+type AuthContext = { path?: string; body?: { email?: unknown; type?: unknown } } | null
+
 /**
  * Better Auth allows three guesses per code but any number of codes, so without a limit on codes there is none
  * on guesses. It stores a code before it looks for the account, so the 429 doesn't tell whether there is one.
  */
 export const emailedCodeLimitPlugin = (db: D1Database) => {
-  // For this request: createAuth runs once for each.
-  let refused = false
+  // Per identifier, for this request only (createAuth runs once for each): Better Auth may store a code twice.
+  const allowed = new Map<string, boolean>()
+  const count = async (identifier: string) => {
+    if (!allowed.has(identifier)) allowed.set(identifier, await countEmailedCode(db, identifier))
+    if (!allowed.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
+  }
+  const pathOf = (context?: AuthContext) => (context?.path ?? '').replace(/\/+$/, '')
   return {
     id: 'sonicjs-emailed-code-limit',
     init: () => ({
@@ -48,14 +53,21 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
         databaseHooks: {
           verification: {
             create: {
-              before: async ({ identifier }: { identifier: string }, context?: { path?: string } | null) => {
-                if (!SEND_PATHS.has(context?.path ?? '')) return
-                refused ||= !(await countEmailedCode(db, identifier))
-                if (refused) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
+              // A new code ends in its number of wrong guesses, 0.
+              before: async ({ identifier, value }: { identifier: string; value: string }, context?: AuthContext) => {
+                if (value.endsWith(':0') && !STORES_AGAIN.test(pathOf(context))) await count(identifier)
+              },
+            },
+            update: {
+              // With `resendStrategy: 'reuse'`, sending a code again only updates it.
+              before: async (_data: object, context?: AuthContext) => {
+                const { email, type } = context?.body ?? {}
+                const sends = ['/email-otp/send-verification-otp', '/email-otp/request-password-reset', '/forget-password/email-otp']
+                if (typeof email === 'string' && sends.includes(pathOf(context))) await count(`${type ?? 'forget-password'}-otp-${email.toLowerCase()}`)
               },
             },
             // When a code can't be stored, Better Auth deletes the previous one and tries again. Keep that one.
-            delete: { before: async () => (refused ? false : undefined) },
+            delete: { before: async () => ([...allowed.values()].includes(false) ? false : undefined) },
           },
         },
       },

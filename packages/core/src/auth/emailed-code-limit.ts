@@ -45,7 +45,7 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
     if (!allowed.has(identifier)) allowed.set(identifier, await countEmailedCode(db, identifier))
     if (!allowed.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
   }
-  const pathOf = (context?: AuthContext) => (context?.path ?? '').replace(/\/+$/, '')
+  const pathOf = (context?: AuthContext) => context?.path ?? ''
   return {
     id: 'sonicjs-emailed-code-limit',
     init: () => ({

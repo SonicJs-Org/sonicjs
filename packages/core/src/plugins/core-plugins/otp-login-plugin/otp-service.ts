@@ -116,6 +116,7 @@ export class OTPService {
     settings: OTPSettings
   ): Promise<{ valid: boolean; error?: string }> {
     const now = Date.now()
+    const normalizedEmail = email.toLowerCase()
     const { results } = await this.db.prepare(`
       UPDATE otp_codes
       SET attempts = attempts + 1,
@@ -123,9 +124,14 @@ export class OTPService {
         used_at = CASE WHEN code = ? THEN ? END
       WHERE user_email = ? AND used = 0 AND expires_at >= ? AND attempts < ?
       RETURNING used
-    `).bind(code, code, now, email.toLowerCase(), now, settings.maxAttempts).all<{ used: number }>()
+    `).bind(code, code, now, normalizedEmail, now, settings.maxAttempts).all<{ used: number }>()
+    if (!results.some((row) => row.used === 1)) return { valid: false, error: 'Invalid or expired code' }
 
-    return results.some((row) => row.used === 1) ? { valid: true } : { valid: false, error: 'Invalid or expired code' }
+    // Signing in ends the email's other open codes. Expired, not used: the statistics count used ones as sign-ins.
+    await this.db.prepare(`
+      UPDATE otp_codes SET expires_at = ? WHERE user_email = ? AND used = 0 AND expires_at >= ?
+    `).bind(now - 1, normalizedEmail, now).run()
+    return { valid: true }
   }
 
   /**
@@ -160,15 +166,15 @@ export class OTPService {
   }
 
   /**
-   * Clean up expired codes (for maintenance)
+   * Clean up expired codes (for maintenance). Codes from the last hour stay: the hourly limit counts them.
    */
   async cleanupExpiredCodes(): Promise<number> {
     const now = Date.now()
 
     const result = await this.db.prepare(`
       DELETE FROM otp_codes
-      WHERE expires_at < ? OR (used = 1 AND used_at < ?)
-    `).bind(now, now - (30 * 24 * 60 * 60 * 1000)).run() // Keep used codes for 30 days
+      WHERE (expires_at < ? AND created_at < ?) OR (used = 1 AND used_at < ?)
+    `).bind(now, now - 60 * 60 * 1000, now - (30 * 24 * 60 * 60 * 1000)).run() // Keep used codes for 30 days
 
     return result.meta.changes || 0
   }

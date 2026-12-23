@@ -6,8 +6,37 @@
 
 import { HookSystem, HookHandler, PluginHook, HookContext } from '../types'
 
+// Recursion guard scoped to the current async execution chain. Tracking
+// in-progress hooks in AsyncLocalStorage (instead of a shared instance Set)
+// means concurrent requests executing the same hook don't suppress each other,
+// and a slow/abandoned handler can't wedge a hook name for the isolate's
+// lifetime — both real hazards now that hooks fire per-request in a Worker.
+// Only true re-entrancy (a handler re-triggering its own hook within the same
+// call chain) is short-circuited.
+//
+// Loaded dynamically (same pattern as utils/request-trace) so builds without
+// nodejs_compat still bundle; where AsyncLocalStorage is unavailable we fall
+// back to the previous instance-level Set guard rather than no guard at all.
+type HookExecutionStorage = {
+  run<R>(store: Set<string>, fn: () => R): R
+  getStore(): Set<string> | undefined
+}
+
+let hookExecutionStoragePromise: Promise<HookExecutionStorage | null> | null = null
+
+function loadHookExecutionStorage(): Promise<HookExecutionStorage | null> {
+  hookExecutionStoragePromise ??= import(/* @vite-ignore */ /* webpackIgnore: true */ 'node:async_hooks')
+    .then((m: any) => (m.AsyncLocalStorage ? new m.AsyncLocalStorage() : null))
+    .catch(() => {
+      const ctor = (globalThis as any).AsyncLocalStorage
+      return ctor ? new ctor() : null
+    })
+  return hookExecutionStoragePromise
+}
+
 export class HookSystemImpl implements HookSystem {
   private hooks: Map<string, PluginHook[]> = new Map()
+  // Fallback recursion guard, used only where AsyncLocalStorage is unavailable.
   private executing: Set<string> = new Set()
 
   /**
@@ -45,7 +74,22 @@ export class HookSystemImpl implements HookSystem {
       return data
     }
 
-    // Prevent infinite recursion
+    const storage = await loadHookExecutionStorage()
+    if (storage) {
+      // Prevent infinite recursion — only within the SAME async execution chain.
+      const stack = storage.getStore()
+      if (stack?.has(hookName)) {
+        console.warn(`Hook recursion detected for: ${hookName}`)
+        return data
+      }
+      const nextStack = new Set(stack)
+      nextStack.add(hookName)
+      return storage.run(nextStack, () => this.runHandlers(hookName, hooks, data, context))
+    }
+
+    // No AsyncLocalStorage (no nodejs_compat): instance-level guard. Concurrent
+    // executions of the same hook suppress each other, but recursion is still
+    // prevented.
     if (this.executing.has(hookName)) {
       console.warn(`Hook recursion detected for: ${hookName}`)
       return data
@@ -54,37 +98,46 @@ export class HookSystemImpl implements HookSystem {
     this.executing.add(hookName)
 
     try {
-      let result = data
-      let cancelled = false
-
-      const hookContext: HookContext = {
-        plugin: '', // Will be set by the plugin manager
-        context: context || {},
-        cancel: () => { cancelled = true }
-      }
-
-      for (const hook of hooks) {
-        if (cancelled) {
-          console.debug(`Hook execution cancelled: ${hookName}`)
-          break
-        }
-
-        try {
-          console.debug(`Executing hook: ${hookName} (priority: ${hook.priority})`)
-          result = await hook.handler(result, hookContext)
-        } catch (error) {
-          console.error(`Hook execution failed: ${hookName}`, error)
-          // Continue executing other hooks unless it's a critical error
-          if (error instanceof Error && error.message.includes('CRITICAL')) {
-            throw error
-          }
-        }
-      }
-
-      return result
+      return await this.runHandlers(hookName, hooks, data, context)
     } finally {
       this.executing.delete(hookName)
     }
+  }
+
+  private async runHandlers(
+    hookName: string,
+    hooks: PluginHook[],
+    data: any,
+    context?: any
+  ): Promise<any> {
+    let result = data
+    let cancelled = false
+
+    const hookContext: HookContext = {
+      plugin: '', // Will be set by the plugin manager
+      context: context || {},
+      cancel: () => { cancelled = true }
+    }
+
+    for (const hook of hooks) {
+      if (cancelled) {
+        console.debug(`Hook execution cancelled: ${hookName}`)
+        break
+      }
+
+      try {
+        console.debug(`Executing hook: ${hookName} (priority: ${hook.priority})`)
+        result = await hook.handler(result, hookContext)
+      } catch (error) {
+        console.error(`Hook execution failed: ${hookName}`, error)
+        // Continue executing other hooks unless it's a critical error
+        if (error instanceof Error && error.message.includes('CRITICAL')) {
+          throw error
+        }
+      }
+    }
+
+    return result
   }
 
   /**
@@ -135,6 +188,8 @@ export class HookSystemImpl implements HookSystem {
    */
   clear(): void {
     this.hooks.clear()
+    // Only the no-AsyncLocalStorage fallback keeps execution state to clear;
+    // the ALS guard is scoped per async execution chain.
     this.executing.clear()
   }
 

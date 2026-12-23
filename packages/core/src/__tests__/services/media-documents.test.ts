@@ -329,9 +329,110 @@ describe('media-as-document (Phase 6)', () => {
     await svc.createFromUpload({ ...META, folder: 'photos', r2Key: 'photos/hero.jpg' }, 'u1')
     expect(await svc.findCanonicalForLegacy('another-legacy-id', ['elsewhere/hero.jpg'], 'hero.jpg')).toBeNull()
     expect(await svc.resolveCanonicalForLegacy('another-legacy-id', ['elsewhere/hero.jpg'], 'hero.jpg'))
-      .toEqual({ document: null, ambiguousFilename: true })
+      .toEqual({ document: null, ambiguousFilename: true, keyDocuments: [] })
     expect(await svc.resolveCanonicalForLegacy('another-legacy-id', ['elsewhere/other.jpg'], 'other.jpg'))
-      .toEqual({ document: null, ambiguousFilename: false })
+      .toEqual({ document: null, ambiguousFilename: false, keyDocuments: [] })
+  })
+
+
+  it('resolveCanonicalForLegacyBatch matches single resolution across chunks, incl. key occupants', async () => {
+    const svc = new MediaDocumentService(db)
+    // More lookups than one chunk (16) so chunking is exercised.
+    const docs = []
+    for (let i = 0; i < 20; i++) {
+      docs.push(await svc.createFromUpload(
+        { ...META, filename: `f${i}.jpg`, originalName: `F${i}.jpg`, r2Key: `uploads/f${i}.jpg`, legacyMediaId: `legacy-${i}` },
+        'u1',
+      ))
+    }
+    // A second document occupying a target key another lookup asks about.
+    const occupant = await svc.createFromUpload(
+      { ...META, filename: 'other.jpg', r2Key: 'archive/f0.jpg' }, 'u1',
+    )
+    const lookups = docs.map((doc, i) => ({
+      legacyId: `legacy-${i}`,
+      r2Keys: [`uploads/f${i}.jpg`, `archive/f${i}.jpg`],
+      filename: `f${i}.jpg`,
+    }))
+    lookups.push({ legacyId: 'genuine-legacy-only', r2Keys: ['uploads/nope.jpg'], filename: 'nope.jpg' })
+
+    const resolutions = await svc.resolveCanonicalForLegacyBatch(lookups)
+    expect(resolutions).toHaveLength(lookups.length)
+    resolutions.slice(0, 20).forEach((resolution, i) => {
+      expect(resolution.document?.rootId).toBe(docs[i].rootId)
+      expect(resolution.ambiguousFilename).toBe(false)
+    })
+    // The target-key occupant is reported alongside the resolved document.
+    expect(resolutions[0].keyDocuments.map(d => d.rootId).sort())
+      .toEqual([docs[0].rootId, occupant.rootId].sort())
+    expect(resolutions[20]).toEqual({ document: null, ambiguousFilename: false, keyDocuments: [] })
+    // Batch and single resolution agree.
+    const single = await svc.resolveCanonicalForLegacy('legacy-3', ['uploads/f3.jpg', 'archive/f3.jpg'], 'f3.jpg')
+    expect(single.document?.rootId).toBe(resolutions[3].document?.rootId)
+    expect(await svc.resolveCanonicalForLegacyBatch([])).toEqual([])
+  })
+
+  it('repairLegacyMirror stamps uploadedAt/legacyMediaId on an earlier backfill document', async () => {
+    const svc = new MediaDocumentService(db)
+    // Earlier backfill: document created at backfill time, payload predates
+    // uploadedAt/legacyMediaId.
+    const doc = await svc.createFromUpload(META, 'u1')
+    db.raw.prepare("UPDATE documents SET data = json_remove(data, '$.uploadedAt') WHERE root_id = ?").run(doc.rootId)
+    const createdAtBefore = db.raw.prepare('SELECT created_at, updated_at FROM documents WHERE root_id = ?').get(doc.rootId)
+    const row = {
+      legacyId: 'legacy-row-id', r2Key: META.r2Key, filename: META.filename,
+      originalName: META.originalName, mimeType: META.mimeType, size: META.size,
+      uploadedBy: 'u1', uploadedAt: 1_500_000_000,
+    }
+
+    expect(await svc.repairLegacyMirror(row)).toBe('repaired')
+    const repaired = await svc.getByRootId(doc.rootId)
+    expect((repaired.data as any).uploadedAt).toBe(1_500_000_000)
+    expect((repaired.data as any).legacyMediaId).toBe('legacy-row-id')
+    expect(mediaDocToRecord(repaired).uploaded_at).toBe(1_500_000_000)
+    // No new revision: document timestamps are untouched, so the asset does
+    // not jump in updated_at-ordered lists.
+    expect(db.raw.prepare('SELECT created_at, updated_at FROM documents WHERE root_id = ?').get(doc.rootId))
+      .toEqual(createdAtBefore)
+    // Idempotent, and the association now resolves exactly.
+    expect(await svc.repairLegacyMirror(row)).toBe('current')
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['unrelated/key.jpg']))?.rootId).toBe(doc.rootId)
+    // No document at the key: caller creates one.
+    expect(await svc.repairLegacyMirror({ ...row, r2Key: 'uploads/missing.jpg' })).toBe('missing')
+  })
+
+  it('repairLegacyMirror refuses to claim a foreign or ambiguous document at the key', async () => {
+    const svc = new MediaDocumentService(db)
+    const foreign = await svc.createFromUpload({ ...META, legacyMediaId: 'someone-elses-row' }, 'u1')
+    const row = {
+      legacyId: 'legacy-row-id', r2Key: META.r2Key, filename: META.filename,
+      originalName: META.originalName, mimeType: META.mimeType, size: META.size,
+      uploadedBy: 'u1', uploadedAt: 1_500_000_000,
+    }
+    expect(await svc.repairLegacyMirror(row)).toBe('skipped-foreign')
+    expect((await svc.getByRootId(foreign.rootId)).data.legacyMediaId).toBe('someone-elses-row')
+    expect((await svc.getByRootId(foreign.rootId)).data.uploadedAt).not.toBe(1_500_000_000)
+
+    // Intrinsic metadata that does not corroborate the legacy row.
+    const mismatched = await svc.createFromUpload(
+      { ...META, filename: 'other.jpg', r2Key: 'uploads/other.jpg', size: 42 }, 'u1',
+    )
+    expect(await svc.repairLegacyMirror({ ...row, r2Key: 'uploads/other.jpg', filename: 'other.jpg' }))
+      .toBe('skipped-foreign')
+    expect((await svc.getByRootId(mismatched.rootId)).data.legacyMediaId).toBeUndefined()
+
+    // Two documents share the key: which one mirrors the row is a guess.
+    await svc.createFromUpload({ ...META, filename: 'dup.jpg', r2Key: 'uploads/dup.jpg' }, 'u1')
+    await svc.createFromUpload({ ...META, filename: 'dup.jpg', r2Key: 'uploads/dup.jpg' }, 'u1')
+    expect(await svc.repairLegacyMirror({ ...row, r2Key: 'uploads/dup.jpg', filename: 'dup.jpg' }))
+      .toBe('skipped-ambiguous')
+  })
+
+  it('createFromUpload records legacyMediaId when the backfill provides it', async () => {
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload({ ...META, legacyMediaId: 'legacy-row-id' }, 'u1')
+    expect((doc.data as any).legacyMediaId).toBe('legacy-row-id')
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['elsewhere/key.jpg']))?.rootId).toBe(doc.rootId)
   })
 
   it('thumbnail only for images with an Images account', () => {

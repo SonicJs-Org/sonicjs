@@ -29,6 +29,14 @@ export interface MediaUploadMeta {
    * because a document revision's created_at resets on every saveDraft.
    */
   uploadedAt?: number
+  /**
+   * Legacy `media` row id this document mirrors. Set by the legacy backfill,
+   * whose document gets a freshly generated rootId, so later reconciliation
+   * (bulk move, cleanup) can match on the explicit association instead of
+   * guessing from the r2Key/filename. Uploads dual-write with
+   * rootId === legacy id and do not need it.
+   */
+  legacyMediaId?: string
 }
 
 export interface MediaUrlOptions {
@@ -331,6 +339,45 @@ export interface MediaDeleteImpact {
   weakRefs: Array<{ fromDocumentId: string; fieldName: string }>
 }
 
+/** One legacy row to resolve a canonical document for. */
+export interface CanonicalLookup {
+  legacyId: string
+  r2Keys: string[]
+  filename?: string
+}
+
+export interface CanonicalResolution {
+  document: Document | null
+  ambiguousFilename: boolean
+  /** Every live document pointing at one of the lookup's r2Keys. */
+  keyDocuments: Document[]
+}
+
+/**
+ * Match one lookup against candidate documents already fetched for it (or
+ * for a batch containing it). Priority: rootId, recorded legacyMediaId
+ * association, candidate r2Keys in caller order, then a unique filename.
+ */
+function matchCanonical(docs: Document[], lookup: CanonicalLookup): CanonicalResolution {
+  const keys = [...new Set(lookup.r2Keys.filter(Boolean))]
+  const dataOf = (doc: Document) => doc.data as Record<string, any>
+  const keyDocuments = docs.filter(doc => keys.includes(dataOf(doc).r2Key))
+  const byFilename = lookup.filename
+    ? docs.filter(
+        doc =>
+          dataOf(doc).filename === lookup.filename &&
+          String(dataOf(doc).r2Key ?? '').split('/').pop() === lookup.filename,
+      )
+    : []
+  const exact =
+    docs.find(doc => doc.rootId === lookup.legacyId) ??
+    docs.find(doc => dataOf(doc).legacyMediaId === lookup.legacyId) ??
+    keys.map(key => docs.find(doc => dataOf(doc).r2Key === key)).find(Boolean)
+  if (exact) return { document: exact, ambiguousFilename: false, keyDocuments }
+  if (byFilename.length === 1) return { document: byFilename[0]!, ambiguousFilename: false, keyDocuments }
+  return { document: null, ambiguousFilename: byFilename.length > 1, keyDocuments }
+}
+
 export class MediaDocumentService {
   constructor(private db: D1Database, private tenantId = 'default') {}
 
@@ -360,6 +407,7 @@ export class MediaDocumentService {
           caption: meta.caption ?? '',
           tags: meta.tags ?? [],
           uploadedAt,
+          ...(meta.legacyMediaId ? { legacyMediaId: meta.legacyMediaId } : {}),
         },
         ownerId: createdBy ?? null,
         publishOnCreate: true,
@@ -454,42 +502,63 @@ export class MediaDocumentService {
    * false is a genuine legacy-only row; with it true, several documents
    * carry the filename and none matched exactly, so which (if any) is this
    * asset is unknown — destructive callers must fail closed rather than
-   * delete around live documents.
+   * delete around live documents. `keyDocuments` lists every live document
+   * pointing at one of the candidate keys, so a caller about to write to a
+   * target key can tell whether some other document already occupies it
+   * even when the resolved document was matched some other way.
    */
   async resolveCanonicalForLegacy(
     legacyId: string,
     r2Keys: string[],
     filename?: string,
-  ): Promise<{ document: Document | null; ambiguousFilename: boolean }> {
-    const keys = [...new Set(r2Keys.filter(Boolean))]
-    const clauses = ['root_id = ?', "json_extract(data, '$.legacyMediaId') = ?"]
-    const params: string[] = [legacyId, legacyId]
-    if (keys.length > 0) {
-      clauses.push(`json_extract(data, '$.r2Key') IN (${keys.map(() => '?').join(', ')})`)
-      params.push(...keys)
+  ): Promise<CanonicalResolution> {
+    const [resolution] = await this.resolveCanonicalForLegacyBatch([{ legacyId, r2Keys, filename }])
+    return resolution!
+  }
+
+  /**
+   * {@link resolveCanonicalForLegacy} for many legacy rows at once (cleanup
+   * resolves every candidate). The json_extract predicates are unindexed,
+   * so resolving row by row rescans the tenant's media documents per file;
+   * this fetches the candidate documents for a chunk of rows in one query
+   * and matches each row in memory with the same priority rules. Chunks
+   * keep the bind count under D1's limit (worst case per row: legacy id,
+   * association id, two keys, filename). Results align with `lookups`.
+   */
+  async resolveCanonicalForLegacyBatch(lookups: CanonicalLookup[]): Promise<CanonicalResolution[]> {
+    const resolutions: CanonicalResolution[] = new Array(lookups.length)
+    const CHUNK = 16
+    for (let start = 0; start < lookups.length; start += CHUNK) {
+      const chunk = lookups.slice(start, start + CHUNK)
+      const legacyIds = [...new Set(chunk.map(l => l.legacyId).filter(Boolean))]
+      const keys = [...new Set(chunk.flatMap(l => l.r2Keys).filter(Boolean))]
+      const filenames = [...new Set(chunk.map(l => l.filename).filter((f): f is string => Boolean(f)))]
+      const clauses: string[] = []
+      const params: string[] = []
+      const inClause = (expr: string, values: string[]) => {
+        if (values.length === 0) return
+        clauses.push(`${expr} IN (${values.map(() => '?').join(', ')})`)
+        params.push(...values)
+      }
+      inClause('root_id', legacyIds)
+      inClause("json_extract(data, '$.legacyMediaId')", legacyIds)
+      inClause("json_extract(data, '$.r2Key')", keys)
+      inClause("json_extract(data, '$.filename')", filenames)
+      let docs: Document[] = []
+      if (clauses.length > 0) {
+        const { results } = await this.db
+          .prepare(
+            `SELECT * FROM documents WHERE tenant_id = ? AND type_id = 'media_asset' AND is_current_draft = 1 AND deleted_at IS NULL AND (${clauses.join(' OR ')}) ORDER BY created_at ASC, id ASC`,
+          )
+          .bind(this.tenantId, ...params)
+          .all<Record<string, any>>()
+        docs = (results ?? []).map(rowToMinimalDoc)
+      }
+      chunk.forEach((lookup, i) => {
+        resolutions[start + i] = matchCanonical(docs, lookup)
+      })
     }
-    if (filename) {
-      clauses.push("json_extract(data, '$.filename') = ?")
-      params.push(filename)
-    }
-    const { results } = await this.db
-      .prepare(
-        `SELECT * FROM documents WHERE tenant_id = ? AND type_id = 'media_asset' AND is_current_draft = 1 AND deleted_at IS NULL AND (${clauses.join(' OR ')}) ORDER BY created_at ASC, id ASC`,
-      )
-      .bind(this.tenantId, ...params)
-      .all<Record<string, any>>()
-    const docs = (results ?? []).map(rowToMinimalDoc)
-    const dataOf = (doc: Document) => doc.data as Record<string, any>
-    const byFilename = filename
-      ? docs.filter(doc => dataOf(doc).filename === filename && String(dataOf(doc).r2Key ?? '').split('/').pop() === filename)
-      : []
-    const exact =
-      docs.find(doc => doc.rootId === legacyId) ??
-      docs.find(doc => dataOf(doc).legacyMediaId === legacyId) ??
-      keys.map(key => docs.find(doc => dataOf(doc).r2Key === key)).find(Boolean)
-    if (exact) return { document: exact, ambiguousFilename: false }
-    if (byFilename.length === 1) return { document: byFilename[0]!, ambiguousFilename: false }
-    return { document: null, ambiguousFilename: byFilename.length > 1 }
+    return resolutions
   }
 
   /** {@link resolveCanonicalForLegacy} for callers that only need the document. */
@@ -499,6 +568,83 @@ export class MediaDocumentService {
     filename?: string,
   ): Promise<Document | null> {
     return (await this.resolveCanonicalForLegacy(legacyId, r2Keys, filename)).document
+  }
+
+  /**
+   * Repair the canonical document that already mirrors a legacy row at
+   * `r2Key`, for the backfill script: documents created by an earlier
+   * backfill predate the payload `uploadedAt`/`legacyMediaId` fields, so
+   * they report the backfill time as the upload time and can only be
+   * re-resolved by key/filename. Stamp both from the legacy row. Returns
+   * 'missing' when no document points at the key (the caller creates one),
+   * 'current' when nothing needed changing, 'repaired' after an update,
+   * and a 'skipped-*' status — leaving everything untouched — when several
+   * documents share the key or the document at the key does not corroborate
+   * this legacy row (explicit association with another row, or intrinsic
+   * metadata that differs): claiming it would rebind another asset.
+   * The patch is a direct json_set on the current row, not a new revision:
+   * a saveDraft would reset created_at/updated_at and make the asset look
+   * freshly uploaded in updated_at-ordered lists, which is the very
+   * symptom being repaired. Neither field is queryable or FTS-indexed.
+   */
+  async repairLegacyMirror(row: {
+    legacyId: string
+    r2Key: string
+    filename?: string | null
+    originalName?: string | null
+    mimeType?: string | null
+    size?: number | null
+    uploadedBy?: string | null
+    /** Legacy uploaded_at, epoch seconds. */
+    uploadedAt?: number | null
+  }): Promise<'missing' | 'current' | 'repaired' | 'skipped-ambiguous' | 'skipped-foreign'> {
+    const { results } = await this.db
+      .prepare(
+        "SELECT * FROM documents WHERE tenant_id = ? AND type_id = 'media_asset' AND is_current_draft = 1 AND json_extract(data, '$.r2Key') = ? ORDER BY created_at ASC, id ASC",
+      )
+      .bind(this.tenantId, row.r2Key)
+      .all<Record<string, any>>()
+    const docs = (results ?? []).map(rowToMinimalDoc)
+    if (docs.length === 0) return 'missing'
+    if (docs.length > 1) return 'skipped-ambiguous'
+    const doc = docs[0]!
+    const data = doc.data as Record<string, any>
+    // A soft-deleted document at the key is not a live mirror to repair,
+    // and creating a second document beside it would fork the asset.
+    const deleted = (results![0] as Record<string, any>).deleted_at
+    const corroborates =
+      deleted == null &&
+      (data.legacyMediaId == null || data.legacyMediaId === row.legacyId) &&
+      (row.filename == null || data.filename == null || data.filename === row.filename) &&
+      (row.originalName == null || data.originalName == null || data.originalName === row.originalName) &&
+      (row.mimeType == null || data.mimeType == null || data.mimeType === row.mimeType) &&
+      (row.size == null || data.size == null || data.size === row.size) &&
+      (row.uploadedBy == null || doc.ownerId == null || doc.ownerId === row.uploadedBy)
+    if (!corroborates) return 'skipped-foreign'
+
+    const uploadedAt =
+      typeof row.uploadedAt === 'number' && row.uploadedAt > 0 ? row.uploadedAt : undefined
+    const sets: string[] = []
+    const params: (string | number)[] = []
+    if (data.legacyMediaId !== row.legacyId) {
+      sets.push("data = json_set(data, '$.legacyMediaId', ?)")
+      params.push(row.legacyId)
+    }
+    if (uploadedAt !== undefined && data.uploadedAt !== uploadedAt) {
+      sets.push("data = json_set(data, '$.uploadedAt', ?)")
+      params.push(uploadedAt)
+    }
+    if (sets.length === 0) return 'current'
+    // Each json_set reads the row's data; chaining them in one UPDATE would
+    // have the second assignment overwrite the first in SQLite, so apply
+    // them one statement at a time.
+    for (let i = 0; i < sets.length; i++) {
+      await this.db
+        .prepare(`UPDATE documents SET ${sets[i]} WHERE id = ? AND tenant_id = ?`)
+        .bind(params[i]!, doc.id, this.tenantId)
+        .run()
+    }
+    return 'repaired'
   }
 
   /** Soft-delete all version rows for a media_asset root (sets deleted_at; excludes from list). */

@@ -205,4 +205,25 @@ describe('admin-media — document-authoritative upload + reference-aware delete
     const legacy = db.raw.prepare('SELECT deleted_at FROM media WHERE id=?').get('legacy-1')
     expect(legacy.deleted_at).not.toBeNull()
   })
+  it('cleanup fails closed when a filename-only document could belong to either of two legacy rows', async () => {
+    // One stale document carries the filename; two legacy rows share it and
+    // neither matches the document by id or key. Batch resolution must not
+    // claim it for either row (namesake counts come from the loaded rows).
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'archive', r2Key: 'archive/hero.jpg' },
+      'u1',
+    )
+    db.raw.prepare('CREATE TABLE media (id TEXT PRIMARY KEY, r2_key TEXT, filename TEXT, deleted_at INTEGER)').run()
+    db.raw.prepare('INSERT INTO media (id, r2_key, filename) VALUES (?, ?, ?)').run('legacy-1', 'uploads/hero.jpg', 'hero.jpg')
+    db.raw.prepare('INSERT INTO media (id, r2_key, filename) VALUES (?, ?, ?)').run('legacy-2', 'photos/hero.jpg', 'hero.jpg')
+
+    const res = await app.request('/admin/media/cleanup', { method: 'DELETE' })
+    expect(res.status).toBe(200)
+    expect(await res.text()).toMatch(/Failed to delete 2 files/i)
+    expect(bucket.delete).not.toHaveBeenCalled()
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM media WHERE deleted_at IS NULL').get().n).toBe(2)
+    expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id=? AND is_current_draft=1').get(doc.rootId).deleted_at).toBeNull()
+  })
+
 })

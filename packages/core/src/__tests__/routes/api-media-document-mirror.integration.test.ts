@@ -41,11 +41,11 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
     const bucket = {
       put: async (k: string, body: any, opts: any = {}) => {
         putKeys.push(k)
-        store.set(k, { body, httpMetadata: opts.httpMetadata, customMetadata: opts.customMetadata })
+        store.set(k, { body, size: typeof body === 'string' ? body.length : body?.size, httpMetadata: opts.httpMetadata, customMetadata: opts.customMetadata })
         return {}
       },
       get: async (k: string) => store.get(k) ?? null,
-      head: async (k: string) => (store.has(k) ? {} : null),
+      head: async (k: string) => store.get(k) ?? null,
       delete: async (k: string) => { store.delete(k) },
     }
     app = buildApp(db, bucket)
@@ -147,13 +147,14 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
   function insertLegacyRow(over: Record<string, any> = {}) {
     const row = {
       id: 'legacy-row-id', filename: 'hero.jpg', original_name: 'Hero.jpg',
+      mime_type: 'image/jpeg', size: 10,
       folder: 'uploads', r2_key: 'uploads/hero.jpg',
       public_url: 'https://pub-test-bucket.r2.dev/uploads/hero.jpg',
       uploaded_by: 'u1', uploaded_at: 1_700_000_000, ...over,
     }
     db.raw.prepare(
-      'INSERT INTO media (id, filename, original_name, folder, r2_key, public_url, uploaded_by, uploaded_at) VALUES (?,?,?,?,?,?,?,?)',
-    ).run(row.id, row.filename, row.original_name, row.folder, row.r2_key, row.public_url, row.uploaded_by, row.uploaded_at)
+      'INSERT INTO media (id, filename, original_name, mime_type, size, folder, r2_key, public_url, uploaded_by, uploaded_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+    ).run(row.id, row.filename, row.original_name, row.mime_type, row.size, row.folder, row.r2_key, row.public_url, row.uploaded_by, row.uploaded_at)
     return row
   }
 
@@ -183,7 +184,7 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
       'u1',
     )
     expect(doc.rootId).not.toBe('legacy-row-id')
-    store.set('uploads/hero.jpg', { body: 'bytes', httpMetadata: {}, customMetadata: {} })
+    store.set('uploads/hero.jpg', { body: '0123456789', size: 10, httpMetadata: { contentType: 'image/jpeg' }, customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1' } })
 
     const body = await bulkMove(['legacy-row-id'], 'archive')
     expect(body.errors).toEqual([])
@@ -211,7 +212,7 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
       { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'uploads', r2Key: 'uploads/hero.jpg', uploadedAt: 1_700_000_000 },
       'u1',
     )
-    store.set('uploads/hero.jpg', { body: 'bytes', httpMetadata: {}, customMetadata: {} })
+    store.set('uploads/hero.jpg', { body: '0123456789', size: 10, httpMetadata: { contentType: 'image/jpeg' }, customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1' } })
 
     // Force saveDraft's replacement-row insert to fail.
     db.raw.exec("CREATE TRIGGER fail_doc_insert BEFORE INSERT ON documents BEGIN SELECT RAISE(ABORT, 'sync boom'); END")
@@ -246,7 +247,7 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
       { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'uploads', r2Key: 'uploads/hero.jpg', uploadedAt: 1_700_000_000 },
       'u1',
     )
-    store.set('archive/hero.jpg', { body: 'bytes', httpMetadata: {}, customMetadata: {} })
+    store.set('archive/hero.jpg', { body: '0123456789', size: 10, httpMetadata: { contentType: 'image/jpeg' }, customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1' } })
 
     const body = await bulkMove(['legacy-row-id'], 'archive')
     expect(body.errors).toEqual([])
@@ -257,7 +258,7 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
   it('bulk-move still moves a genuine legacy-only row with no canonical document', async () => {
     createLegacyMediaTable()
     insertLegacyRow()
-    store.set('uploads/hero.jpg', { body: 'bytes', httpMetadata: {}, customMetadata: {} })
+    store.set('uploads/hero.jpg', { body: '0123456789', size: 10, httpMetadata: { contentType: 'image/jpeg' }, customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1' } })
 
     const body = await bulkMove(['legacy-row-id'], 'archive')
     expect(body.errors).toEqual([])
@@ -267,4 +268,166 @@ describe('api-media — document-authoritative upload + delete (slice 3)', () =>
     expect(store.has('archive/hero.jpg')).toBe(true)
     expect(store.has('uploads/hero.jpg')).toBe(false)
   })
+  // ── Bulk move: target-key claim / retry proof ────────────────────────────
+  // A document or object at the target key must not be claimed on filename
+  // or presence alone; association or corroborating metadata is required,
+  // and anything unproven fails closed with the target left untouched.
+  const heroObject = (over: Record<string, any> = {}) => ({
+    body: '0123456789', size: 10,
+    httpMetadata: { contentType: 'image/jpeg' },
+    customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1' },
+    ...over,
+  })
+
+  it('bulk-move refuses to claim an unassociated target-key document sharing only the filename', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    // Canonical-only document already at the target key, same filename but a
+    // different asset (size/original name differ, no legacy association).
+    const foreign = await new MediaDocumentService(db).createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Other.jpg', mimeType: 'image/jpeg', size: 99, folder: 'archive', r2Key: 'archive/hero.jpg', uploadedAt: 1_600_000_000 },
+      'u1',
+    )
+    store.set('uploads/hero.jpg', heroObject())
+    store.set('archive/hero.jpg', heroObject({ body: 'foreign-bytes!', size: 99 }))
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.moved).toEqual([])
+    expect(body.errors).toEqual([{ fileId: 'legacy-row-id', error: 'A file already exists at the target location' }])
+    // Nothing overwritten or rebound: target object, foreign document, and
+    // legacy row are all exactly as they were.
+    expect(store.get('archive/hero.jpg').body).toBe('foreign-bytes!')
+    expect(store.has('uploads/hero.jpg')).toBe(true)
+    expect(canonicalData(foreign.rootId)).toMatchObject({ r2Key: 'archive/hero.jpg', size: 99 })
+    expect(canonicalData(foreign.rootId).legacyMediaId).toBeUndefined()
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'uploads', r2_key: 'uploads/hero.jpg' })
+  })
+
+  it('bulk-move reconciles a corroborated unassociated target-key document on retry (old object gone)', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    // Partial move predating association recording: document synced to the
+    // target key, old object deleted, legacy row never updated. Intrinsic
+    // metadata matches the legacy row exactly, so the retry may claim it.
+    const doc = await new MediaDocumentService(db).createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'archive', r2Key: 'archive/hero.jpg', uploadedAt: 1_700_000_000 },
+      'u1',
+    )
+    store.set('archive/hero.jpg', heroObject())
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.errors).toEqual([])
+    expect(body.moved).toHaveLength(1)
+    expect(canonicalData(doc.rootId)).toMatchObject({ r2Key: 'archive/hero.jpg', legacyMediaId: 'legacy-row-id' })
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'archive', r2_key: 'archive/hero.jpg' })
+  })
+
+  it('bulk-move retry accepts the target object when the associated document already points there', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    const doc = await new MediaDocumentService(db).createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'uploads', r2Key: 'uploads/hero.jpg', uploadedAt: 1_700_000_000, legacyMediaId: 'legacy-row-id' },
+      'u1',
+    )
+    await new MediaDocumentService(db).updateLocation(
+      doc.rootId, { folder: 'archive', r2Key: 'archive/hero.jpg', legacyId: 'legacy-row-id' }, 'u1',
+    )
+    // Old object deleted, target object carries no move metadata at all;
+    // the association is the proof.
+    store.set('archive/hero.jpg', { body: '0123456789', size: 10, httpMetadata: {}, customMetadata: {} })
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.errors).toEqual([])
+    expect(body.moved).toHaveLength(1)
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'archive', r2_key: 'archive/hero.jpg' })
+  })
+
+  it('bulk-move does not attach an orphan target object when the old object is missing', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    // Canonical document still at the old key; old object gone; an unrelated
+    // object sits at the target. Presence there is not proof of ownership.
+    const doc = await new MediaDocumentService(db).createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'uploads', r2Key: 'uploads/hero.jpg', uploadedAt: 1_700_000_000, legacyMediaId: 'legacy-row-id' },
+      'u1',
+    )
+    store.set('archive/hero.jpg', heroObject({ body: 'orphan-orphan!', size: 14, customMetadata: { originalName: 'Orphan.jpg', uploadedBy: 'someone-else' } }))
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.moved).toEqual([])
+    expect(body.errors).toEqual([{ fileId: 'legacy-row-id', error: 'A file already exists at the target location' }])
+    expect(store.get('archive/hero.jpg').body).toBe('orphan-orphan!')
+    expect(canonicalData(doc.rootId).r2Key).toBe('uploads/hero.jpg')
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'uploads', r2_key: 'uploads/hero.jpg' })
+  })
+
+  it('bulk-move legacy-only retry accepts a target copy proven by its move metadata', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    // No canonical document; an earlier attempt copied to the target and
+    // deleted the old object before the legacy update failed.
+    store.set('archive/hero.jpg', heroObject({
+      customMetadata: { originalName: 'Hero.jpg', uploadedBy: 'u1', movedBy: 'u1', movedAt: '2026-01-01T00:00:00.000Z' },
+    }))
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.errors).toEqual([])
+    expect(body.moved).toHaveLength(1)
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'archive', r2_key: 'archive/hero.jpg' })
+  })
+
+  it('bulk-move legacy-only retry refuses an unproven target object when the old object is missing', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    store.set('archive/hero.jpg', heroObject()) // no movedBy stamp: not this move's copy
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.moved).toEqual([])
+    expect(body.errors).toEqual([{ fileId: 'legacy-row-id', error: 'A file already exists at the target location' }])
+    expect(db.raw.prepare('SELECT folder, r2_key FROM media WHERE id=?').get('legacy-row-id'))
+      .toMatchObject({ folder: 'uploads', r2_key: 'uploads/hero.jpg' })
+  })
+
+  it('bulk-move does not overwrite a target object occupied by another document', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    // This file's document is at the old key; a different document (no
+    // legacy row) occupies the target key.
+    await new MediaDocumentService(db).createFromUpload(
+      { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10, folder: 'uploads', r2Key: 'uploads/hero.jpg', uploadedAt: 1_700_000_000, legacyMediaId: 'legacy-row-id' },
+      'u1',
+    )
+    const occupant = await new MediaDocumentService(db).createFromUpload(
+      { filename: 'other.jpg', originalName: 'Other.jpg', mimeType: 'image/jpeg', size: 99, folder: 'archive', r2Key: 'archive/hero.jpg' },
+      'u1',
+    )
+    store.set('uploads/hero.jpg', heroObject())
+    store.set('archive/hero.jpg', heroObject({ body: 'occupant-bytes', size: 99 }))
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.moved).toEqual([])
+    expect(body.errors).toEqual([{ fileId: 'legacy-row-id', error: 'A file already exists at the target location' }])
+    expect(store.get('archive/hero.jpg').body).toBe('occupant-bytes')
+    expect(canonicalData(occupant.rootId).r2Key).toBe('archive/hero.jpg')
+    expect(store.has('uploads/hero.jpg')).toBe(true)
+  })
+
+  it('bulk-move does not overwrite an orphan target object while the old object exists', async () => {
+    createLegacyMediaTable()
+    insertLegacyRow()
+    store.set('uploads/hero.jpg', heroObject())
+    store.set('archive/hero.jpg', heroObject({ body: 'orphan-orphan!', size: 14, customMetadata: {} }))
+
+    const body = await bulkMove(['legacy-row-id'], 'archive')
+    expect(body.moved).toEqual([])
+    expect(body.errors).toEqual([{ fileId: 'legacy-row-id', error: 'A file already exists at the target location' }])
+    expect(store.get('archive/hero.jpg').body).toBe('orphan-orphan!')
+    expect(store.has('uploads/hero.jpg')).toBe(true)
+  })
+
 })

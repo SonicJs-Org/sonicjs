@@ -565,10 +565,37 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
       canonicalKey: string
     }> = []
 
-    for (const file of candidates) {
+    // Batch-resolve every candidate's canonical document before the loop:
+    // the resolver's unindexed json_extract predicates would otherwise
+    // rescan the tenant's media documents once per file during a large
+    // cleanup. A batch failure fails every candidate closed (nothing is
+    // deleted) rather than deleting around unresolved documents. The
+    // namesake check likewise uses the rows already loaded above instead
+    // of a query per file.
+    let resolutions: Awaited<ReturnType<typeof mediaSvc.resolveCanonicalForLegacyBatch>> = []
+    try {
+      resolutions = await mediaSvc.resolveCanonicalForLegacyBatch(
+        candidates.map(file => ({ legacyId: file.id, r2Keys: [file.r2_key], filename: file.filename })),
+      )
+    } catch (error) {
+      console.error('Failed to resolve media documents for cleanup:', error)
+      for (const file of candidates) {
+        errors.push({
+          filename: file.filename,
+          error: error instanceof Error ? error.message : 'Unknown error'
+        })
+      }
+    }
+    const filenameCounts = new Map<string, number>()
+    for (const file of mediaRows) {
+      if (file.filename) filenameCounts.set(file.filename, (filenameCounts.get(file.filename) ?? 0) + 1)
+    }
+
+    candidates.forEach((file, index) => {
+      const resolution = resolutions[index]
+      if (!resolution) return // batch failure already reported per file above
       try {
-        const { document: canonical, ambiguousFilename } =
-          await mediaSvc.resolveCanonicalForLegacy(file.id, [file.r2_key], file.filename)
+        const { document: canonical, ambiguousFilename } = resolution
         if (ambiguousFilename) {
           throw new Error('Multiple media documents share this filename; cannot reconcile media document')
         }
@@ -580,13 +607,10 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
           canonical.rootId !== file.id &&
           canonicalData.legacyMediaId !== file.id &&
           canonicalData.r2Key !== file.r2_key &&
-          file.filename
+          file.filename &&
+          (filenameCounts.get(file.filename) ?? 0) > 1
         ) {
-          const namesake = await db
-            .prepare('SELECT id FROM media WHERE filename = ? AND id != ? AND deleted_at IS NULL')
-            .bind(file.filename, file.id)
-            .first()
-          if (namesake) throw new Error('Multiple files share this filename; cannot reconcile media document')
+          throw new Error('Multiple files share this filename; cannot reconcile media document')
         }
         resolved.push({
           file,
@@ -600,7 +624,7 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
           error: error instanceof Error ? error.message : 'Unknown error'
         })
       }
-    }
+    })
 
     // Keep any candidate whose document's current key is referenced, even
     // though its legacy key is not. One more single-pass index over just

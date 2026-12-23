@@ -17,6 +17,8 @@ vi.mock('../../middleware', () => ({
 
 import apiContentCrudRoutes from '../../routes/api-content-crud'
 import { getCollectionRegistry, resetCollectionRegistry } from '../../services/collection-registry'
+import { HookSystemImpl } from '../../plugins/hook-system'
+import { setHookSystem, resetHookSystem } from '../../plugins/hooks/hook-system-singleton'
 
 function buildApp(db: any) {
   const app = new Hono()
@@ -38,7 +40,7 @@ describe('api-content-crud → documents (decommission step)', () => {
     await bootstrapDocumentTypes(db)
     app = buildApp(db)
   })
-  afterEach(() => { db.close(); resetCollectionRegistry() })
+  afterEach(() => { db.close(); resetCollectionRegistry(); resetHookSystem() })
 
   it('POST creates a document (not a content row), published, and GET /:id resolves it', async () => {
     const res = await app.request('/api/content', json('POST', { collectionId: 'blog_post', title: 'Hello', slug: 'hello', status: 'published', data: { body: 'x' } }))
@@ -87,5 +89,23 @@ describe('api-content-crud → documents (decommission step)', () => {
     const res = await app.request(`/api/content/${created.id}`, { method: 'DELETE' })
     expect(res.status).toBe(200)
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(created.id).n).toBe(0)
+  })
+
+  it('POST created published fires content:after:create and content:after:publish (admin parity)', async () => {
+    const hooks = new HookSystemImpl()
+    setHookSystem(hooks)
+    const events: string[] = []
+    for (const event of ['content:after:create', 'content:after:publish']) {
+      hooks.register(event, async (payload: any) => { events.push(event); return payload })
+    }
+    const res = await app.request('/api/content', json('POST', { collectionId: 'blog_post', title: 'Pub', slug: 'pub', status: 'published', data: {} }))
+    expect(res.status).toBe(201)
+    await vi.waitFor(() => expect(events).toEqual(['content:after:create', 'content:after:publish']))
+
+    // A draft create fires no publish event.
+    events.length = 0
+    const draft = await app.request('/api/content', json('POST', { collectionId: 'blog_post', title: 'Draft', slug: 'drafty', status: 'draft', data: {} }))
+    expect(draft.status).toBe(201)
+    await vi.waitFor(() => expect(events).toEqual(['content:after:create']))
   })
 })

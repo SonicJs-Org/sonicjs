@@ -361,7 +361,15 @@ definePlugin({
 | `content:after:create` | After insert committed |
 | `content:after:update` | After update committed |
 | `content:after:delete` | After delete committed |
-| `content:after:publish` | After a document is published |
+| `content:after:publish` | After a document transitions to published |
+
+Content lifecycle events fire from **both** the content API (`/api/content`) and the admin UI (create/edit/delete, duplicate, and the document editor routes), with the same payload shape — `{ collection, id?, data, user? }` — so a plugin behaves the same whichever surface wrote the content. The one exception is bulk actions in the admin list, which do not fire hooks yet.
+
+Semantics:
+
+- `content:before:*` handlers run in-band, before anything is written. Mutating `payload.data` changes what gets persisted (derive a field such as an OG image path here). Throwing an error whose message contains `CRITICAL` cancels the write or delete and surfaces an error to the caller; other errors are logged and the write proceeds. The payload's `data` carries `title`/`slug`/`status` merged in for visibility, but rewriting those three does not rename or republish the document. If the submitted `data` itself has fields with those names, they are ordinary fields: they shadow the merged-in values in the payload and are persisted as submitted.
+- `content:after:*` handlers run fire-and-forget after the write commits — use them for cache invalidation, webhooks, and audit logs. `content:after:publish` fires on the draft → published transition (including content created already-published, on either surface), not on every save of an already-published document.
+- Admin delete events carry the current draft's `data`, so handlers can clean up derived assets keyed by its fields. For document types marked `pii` (hard-erased on delete), the stored fields are excluded from both delete payloads — only the `title`/`slug`/`status` envelope is sent.
 
 **Auth events** (requires `hooks.auth:subscribe`)
 

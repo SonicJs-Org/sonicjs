@@ -21,6 +21,8 @@ import { createDocumentSchema } from '../schemas/document'
 import type { DocumentType, Permission, QueryableField } from '../schemas/document'
 import { contentWriteRefusal } from './content-write-access'
 import { loadCollectionConfigs, getVisibleCollections } from '../services/collection-loader'
+import { dispatchHookEvent } from '../plugins/hooks/dispatch-event'
+import type { HookActor } from '../plugins/hooks/catalog'
 
 // All-view count cap: count at most this many pages beyond the current offset (see the All-view branch).
 const ALL_VIEW_COUNT_WINDOW_PAGES = 10
@@ -385,11 +387,10 @@ async function getDocBackingType(db: D1Database, collectionName?: string | null)
 // Returns the root's type_id on success, or null if the root isn't a recognized document.
 // Returns the deleted root's type id, a refusal response, or null when there is nothing deletable.
 async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: string, rootId: string): Promise<string | Response | null> {
-  const docDel = await db
-    .prepare("SELECT type_id FROM documents WHERE root_id = ? AND tenant_id = ? LIMIT 1")
-    .bind(rootId, tenantId).first() as any
+  // Prefer the current draft row so the delete hooks below can carry its data.
+  const docDel = await new DocumentRepository(db, tenantId).getRootHead(rootId)
 
-  const docDelType = docDel ? await getDocBackingType(db, docDel.type_id) : null
+  const docDelType = docDel ? await getDocBackingType(db, docDel.typeId) : null
   // Internal/auth-backed types aren't user-manageable collections — block them here so neither
   // the HTMX DELETE nor the POST-from-confirmation-page caller can delete them by root_id alone.
   if (!docDel || !docDelType || docDelType.settings.internal || docDelType.isAuth) {
@@ -397,6 +398,30 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
   }
   const denied = await refuseWrite(c, db, docDelType, rootId, ['delete'])
   if (denied) return denied
+
+  // content:before:delete (in-band) — a CRITICAL throw cancels the delete.
+  // Unlike the API (which sends data: {}), the payload carries the current
+  // draft's data so handlers can clean up derived assets keyed by its fields.
+  // Exception: PII types are hard-erased below, so their stored fields are
+  // excluded from both delete payloads — handing the full personal data to
+  // the after-hook would defeat the erase. Only the title/slug/status
+  // envelope remains.
+  const deleteData = {
+    title: docDel.title,
+    slug: docDel.slug,
+    status: docDel.status,
+    ...(docDelType.settings.pii ? {} : parseStoredData(docDel.data)),
+  }
+  try {
+    await dispatchHookEvent(
+      c,
+      'content:before:delete',
+      { collection: docDel.typeId, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
+      'in-band'
+    )
+  } catch (err) {
+    return hookCancelResponse(c, err, 'Delete')
+  }
 
   // PII must be hard-erased, never left behind in a soft-deleted row.
   if (docDelType.settings.pii) {
@@ -410,9 +435,13 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
   await getCacheService(CACHE_CONFIGS.content!).invalidate('content:list:*')
   const apiCacheDel = getCacheService(CACHE_CONFIGS.api!)
   await apiCacheDel.invalidate('api:content-filtered:*')
-  await apiCacheDel.invalidate(`api:collection-content-filtered:${docDel.type_id}:*`)
+  await apiCacheDel.invalidate(`api:collection-content-filtered:${docDel.typeId}:*`)
 
-  return docDel.type_id
+  dispatchContentAfterHook(c, 'content:after:delete', {
+    collection: docDel.typeId, id: rootId, data: deleteData, user: c.get('user'),
+  })
+
+  return docDel.typeId
 }
 
 async function getCollectionByName(db: D1Database, name: string) {
@@ -486,6 +515,117 @@ function reqTenant(c: any): string {
 function slugify(s?: string | null): string | null {
   if (!s) return null
   return s.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '') || null
+}
+
+// ─── Content lifecycle hooks (admin/API parity) ────────────────────────────────
+// The content API dispatches the typed catalog events (content:before/after:*);
+// the admin routes dispatch the same events with the same semantics so a plugin
+// behaves identically whichever surface wrote the content: before-hooks run
+// in-band (handlers may mutate payload.data, and the mutation is persisted;
+// throwing an error containing CRITICAL cancels the write), after-hooks are
+// fire-and-forget. Bulk actions are intentionally not hooked yet — per-root
+// before-hooks with all-or-nothing cancel semantics need their own design.
+
+function hookActor(user: any): HookActor | undefined {
+  return user ? { id: user.userId, email: user.email ?? '', role: user.role } : undefined
+}
+
+function parseStoredData(raw: unknown): Record<string, unknown> {
+  if (!raw) return {}
+  if (typeof raw === 'object') return raw as Record<string, unknown>
+  try {
+    const parsed = JSON.parse(raw as string)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+type ContentBeforeEvent = 'content:before:create' | 'content:before:update' | 'content:before:delete'
+
+/**
+ * Run a before-hook and return the data to persist. The payload's `data`
+ * carries title/slug/status merged in (matching the API payload) so handlers
+ * can see them — but submitted data fields with those names are ordinary
+ * fields and shadow the envelope values (the API's merge order), so saving
+ * never overwrites them with the document's title/slug/status. Envelope keys
+ * that were not part of the submitted data are stripped back out afterwards,
+ * so merely dispatching the hook does not change the stored data shape, and
+ * rewriting an envelope-only payload.data.title/slug/status does not
+ * rename/republish the document (same as the API — extraction is a separate
+ * design question). Throws when a handler cancels with a CRITICAL error.
+ */
+async function runContentBeforeHook(
+  c: Context,
+  event: ContentBeforeEvent,
+  opts: {
+    collection: string
+    id?: string
+    title?: string | null
+    slug?: string | null
+    status?: string
+    data: Record<string, any>
+    user?: any
+  }
+): Promise<Record<string, any>> {
+  const payloadData: Record<string, unknown> = {
+    title: opts.title ?? opts.data.title,
+    slug: opts.slug ?? opts.data.slug,
+    status: opts.status,
+    ...opts.data,
+  }
+  const beforePayload = await dispatchHookEvent(
+    c,
+    event,
+    { collection: opts.collection, id: opts.id, data: payloadData, user: hookActor(opts.user) },
+    'in-band'
+  )
+  const mutated = beforePayload?.data
+  if (!mutated || typeof mutated !== 'object') return opts.data
+  const result: Record<string, any> = { ...mutated }
+  for (const key of ['title', 'slug', 'status']) {
+    if (!(key in opts.data)) delete result[key]
+  }
+  return result
+}
+
+type ContentAfterEvent =
+  | 'content:after:create'
+  | 'content:after:update'
+  | 'content:after:delete'
+  | 'content:after:publish'
+
+function dispatchContentAfterHook(
+  c: Context,
+  event: ContentAfterEvent,
+  opts: { collection: string; id?: string; data: Record<string, unknown>; user?: any }
+): void {
+  dispatchHookEvent(
+    c,
+    event,
+    { collection: opts.collection, id: opts.id, data: opts.data, user: hookActor(opts.user) },
+    'fire-and-forget'
+  )
+}
+
+/**
+ * Surface a before-hook cancellation to the editor. htmx won't swap a 4xx, so
+ * htmx callers get the same retargeted alert refuseWrite uses; plain form
+ * posts get an error page with a 400 (the API's cancel status).
+ */
+function hookCancelResponse(c: Context, err: unknown, verb: 'Write' | 'Delete' = 'Write'): Response {
+  const detail = err instanceof Error ? err.message : String(err)
+  const msg = `${verb} cancelled by plugin: ${detail}`
+  if (c.req.header('HX-Request') === 'true') {
+    c.header('HX-Retarget', 'body')
+    c.header('HX-Reswap', 'beforeend')
+    return c.html(`<div class="fixed top-4 right-4 z-50 p-3 rounded-lg bg-red-500/90 text-white text-sm shadow-lg" role="alert" onclick="this.remove()">${escapeHtml(msg)}</div>`)
+  }
+  return c.html(html`
+    <div class="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded" role="alert">
+      ${msg}
+    </div>
+  `, 400) as Response
 }
 
 // Content list (main page)
@@ -1336,18 +1476,36 @@ adminContentRoutes.post('/', async (c) => {
     if (createDocType) {
       const denied = await refuseWrite(c, db, createDocType, '', status === 'published' ? ['create', 'publish'] : ['create'])
       if (denied) return denied
+      // content:before:create (in-band) — handlers may mutate data (persisted)
+      // or throw CRITICAL to cancel before anything is written.
+      let hookData: Record<string, any>
+      try {
+        hookData = await runContentBeforeHook(c, 'content:before:create', {
+          collection: createDocType.id, title: data.title, slug, status, data, user,
+        })
+      } catch (err) {
+        return hookCancelResponse(c, err)
+      }
       const tenantId = reqTenant(c)
       const svc = makeDocService(db, createDocType, tenantId)
       const doc = await svc.create(createDocumentSchema.parse({
         typeId: createDocType.id, tenantId, locale: 'default',
         title: data.title || slug || 'Untitled', slug: slug || undefined,
-        data, publishOnCreate: status === 'published',
+        data: hookData, publishOnCreate: status === 'published',
       }), user?.userId)
       const cache = getCacheService(CACHE_CONFIGS.content!)
       await cache.invalidate(`content:list:${collectionId}:*`)
       const apiCacheCreate = getCacheService(CACHE_CONFIGS.api!)
       await apiCacheCreate.invalidate('api:content-filtered:*')
       await apiCacheCreate.invalidate(`api:collection-content-filtered:${createDocType.id}:*`)
+      dispatchContentAfterHook(c, 'content:after:create', {
+        collection: createDocType.id, id: doc.rootId, data: doc.data ?? {}, user,
+      })
+      if (status === 'published') {
+        dispatchContentAfterHook(c, 'content:after:publish', {
+          collection: createDocType.id, id: doc.rootId, data: doc.data ?? {}, user,
+        })
+      }
       const redirectUrl = `/admin/content/${doc.rootId}/edit?success=Content created successfully!`
       return c.req.header('HX-Request') === 'true'
         ? c.text('', 200, { 'HX-Redirect': redirectUrl })
@@ -1508,8 +1666,18 @@ const handleContentUpdate = async (c: ContentRouteContext<'/:id'>) => {
         let status = formData.get('status') as string || 'draft'
         if (action === 'save_and_publish') status = 'published'
 
+        // content:before:update (in-band) — mutation persisted, CRITICAL cancels.
+        let hookData: Record<string, any>
+        try {
+          hookData = await runContentBeforeHook(c, 'content:before:update', {
+            collection: docRowU.type_id, id, title: data.title, slug, status, data, user,
+          })
+        } catch (err) {
+          return hookCancelResponse(c, err)
+        }
+
         const svc = makeDocService(db, docType, tenantId)
-        const newDraft = await svc.saveDraft(id, { title: data.title || slug || null, slug, data }, user?.userId)
+        const newDraft = await svc.saveDraft(id, { title: data.title || slug || null, slug, data: hookData }, user?.userId)
         // saveDraft always returns an unpublished draft; sync against the root's published row.
         const pub = await db.prepare("SELECT id FROM documents WHERE root_id = ? AND is_published = 1 AND tenant_id = ?").bind(id, tenantId).first() as any
         if (status === 'published') await svc.publish(newDraft.id, user?.userId)
@@ -1519,6 +1687,16 @@ const handleContentUpdate = async (c: ContentRouteContext<'/:id'>) => {
         const apiCacheEdit = getCacheService(CACHE_CONFIGS.api!)
         await apiCacheEdit.invalidate('api:content-filtered:*')
         await apiCacheEdit.invalidate(`api:collection-content-filtered:${docRowU.type_id}:*`)
+
+        dispatchContentAfterHook(c, 'content:after:update', {
+          collection: docRowU.type_id, id, data: newDraft.data ?? {}, user,
+        })
+        // Publish event only on the draft → published transition (API semantics).
+        if (status === 'published' && !isLive) {
+          dispatchContentAfterHook(c, 'content:after:publish', {
+            collection: docRowU.type_id, id, data: newDraft.data ?? {}, user,
+          })
+        }
 
         const isHTMX = c.req.header('HX-Request') === 'true'
         const referrerParams = ((formData.get('referrer_params') as string | null) || '').replace(/[\r\n]/g, '') || null
@@ -1828,15 +2006,28 @@ adminContentRoutes.post('/duplicate', async (c) => {
           ...originalData,
           title: `${originalData.title || docOriginal.title || 'Untitled'} (Copy)`
         }
+        const copySlug = `${docOriginal.slug || 'copy'}-copy-${Date.now()}`
+        // A duplicate is a create: same before/after hooks as POST /admin/content.
+        let hookData: Record<string, any>
+        try {
+          hookData = await runContentBeforeHook(c, 'content:before:create', {
+            collection: docType.id, title: copyData.title, slug: copySlug, status: 'draft', data: copyData, user,
+          })
+        } catch (err) {
+          return c.json({ success: false, error: 'Write cancelled by plugin', details: String(err) }, 400)
+        }
         const copy = await svc.create(createDocumentSchema.parse({
           typeId: docType.id,
           tenantId,
           locale: 'default',
           title: copyData.title,
-          slug: `${docOriginal.slug || 'copy'}-copy-${Date.now()}`,
-          data: copyData,
+          slug: copySlug,
+          data: hookData,
           publishOnCreate: false,
         }), user?.userId)
+        dispatchContentAfterHook(c, 'content:after:create', {
+          collection: docType.id, id: copy.rootId, data: copy.data ?? {}, user,
+        })
         return c.json({ success: true, id: copy.rootId })
       }
     }
@@ -2404,10 +2595,26 @@ adminContentRoutes.post('/documents/:typeId/new', async (c) => {
     if (denied) return denied
     const formData = await c.req.formData()
     const { title, slug, data } = parseDocFormData(formData, docType.queryableFields)
+    // content:before:create (in-band) — a CRITICAL throw cancels: re-render
+    // the form with the cancellation as its message and a 400, so the response
+    // is distinguishable from a successful create (the generic catch below
+    // re-renders form errors with a 200).
+    let hookData: Record<string, any>
+    try {
+      hookData = await runContentBeforeHook(c, 'content:before:create', {
+        collection: typeId, title, slug, status: 'draft', data, user,
+      })
+    } catch (err) {
+      const message = `Write cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`
+      return c.html(renderDocumentFormPage({ docType, isEdit: false, user: userCtx(c), message, messageType: 'error' }), 400)
+    }
     const doc = await svc.create(createDocumentSchema.parse({
       typeId, tenantId, locale: 'default',
-      title: title ?? undefined, slug: slug ?? undefined, data,
+      title: title ?? undefined, slug: slug ?? undefined, data: hookData,
     }), user?.userId)
+    dispatchContentAfterHook(c, 'content:after:create', {
+      collection: typeId, id: doc.rootId, data: doc.data ?? {}, user,
+    })
     return c.redirect(`/admin/content/documents/${typeId}/${doc.rootId}/edit?message=Created+successfully`)
   } catch (err: any) {
     const registry = new DocumentTypeRegistry(c.env.DB)
@@ -2471,7 +2678,15 @@ adminContentRoutes.post('/documents/:typeId/:rootId', async (c) => {
     const denied = await refuseWrite(c, db, docType, rootId, ['update'])
     if (denied) return denied
     const { title, slug, data } = parseDocFormData(formData, docType?.queryableFields ?? [])
-    await svc.saveDraft(rootId, { title, slug, data }, user?.userId)
+    // content:before:update (in-band) — a CRITICAL throw lands in the catch
+    // below, which redirects back with the cancellation as its message.
+    const hookData = await runContentBeforeHook(c, 'content:before:update', {
+      collection: typeId, id: rootId, title, slug, status: 'draft', data, user,
+    }).catch((err) => { throw new Error(`Write cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`) })
+    const saved = await svc.saveDraft(rootId, { title, slug, data: hookData }, user?.userId)
+    dispatchContentAfterHook(c, 'content:after:update', {
+      collection: typeId, id: rootId, data: saved.data ?? {}, user,
+    })
     return c.redirect(`/admin/content/documents/${typeId}/${rootId}/edit?message=Draft+saved`)
   } catch (err: any) {
     return c.redirect(`/admin/content/documents/${typeId}/${rootId}/edit?message=${encodeURIComponent(err?.message ?? 'Save failed')}`)
@@ -2490,7 +2705,14 @@ adminContentRoutes.post('/documents/:typeId/:documentId/publish', async (c) => {
     const { svc, docType } = await getDocService(db, typeId, tenantId)
     const denied = await refuseWrite(c, db, docType, row.root_id, ['publish'])
     if (denied) return denied
-    await svc.publish(documentId, user?.userId)
+    const wasPublished = !!(await new DocumentRepository(db, tenantId).getPublished(row.root_id))
+    const published = await svc.publish(documentId, user?.userId)
+    // Publish event only on the draft → published transition (API semantics).
+    if (!wasPublished) {
+      dispatchContentAfterHook(c, 'content:after:publish', {
+        collection: typeId, id: row.root_id, data: published.data ?? {}, user,
+      })
+    }
     return c.redirect(`/admin/content/documents/${typeId}/${row?.root_id}/edit?message=Published`)
   } catch (err: any) {
     return c.redirect(`/admin/content?model=doc:${typeId}&message=${encodeURIComponent(err?.message ?? 'Publish failed')}`)
@@ -2586,13 +2808,12 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
   try {
     const tenantId = reqTenant(c)
 
-    const rootRow = await db
-      .prepare('SELECT type_id FROM documents WHERE root_id = ? AND tenant_id = ? LIMIT 1')
-      .bind(rootId, tenantId).first() as any
+    // Prefer the current draft row so the delete hooks below can carry its data.
+    const rootRow = await new DocumentRepository(db, tenantId).getRootHead(rootId)
     // The URL's :typeId picks which DocumentsService/eligibility rules apply below — so verify it
     // actually matches the root being deleted, or a caller could delete an unrelated root (e.g. an
     // internal/auth-backed one) by pairing its rootId with a harmless typeId.
-    if (!rootRow || rootRow.type_id !== typeId) {
+    if (!rootRow || rootRow.typeId !== typeId) {
       return c.redirect('/admin/content')
     }
 
@@ -2602,6 +2823,29 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
     }
     const denied = await refuseWrite(c, db, docType, rootId, ['delete'])
     if (denied) return denied
+
+    // content:before:delete (in-band) — a CRITICAL throw cancels: redirect
+    // back to the still-existing document's edit page, which renders the
+    // message (the content list does not). Payload carries the current
+    // draft's data, except stored fields of PII types (see
+    // softDeleteDocumentRoot).
+    const deleteData = {
+      title: rootRow.title,
+      slug: rootRow.slug,
+      status: rootRow.status,
+      ...(docType.settings.pii ? {} : parseStoredData(rootRow.data)),
+    }
+    try {
+      await dispatchHookEvent(
+        c,
+        'content:before:delete',
+        { collection: typeId, id: rootId, data: deleteData, user: hookActor(c.get('user')) },
+        'in-band'
+      )
+    } catch (err) {
+      const message = `Delete cancelled by plugin: ${err instanceof Error ? err.message : String(err)}`
+      return c.redirect(`/admin/content/documents/${typeId}/${rootId}/edit?message=${encodeURIComponent(message)}`)
+    }
 
     if (docType.settings.pii) {
       await svc.erase(rootId, tenantId)
@@ -2615,6 +2859,10 @@ adminContentRoutes.post('/documents/:typeId/:rootId/delete', async (c) => {
     const apiCacheDel = getCacheService(CACHE_CONFIGS.api!)
     await apiCacheDel.invalidate('api:content-filtered:*')
     await apiCacheDel.invalidate(`api:collection-content-filtered:${typeId}:*`)
+
+    dispatchContentAfterHook(c, 'content:after:delete', {
+      collection: typeId, id: rootId, data: deleteData, user: c.get('user'),
+    })
 
     const formData = await c.req.formData()
     const referrer = ((formData.get('referrer') as string) || '').replace(/[\r\n]/g, '')

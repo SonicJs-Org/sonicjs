@@ -275,6 +275,15 @@ apiContentCrudRoutes.post('/', requireAuth(), requireRole(['admin', 'editor', 'a
         { collection: backing.coll.name, id: doc.rootId, data: doc.data ?? {}, user: actor },
         'fire-and-forget'
       )
+      // Created already-published is a publish transition (admin parity).
+      if (publishing) {
+        dispatchHookEvent(
+          c,
+          'content:after:publish',
+          { collection: backing.coll.name, id: doc.rootId, data: doc.data ?? {}, user: actor },
+          'fire-and-forget'
+        )
+      }
 
       return c.json({
         data: { id: doc.rootId, title: doc.title, slug: doc.slug, status: doc.status, collectionId: backing.coll.id, data: doc.data, created_at: documentSecondsToMs(doc.createdAt), updated_at: documentSecondsToMs(doc.updatedAt) },

@@ -537,38 +537,34 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
       .filter(record => record.data)
       .map(record => typeof record.data === 'string' ? record.data : JSON.stringify(record.data))
 
-    // Find unreferenced media files. The reference index is built once and
-    // scans each content string a single time, however many media files
-    // there are, instead of rescanning all content per file.
+    // Find media files whose legacy key is unreferenced. The reference index
+    // is built once and scans each content string a single time, however
+    // many media files there are, instead of rescanning all content per file.
     const mediaRows = allMedia || []
     const referencedKeys = findReferencedR2Keys(contentStrings, mediaRows.map(file => file.r2_key))
-    const unusedFiles = mediaRows.filter((file) => !referencedKeys.has(file.r2_key))
+    const candidates = mediaRows.filter((file) => !referencedKeys.has(file.r2_key))
 
-    if (unusedFiles.length === 0) {
-      return c.html(html`
-        <div class="bg-blue-100 border border-blue-400 text-blue-700 px-4 py-3 rounded">
-          No unused media files found. All files are referenced in content.
-        </div>
-        <script>
-          setTimeout(() => {
-            window.location.href = '/admin/media?t=' + Date.now();
-          }, 2000);
-        </script>
-      `)
-    }
-
-    // Delete unused files from R2 and database
-    let deletedCount = 0
-    const errors = []
+    // Resolve each candidate's canonical media_asset document before
+    // deleting anything: its rootId is not reliably the legacy row id (the
+    // legacy backfill generates a fresh rootId), so soft-deleting by file.id
+    // would leave a backfilled asset's document pointing at the deleted
+    // object. Null is a genuine legacy-only row; a lookup failure aborts
+    // that file untouched. Resolution also has to precede the reference
+    // decision: a partially completed move can leave the document and the
+    // legacy row pointing at different keys, and the selector serves the
+    // document's current key, so content may reference that key while the
+    // legacy row's key looks unused. Checking only the legacy key would
+    // delete a used asset from the library.
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
+    const errors: Array<{ filename: string; error: string }> = []
+    const resolved: Array<{
+      file: (typeof candidates)[number]
+      canonical: Awaited<ReturnType<typeof mediaSvc.findCanonicalForLegacy>>
+      canonicalKey: string
+    }> = []
 
-    for (const file of unusedFiles) {
+    for (const file of candidates) {
       try {
-        // Resolve the canonical media_asset document first: its rootId is not
-        // reliably the legacy row id (the legacy backfill generates a fresh
-        // rootId), so soft-deleting by file.id would leave a backfilled
-        // asset's document pointing at the deleted object. Null is a genuine
-        // legacy-only row; a lookup failure aborts this file untouched.
         const canonical = await mediaSvc.findCanonicalForLegacy(file.id, [file.r2_key], file.filename)
         // A filename-only match must not be claimed when another legacy row
         // shares the filename; the association would be a guess.
@@ -586,9 +582,55 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
             .first()
           if (namesake) throw new Error('Multiple files share this filename; cannot reconcile media document')
         }
+        resolved.push({
+          file,
+          canonical,
+          canonicalKey: typeof canonicalData.r2Key === 'string' ? canonicalData.r2Key : '',
+        })
+      } catch (error) {
+        console.error(`Failed to delete ${file.filename}:`, error)
+        errors.push({
+          filename: file.filename,
+          error: error instanceof Error ? error.message : 'Unknown error'
+        })
+      }
+    }
 
-        // Delete from R2 (idempotent, so a retry after a later step fails is safe)
+    // Keep any candidate whose document's current key is referenced, even
+    // though its legacy key is not. One more single-pass index over just
+    // those keys, not a rescan per file.
+    const referencedCanonicalKeys = findReferencedR2Keys(
+      contentStrings,
+      resolved.map(({ canonicalKey }) => canonicalKey),
+    )
+    const unusedFiles = resolved.filter(({ canonicalKey }) => !referencedCanonicalKeys.has(canonicalKey))
+
+    if (unusedFiles.length === 0 && errors.length === 0) {
+      return c.html(html`
+        <div class="bg-blue-100 border border-blue-400 text-blue-700 px-4 py-3 rounded">
+          No unused media files found. All files are referenced in content.
+        </div>
+        <script>
+          setTimeout(() => {
+            window.location.href = '/admin/media?t=' + Date.now();
+          }, 2000);
+        </script>
+      `)
+    }
+
+    // Delete unused files from R2 and database
+    let deletedCount = 0
+
+    for (const { file, canonical, canonicalKey } of unusedFiles) {
+      try {
+        // Delete from R2 (idempotent, so a retry after a later step fails is
+        // safe). When the document and legacy row diverged, both objects are
+        // this asset's and both are unreferenced, so remove both instead of
+        // leaking the document's copy.
         await c.env.MEDIA_BUCKET.delete(file.r2_key)
+        if (canonicalKey && canonicalKey !== file.r2_key) {
+          await c.env.MEDIA_BUCKET.delete(canonicalKey)
+        }
 
         // Soft-delete the canonical document before the legacy row: if this
         // fails, the legacy row still lists the file and cleanup can be

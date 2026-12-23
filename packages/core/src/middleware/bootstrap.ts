@@ -209,6 +209,100 @@ export function isBetterAuthSessionPath(path: string): boolean {
   );
 }
 
+/**
+ * Read-only public collection reads: exactly `GET|HEAD /api/collections`
+ * (the list) and `GET|HEAD /api/collections/<collection>/content` (one
+ * collection's content). These only read already-synced D1 tables (plus the
+ * in-memory collection registry), so they must not carry the cold-isolate
+ * bootstrap tax — see the skip in `bootstrapMiddleware`. The match is exact,
+ * not a prefix: any other descendant of `/api/collections/` (a plugin route
+ * mounted under the prefix, a look-alike path) may need the schema repairs
+ * and seeding bootstrap performs, so it still bootstraps, as do writes.
+ */
+const COLLECTION_CONTENT_PATH = /^\/api\/collections\/[^/]+\/content$/;
+
+export function isCollectionReadPath(method: string, path: string): boolean {
+  return (
+    (method === "GET" || method === "HEAD") &&
+    (path === "/api/collections" || COLLECTION_CONTENT_PATH.test(path))
+  );
+}
+
+/**
+ * True when the request carries anything that could resolve to a signed-in
+ * user downstream: a session cookie, an `Authorization` header (JWT or API
+ * key), or an `x-api-key` header. Bootstrap runs before the session
+ * middleware, so `c.get('user')` is not populated yet and header presence is
+ * the only signal available. Deliberately conservative — any cookie counts,
+ * not just a session cookie — because the cost of a false positive is one
+ * cold-isolate bootstrap, while a false negative serves a signed-in read
+ * against stale permissions (see the skip below).
+ */
+function hasRequestCredentials(c: Context): boolean {
+  return Boolean(
+    c.req.header("authorization") ||
+      c.req.header("cookie") ||
+      c.req.header("x-api-key")
+  );
+}
+
+// The in-flight (or completed) registry population for the collection-read
+// skip below. Held so concurrent cold reads share one load, and kept after
+// success so a deployment with zero code collections does not reload on
+// every read. Cleared on failure so the next read retries.
+let readPathRegistryPromise: Promise<void> | null = null;
+
+/**
+ * Populate the in-memory collection registry from code-defined configs —
+ * no D1. The collection read routes resolve collections from this registry,
+ * which otherwise only bootstrap fills, so skipping bootstrap without this
+ * would serve an empty list (and 404s for content) on a cold isolate.
+ */
+async function ensureCollectionRegistryFromCode(): Promise<void> {
+  if (getCollectionRegistry().size() > 0) return;
+  if (!readPathRegistryPromise) {
+    readPathRegistryPromise = (async () => {
+      const configs = await loadCollectionConfigs();
+      getCollectionRegistry().register(configs);
+    })().catch((error) => {
+      readPathRegistryPromise = null;
+      throw error;
+    });
+  }
+  await readPathRegistryPromise;
+}
+
+// The in-flight (or completed) CACHE_KV wiring for the collection-read skip.
+// Held so concurrent cold reads share one wiring, and kept after success so
+// the catalog load is not repeated per read. Cleared on failure so the next
+// read retries.
+let readPathKvWiringPromise: Promise<void> | null = null;
+
+/**
+ * Connect the cache plugin to `CACHE_KV` without running bootstrap. The full
+ * and KV-fast paths both call these setters; a read-only isolate that only
+ * ever serves collection reads would otherwise leave the enabled cache
+ * memory-only — every cold isolate querying D1 even when KV already holds
+ * the response, and no catalog activity persisted. The setters themselves
+ * perform no KV reads; the catalog load runs in the background, as on the
+ * other paths.
+ */
+async function ensureReadPathKvWiring(c: Context, kv: KVNamespace): Promise<void> {
+  if (!readPathKvWiringPromise) {
+    readPathKvWiringPromise = (async () => {
+      const { setGlobalKVNamespace } = await import("../plugins/cache/services/cache");
+      setGlobalKVNamespace(kv);
+      const { setGlobalCatalogKv, loadKvCatalog } = await import("../plugins/cache/services/catalog");
+      setGlobalCatalogKv(kv);
+      runInBackground(c, loadKvCatalog());
+    })().catch((error) => {
+      readPathKvWiringPromise = null;
+      throw error;
+    });
+  }
+  await readPathKvWiringPromise;
+}
+
 // Per-isolate memo so verifySecurityConfig logs warnings once but throws on
 // every production request with a bad JWT_SECRET.
 let lastSecurityBindings: string | null = null
@@ -297,6 +391,62 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
     // latter self-seeds its own prerequisites — neither is a hot cold-start path
     // that 500s.) The full bootstrap still runs on the next non-auth request.
     if (isBetterAuthSessionPath(path)) {
+      return next();
+    }
+
+    // Skip bootstrap for read-only public collection reads. They only read
+    // already-synced D1 tables, but on a cold isolate they otherwise wait for
+    // the whole bootstrap — schema repairs, document-type sync, RBAC/plugin
+    // seeding, ~90 serial D1 round trips, measured at 1-3s on a low-traffic
+    // deployment (enough to exceed a 2500ms downstream timeout and drop
+    // content from a sitemap). The KV fast path does not save them either:
+    // it still costs KV reads plus a seed check before routing, and it is
+    // absent entirely when CACHE_KV is not bound.
+    //
+    // The pieces of bootstrap these routes do need are the in-memory
+    // collection registry — `/api/collections` lists from it and
+    // `/api/collections/:collection/content` resolves the collection from
+    // it — and the CACHE_KV wiring, without which the cache plugin stays
+    // memory-only on a read-only isolate. Populate/wire both first (no D1,
+    // no KV reads on the critical path). Everything else (document-type
+    // sync, RBAC seed, plugin bootstrap) still runs on the first
+    // write/admin request, exactly as with the auth skip above.
+    // verifySecurityConfigMemoized already ran above, so a bad production
+    // JWT_SECRET still fails closed on these reads.
+    //
+    // Signed-in content reads do NOT skip. Their access checks consult
+    // `document_types.settings` in D1, and the skipped document-type sync
+    // is what copies `collection.access` changes into those settings — a
+    // deployment that removes a role's read grant would keep honouring the
+    // saved grant until some other request happened to bootstrap, which on
+    // a read-only deployment may be never. Anonymous content reads never
+    // consult those settings (published content only), and the list route
+    // reads only the registry, so both keep the skip; a credentialed
+    // content read takes the normal path, exactly as before this skip
+    // existed.
+    if (
+      isCollectionReadPath(c.req.method, path) &&
+      (path === "/api/collections" || !hasRequestCredentials(c))
+    ) {
+      try {
+        await ensureCollectionRegistryFromCode();
+      } catch (error) {
+        // Mirror the KV fast path: a registry load failure must not 500 the
+        // read. The route will serve whatever the registry holds, and the
+        // next read retries the load.
+        console.error("[Bootstrap] Error populating collection registry for read path:", error);
+      }
+      const cacheKv = (c.env as Bindings).CACHE_KV;
+      if (cacheKv) {
+        try {
+          await ensureReadPathKvWiring(c, cacheKv);
+        } catch (error) {
+          // Same contract as the registry load: wiring failure degrades to
+          // a memory-only cache for this read, never a 500, and the next
+          // read retries.
+          console.error("[Bootstrap] Error wiring CACHE_KV for read path:", error);
+        }
+      }
       return next();
     }
 
@@ -680,6 +830,8 @@ async function isSystemSeedPresent(db: D1Database, requirePlugins: boolean): Pro
 export function resetBootstrap(complete?: boolean) {
   bootstrapComplete = complete ?? false;
   bootstrapInFlight = null;
+  readPathRegistryPromise = null;
+  readPathKvWiringPromise = null;
   bootstrapStartedAt = 0;
   lastBootstrapFailureAt = 0;
   BOOTSTRAP_DEADLINE_MS = 20_000;

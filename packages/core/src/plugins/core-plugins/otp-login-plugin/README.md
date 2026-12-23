@@ -72,9 +72,10 @@ user back through OTP on every JWT expiration.
 - Crypto-secure random generation
 - One-time use codes; signing in ends the other open codes for that email
 - Time-limited validity
-- Rate limiting: code requests per email per hour, and requests and guesses per IP address per minute (needs `CACHE_KV`)
-- Brute force protection. Anyone who knows an email can use up its open codes with wrong guesses; the user then has to
-  request a new one
+- Rate limiting: code requests per email per hour, and requests and guesses per IP address per minute (needs `CACHE_KV`;
+  best effort, as requests sent at the same moment can get past it)
+- Brute force protection. Anyone who knows an email can use up its codes with wrong guesses, and its code requests for
+  the hour, so keep another way to sign in
 - IP and user agent logging
 
 ## Development Mode

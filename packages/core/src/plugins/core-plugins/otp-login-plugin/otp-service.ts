@@ -117,20 +117,27 @@ export class OTPService {
   ): Promise<{ valid: boolean; error?: string }> {
     const now = Date.now()
     const normalizedEmail = email.toLowerCase()
+    // One matching code is used up; signing in ends the others. Those expire rather than count as used,
+    // because the statistics count used codes as sign-ins.
     const { results } = await this.db.prepare(`
       UPDATE otp_codes
       SET attempts = attempts + 1,
-        used = CASE WHEN code = ? THEN 1 ELSE 0 END,
-        used_at = CASE WHEN code = ? THEN ? END
+        used = otp_codes.id IS hit.id,
+        used_at = CASE WHEN otp_codes.id = hit.id THEN ? END,
+        expires_at = CASE WHEN otp_codes.id <> hit.id THEN ? ELSE expires_at END
+      FROM (SELECT (
+        SELECT id FROM otp_codes
+        WHERE user_email = ? AND code = ? AND used = 0 AND expires_at >= ? AND attempts < ?
+        LIMIT 1
+      ) AS id) AS hit
       WHERE user_email = ? AND used = 0 AND expires_at >= ? AND attempts < ?
       RETURNING used
-    `).bind(code, code, now, normalizedEmail, now, settings.maxAttempts).all<{ used: number }>()
+    `).bind(
+      now, now - 1,
+      normalizedEmail, code, now, settings.maxAttempts,
+      normalizedEmail, now, settings.maxAttempts
+    ).all<{ used: number }>()
     if (!results.some((row) => row.used === 1)) return { valid: false, error: 'Invalid or expired code' }
-
-    // Signing in ends the email's other open codes. Expired, not used: the statistics count used ones as sign-ins.
-    await this.db.prepare(`
-      UPDATE otp_codes SET expires_at = ? WHERE user_email = ? AND used = 0 AND expires_at >= ?
-    `).bind(now - 1, normalizedEmail, now).run()
     return { valid: true }
   }
 

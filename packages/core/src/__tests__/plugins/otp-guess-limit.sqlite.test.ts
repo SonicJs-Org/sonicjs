@@ -63,6 +63,22 @@ describe('one-time code guesses', () => {
     }
   })
 
+  it('two different codes used at the same time sign in once', async () => {
+    const [first, second] = [await create(), await create()]
+    db.raw.prepare("UPDATE otp_codes SET code = '111111' WHERE id = ?").run(first.id)
+    db.raw.prepare("UPDATE otp_codes SET code = '222222' WHERE id = ?").run(second.id)
+    expect(await Promise.all([guess('111111'), guess('222222')])).toEqual([true, false])
+  })
+
+  it('two open codes that happen to be the same count as one sign-in', async () => {
+    await create()
+    await create()
+    db.raw.prepare("UPDATE otp_codes SET code = '111111'").run()
+    expect(await guess('111111')).toBe(true)
+    expect(await guess('111111')).toBe(false)
+    expect((await otp.getStats()).successful).toBe(1)
+  })
+
   it("leaves other people's codes, and expired ones, alone", async () => {
     const other = await create('other@sonic.test')
     const old = await create()

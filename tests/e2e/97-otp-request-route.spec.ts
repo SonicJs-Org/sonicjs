@@ -67,7 +67,7 @@ test.describe('OTP Routes (documents settings + otp_codes table) @smoke @auth', 
       expect(response.status()).toBeLessThan(500);
     });
 
-    test('refuses the right code after three wrong guesses', async ({ request, resourceId }) => {
+    test('refuses the right code after three wrong guesses @lock-auth-registration', async ({ request, resourceId }) => {
       const email = `otp-guess-${resourceId}@test.sonicjs.com`.toLowerCase();
       const post = (path: string, data: object) => request.post(path, { headers: JSON_HEADERS, data });
       const signUp = await post('/auth/sign-up/email', { email, password: 'OtpGuess17!xyz', name: 'OTP Guess' });

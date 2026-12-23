@@ -831,6 +831,7 @@ export function resetBootstrap(complete?: boolean) {
   bootstrapComplete = complete ?? false;
   bootstrapInFlight = null;
   readPathRegistryPromise = null;
+  readPathKvWiringPromise = null;
   bootstrapStartedAt = 0;
   lastBootstrapFailureAt = 0;
   BOOTSTRAP_DEADLINE_MS = 20_000;

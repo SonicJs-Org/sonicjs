@@ -121,6 +121,19 @@ describe("Better Auth's emailed codes", () => {
     expect(mails).toHaveLength(5)
   })
 
+  it('sent and sign-up codes share one count, also when identifiers are stored hashed, and no address is stored', async () => {
+    app = extended((o) => ({
+      ...withEmailOTP({ sendVerificationOnSignUp: true })(o),
+      emailAndPassword: { ...o.emailAndPassword, requireEmailVerification: true },
+      verification: { ...o.verification, storeIdentifier: 'hashed' },
+    }))
+    const signUp = async () => (await post('/auth/sign-up/email', { email: 'New@sonic.test', password: 'Sign-Up-Pass-1!', name: 'New' })).status
+    for (let i = 0; i < 2; i++) expect(await signUp()).toBe(200)
+    for (let i = 0; i < 3; i++) expect(await send('new@sonic.test', 'email-verification')).toBe(200)
+    expect(await send('new@sonic.test', 'email-verification')).toBe(429)
+    expect(db.raw.prepare("SELECT identifier FROM auth_verification WHERE identifier LIKE '%sonic.test%'").all()).toEqual([])
+  })
+
   it('a wrong code during an email change is not counted, and the right one still works', async () => {
     app = extended((o) => ({ ...withEmailOTP({ changeEmail: { enabled: true, verifyCurrentEmail: true } })(o), user: { ...o.user, changeEmail: { enabled: true } } }))
     await send()

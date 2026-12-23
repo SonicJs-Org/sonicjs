@@ -11,6 +11,12 @@ export const TOO_MANY_CODES = { message: 'Too many requests. Please try again in
  */
 const STORES_AGAIN = /^\/(email-otp\/(check-verification-otp|reset-password)|two-factor\/.*|phone-number\/.*)$/
 
+/** As Better Auth hashes identifiers, so that one it already hashed gives the same count, and no address is stored. */
+async function digest(identifier: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identifier)))
+  return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+}
+
 /**
  * Counts a code for this identifier (its kind and address), unless the hour's are used up. In one statement,
  * so requests sent at the same time can't get past the limit. The random part keeps a request that uses up a
@@ -18,7 +24,7 @@ const STORES_AGAIN = /^\/(email-otp\/(check-verification-otp|reset-password)|two
  */
 export async function countEmailedCode(db: D1Database, identifier: string): Promise<boolean> {
   const now = Date.now()
-  const key = `sent:${identifier}`
+  const key = `sent:${identifier.includes('-otp-') ? await digest(identifier) : identifier}`
   const { meta } = await db.prepare(`
     INSERT INTO auth_verification (id, identifier, value, expires_at, created_at, updated_at)
     SELECT ?, ?, '', ?, ?, ?

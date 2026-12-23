@@ -1,7 +1,7 @@
 import { test, expect } from './fixtures'
 
-// Regression coverage for the bootstrap read-path skip: GET /api/collections*
-// no longer waits for the cold-isolate bootstrap, but the in-memory collection
+// Regression coverage for the bootstrap read-path skip: the collection list
+// and anonymous collection-content reads no longer wait for the cold-isolate bootstrap, but the in-memory collection
 // registry is populated from code config first. If that population regresses,
 // the list comes back empty (and collection content 404s) on a cold isolate —
 // these assertions pin the non-empty contract. The skip itself (no KV/D1

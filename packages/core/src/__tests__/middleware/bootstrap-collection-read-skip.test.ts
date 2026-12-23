@@ -2,26 +2,39 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 // Read-path skip guard.
 //
-// `GET /api/collections*` only reads already-synced D1 tables, but on a cold
-// isolate it used to wait for the whole bootstrap first — schema repairs,
-// document-type sync, RBAC/plugin seeding, ~90 serial D1 round trips. On a
-// low-traffic deployment most real requests hit a cold isolate somewhere, and
-// the measured 1-3s before the content query intermittently exceeded a 2500ms
+// `GET /api/collections` and `GET /api/collections/:collection/content` only
+// read already-synced D1 tables, but on a cold isolate they used to wait for
+// the whole bootstrap first — schema repairs, document-type sync,
+// RBAC/plugin seeding, ~90 serial D1 round trips. On a low-traffic
+// deployment most real requests hit a cold isolate somewhere, and the
+// measured 1-3s before the content query intermittently exceeded a 2500ms
 // downstream timeout, dropping content from a sitemap. The KV fast path does
 // not save these reads either: it still costs KV reads plus a seed check, and
 // it is absent entirely when CACHE_KV is not bound.
 //
-// The one piece of bootstrap these routes do need is the in-memory collection
-// registry: `/api/collections` lists from it and
-// `/api/collections/:collection/content` resolves the collection from it.
-// Skipping bootstrap without populating the registry from code config would
-// serve an empty list (and 404s) on a cold isolate, so these tests assert
-// both halves: no KV/D1 bootstrap work, and the registry populated.
+// The pieces of bootstrap these routes do need are the in-memory collection
+// registry (`/api/collections` lists from it and
+// `/api/collections/:collection/content` resolves the collection from it)
+// and the CACHE_KV wiring (without it the cache stays memory-only on a
+// read-only isolate). Skipping bootstrap without populating the registry
+// from code config would serve an empty list (and 404s) on a cold isolate,
+// so these tests assert all of it: no KV/D1 bootstrap work, the registry
+// populated, and the cache wired.
+//
+// The skip is exact-path and, for content, anonymous-only: other descendants
+// of `/api/collections/` may be plugin routes that need bootstrap, and a
+// signed-in content read checks access against `document_types.settings` in
+// D1, which only the skipped document-type sync refreshes from
+// `collection.access` — serving it from the skip could honour a grant the
+// deployed config removed.
 
 const state = vi.hoisted(() => ({
   registered: [] as Array<{ name: string }>,
   loadCalls: 0,
   failNextLoad: false,
+  kvWiringCalls: 0,
+  catalogWiringCalls: 0,
+  catalogLoadCalls: 0,
 }))
 
 vi.mock('../../services/collection-loader', () => ({
@@ -48,10 +61,18 @@ vi.mock('../../services/document-types-seed', () => ({
   autoRegisterCollectionDocumentTypes: vi.fn(async () => {}),
   bootstrapDefaultContent: vi.fn(async () => {}),
 }))
-vi.mock('../../plugins/cache/services/cache', () => ({ setGlobalKVNamespace: vi.fn() }))
+vi.mock('../../plugins/cache/services/cache', () => ({
+  setGlobalKVNamespace: vi.fn(() => {
+    state.kvWiringCalls += 1
+  }),
+}))
 vi.mock('../../plugins/cache/services/catalog', () => ({
-  setGlobalCatalogKv: vi.fn(),
-  loadKvCatalog: vi.fn(async () => {}),
+  setGlobalCatalogKv: vi.fn(() => {
+    state.catalogWiringCalls += 1
+  }),
+  loadKvCatalog: vi.fn(async () => {
+    state.catalogLoadCalls += 1
+  }),
 }))
 
 type Probe = { kvGets: string[]; d1Queries: string[] }
@@ -61,6 +82,7 @@ function makeContext(
   path: string,
   probe: Probe,
   env: Record<string, string> = {},
+  headers: Record<string, string> = {},
 ) {
   return {
     env: {
@@ -95,7 +117,10 @@ function makeContext(
       method,
       path,
       url: `https://sonicjs-pr-demo.workers.dev${path}`,
-      header: (name: string) => (name.toLowerCase() === 'host' ? 'sonicjs-pr-demo.workers.dev' : ''),
+      header: (name: string) =>
+        name.toLowerCase() === 'host'
+          ? 'sonicjs-pr-demo.workers.dev'
+          : headers[name.toLowerCase()],
     },
     executionCtx: { waitUntil: () => {} },
     set: () => {},
@@ -110,6 +135,9 @@ async function freshMiddleware() {
   state.registered = []
   state.loadCalls = 0
   state.failNextLoad = false
+  state.kvWiringCalls = 0
+  state.catalogWiringCalls = 0
+  state.catalogLoadCalls = 0
   const { bootstrapMiddleware } = await import('../../middleware/bootstrap')
   return bootstrapMiddleware({})
 }
@@ -119,10 +147,11 @@ async function run(
   method: string,
   path: string,
   env: Record<string, string> = {},
+  headers: Record<string, string> = {},
 ) {
   const probe: Probe = { kvGets: [], d1Queries: [] }
   let nextCalled = false
-  await mw(makeContext(method, path, probe, env), async () => {
+  await mw(makeContext(method, path, probe, env, headers), async () => {
     nextCalled = true
   })
   return { ...probe, nextCalled }
@@ -154,11 +183,42 @@ describe('bootstrapMiddleware skips bootstrap for read-only collection reads', (
     })
   }
 
+  it('loads the registry once across concurrent cold reads', async () => {
+    // Both reads start before either finishes, while the registry is still
+    // empty — only the shared in-flight promise keeps this to one load. A
+    // sequential pair would pass on the populated-registry check alone.
+    const mw = await freshMiddleware()
+    const [list, content] = await Promise.all([
+      run(mw, 'GET', '/api/collections'),
+      run(mw, 'GET', '/api/collections/blog_post/content'),
+    ])
+    expect(list.nextCalled).toBe(true)
+    expect(content.nextCalled).toBe(true)
+    expect(state.loadCalls).toBe(1)
+    expect(state.registered.map((c) => c.name)).toEqual(['blog_post'])
+  })
+
   it('loads the registry once across repeated cold reads', async () => {
     const mw = await freshMiddleware()
     await run(mw, 'GET', '/api/collections')
     await run(mw, 'GET', '/api/collections/blog_post/content')
     expect(state.loadCalls).toBe(1)
+  })
+
+  it('wires CACHE_KV into the cache exactly once, without reading KV', async () => {
+    // A read-only isolate never reaches the bootstrap paths that connect
+    // the cache to CACHE_KV; without this the enabled cache silently stays
+    // memory-only. The setters perform no KV reads, so the skip still
+    // touches neither KV nor D1 on the critical path.
+    const mw = await freshMiddleware()
+    const first = await run(mw, 'GET', '/api/collections/blog_post/content')
+    const second = await run(mw, 'GET', '/api/collections')
+    expect(first.kvGets).toEqual([])
+    expect(second.kvGets).toEqual([])
+
+    expect(state.kvWiringCalls).toBe(1)
+    expect(state.catalogWiringCalls).toBe(1)
+    expect(state.catalogLoadCalls).toBe(1)
   })
 
   it('still bootstraps for a write to the same prefix', async () => {
@@ -174,6 +234,62 @@ describe('bootstrapMiddleware skips bootstrap for read-only collection reads', (
     const mw = await freshMiddleware()
     const { kvGets } = await run(mw, 'GET', '/api/collections-archive')
     expect(kvGets.length).toBeGreaterThan(0)
+  })
+
+  const descendants = [
+    '/api/collections/blog_post',
+    '/api/collections/blog_post/content/extra',
+    '/api/collections/blog_post/export',
+    '/api/collections//content',
+  ] as const
+
+  for (const path of descendants) {
+    it(`does not skip other descendants of the prefix (GET ${path})`, async () => {
+      // Only the list and `/:collection/content` are bootstrap-free. Any
+      // other descendant may be a plugin route that needs schema repairs
+      // and seeding, so it takes the normal path.
+      const mw = await freshMiddleware()
+      const { kvGets, nextCalled } = await run(mw, 'GET', path)
+      expect(kvGets.length).toBeGreaterThan(0)
+      expect(nextCalled).toBe(true)
+    })
+  }
+
+  const credentialHeaders = [
+    ['a session cookie', { cookie: 'better-auth.session_token=abc' }],
+    ['an Authorization header', { authorization: 'Bearer some-token' }],
+    ['an x-api-key header', { 'x-api-key': 'sk_some-key' }],
+  ] as const
+
+  for (const [label, headers] of credentialHeaders) {
+    it(`does not skip a content read carrying ${label}`, async () => {
+      // Signed-in access checks read `document_types.settings` from D1;
+      // only the skipped document-type sync refreshes those settings from
+      // `collection.access`. A credentialed read must take the normal path
+      // so a removed grant stops being honoured.
+      const mw = await freshMiddleware()
+      const { kvGets, nextCalled } = await run(
+        mw,
+        'GET',
+        '/api/collections/blog_post/content',
+        {},
+        headers,
+      )
+      expect(kvGets.length).toBeGreaterThan(0)
+      expect(nextCalled).toBe(true)
+    })
+  }
+
+  it('still skips the collection list for a credentialed request', async () => {
+    // The list route reads only the registry and never consults access
+    // settings, so credentials do not change its answer.
+    const mw = await freshMiddleware()
+    const { kvGets, d1Queries, nextCalled } = await run(mw, 'GET', '/api/collections', {}, {
+      cookie: 'better-auth.session_token=abc',
+    })
+    expect(kvGets).toEqual([])
+    expect(d1Queries).toEqual([])
+    expect(nextCalled).toBe(true)
   })
 
   it('still fails closed on a bad production JWT_SECRET', async () => {

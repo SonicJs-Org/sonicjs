@@ -147,6 +147,18 @@ describe("Better Auth's emailed codes", () => {
     expect((await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() })).status).toBe(200)
   })
 
+  it('a failing clean-up of old counts does not cost a code', async () => {
+    const { prepare } = db
+    db.prepare = ((sql: string) => {
+      if (sql.includes("identifier >= 'sent:'")) throw new Error('D1 down')
+      return prepare.call(db, sql)
+    }) as never
+    for (let i = 0; i < 5; i++) expect(await send()).toBe(200)
+    db.prepare = prepare
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM auth_verification WHERE identifier LIKE 'sent:%'").get()).toEqual({ n: 5 })
+    expect((await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() })).status).toBe(200)
+  })
+
   it('requests that are refused do not count', async () => {
     for (let i = 0; i < 6; i++) {
       expect((await post(SEND, { email: EMAIL })).status).toBe(400)

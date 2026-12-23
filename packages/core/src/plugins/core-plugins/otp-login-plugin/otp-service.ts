@@ -124,7 +124,7 @@ export class OTPService {
       SET attempts = attempts + 1,
         used = otp_codes.id IS hit.id,
         used_at = CASE WHEN otp_codes.id = hit.id THEN ? END,
-        expires_at = CASE WHEN otp_codes.id <> hit.id THEN ? ELSE expires_at END
+        expires_at = CASE WHEN otp_codes.id <> hit.id THEN 0 ELSE expires_at END
       FROM (SELECT (
         SELECT id FROM otp_codes
         WHERE user_email = ? AND code = ? AND used = 0 AND expires_at >= ? AND attempts < ?
@@ -133,7 +133,7 @@ export class OTPService {
       WHERE user_email = ? AND used = 0 AND expires_at >= ? AND attempts < ?
       RETURNING used
     `).bind(
-      now, now - 1,
+      now,
       normalizedEmail, code, now, settings.maxAttempts,
       normalizedEmail, now, settings.maxAttempts
     ).all<{ used: number }>()

@@ -28,7 +28,11 @@ export async function countEmailedCode(db: D1Database, identifier: string): Prom
     `${key}:`, `${key};`, now, CODES_PER_HOUR
   ).run()
   // Everyone's, as an address may never come back. A range, so that it uses the index.
-  await db.prepare(`DELETE FROM auth_verification WHERE identifier >= 'sent:' AND identifier < 'sent;' AND expires_at <= ?`).bind(now).run()
+  try {
+    await db.prepare(`DELETE FROM auth_verification WHERE identifier >= 'sent:' AND identifier < 'sent;' AND expires_at <= ?`).bind(now).run()
+  } catch (error) {
+    console.error('[auth] could not remove expired code counts', error) // the next request will
+  }
   return meta.changes > 0
 }
 

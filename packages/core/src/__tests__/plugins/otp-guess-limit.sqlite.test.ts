@@ -70,6 +70,16 @@ describe('one-time code guesses', () => {
     expect(await Promise.all([guess('111111'), guess('222222')])).toEqual([true, false])
   })
 
+  it('a check that started earlier but runs later does not accept an ended code', async () => {
+    const [first, second] = [await create(), await create()]
+    db.raw.prepare("UPDATE otp_codes SET code = '111111' WHERE id = ?").run(first.id)
+    db.raw.prepare("UPDATE otp_codes SET code = '222222' WHERE id = ?").run(second.id)
+    expect(await guess('111111')).toBe(true)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 5000)
+    expect(await guess('222222')).toBe(false)
+    clock.mockRestore()
+  })
+
   it('two open codes that happen to be the same count as one sign-in', async () => {
     await create()
     await create()

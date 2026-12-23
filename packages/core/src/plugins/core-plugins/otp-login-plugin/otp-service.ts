@@ -219,7 +219,7 @@ export class OTPService {
         SUM(CASE WHEN attempts >= 3 AND used = 0 THEN 1 ELSE 0 END) as failed,
         SUM(CASE WHEN expires_at < ? AND used = 0 THEN 1 ELSE 0 END) as expired
       FROM otp_codes
-      WHERE created_at > ?
+      WHERE created_at > ? AND code <> '' -- '' counts Better Auth's emailed codes
     `).bind(Date.now(), since).first() as any
 
     return {

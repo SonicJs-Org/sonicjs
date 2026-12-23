@@ -174,7 +174,7 @@ export async function guardPasswordlessSecondFactor(
  * on `/sign-in/magic-link` or `/sign-in/email-otp`, or an app widens `allowedMediaTypes` through
  * `extendBetterAuth`, the block still applies instead of silently opening.
  */
-async function readBody(
+export async function readBody(
   c: Context<{ Bindings: { DB: D1Database } }>
 ): Promise<Record<string, unknown> | null> {
   const contentType = c.req.header('Content-Type') ?? ''

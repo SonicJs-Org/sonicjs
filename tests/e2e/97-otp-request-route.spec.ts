@@ -94,4 +94,14 @@ test.describe('OTP Routes (documents settings + otp_codes table) @smoke @auth', 
       expect(response.status()).toBe(400);
     });
   });
+
+  test("Better Auth's emailed codes are limited per address", async ({ request, resourceId }) => {
+    const email = `otp-limit-${resourceId}@test.sonicjs.com`.toLowerCase();
+    const send = async () => (await request.post('/auth/email-otp/send-verification-otp', {
+      headers: JSON_HEADERS,
+      data: { email, type: 'sign-in' }
+    })).status();
+    for (let i = 0; i < 5; i++) expect(await send()).toBe(200);
+    expect(await send()).toBe(429);
+  });
 });

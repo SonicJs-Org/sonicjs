@@ -2,10 +2,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { Hono } from 'hono'
 
 const verifyCodeMock = vi.fn()
+const incrementAttemptsMock = vi.fn()
 
 vi.mock('../../plugins/core-plugins/otp-login-plugin/otp-service', () => ({
   OTPService: class {
     verifyCode = (...args: any[]) => verifyCodeMock(...args)
+    incrementAttempts = (...args: any[]) => incrementAttemptsMock(...args)
   },
 }))
 

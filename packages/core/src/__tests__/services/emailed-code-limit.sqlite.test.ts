@@ -101,6 +101,7 @@ describe("Better Auth's emailed codes", () => {
   it.each([
     ['trailing slashes', (_o: any) => ({ advanced: { skipTrailingSlashes: true } }), `${SEND}/`],
     ['reused codes', withEmailOTP({ resendStrategy: 'reuse' }), SEND],
+    ['reused codes stored hashed', (o: any) => ({ ...withEmailOTP({ resendStrategy: 'reuse', storeOTP: 'plain' })(o), verification: { ...o.verification, storeIdentifier: 'hashed' } }), SEND],
     ['both', (o: any) => ({ ...withEmailOTP({ resendStrategy: 'reuse' })(o), advanced: { skipTrailingSlashes: true } }), `${SEND}/`],
   ])('also when an app turns on %s, with a second factor or not', async (_name, extend, path) => {
     app = extended(extend)
@@ -159,6 +160,11 @@ describe("Better Auth's emailed codes", () => {
     expect((await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() })).status).toBe(200)
   })
 
+  it.each(['/auth/email-otp/request-password-reset', '/auth/forget-password/email-otp'])('a made-up type does not get past the limit on %s', async (path) => {
+    for (let i = 0; i < 5; i++) expect(await send(EMAIL, `made-up-${i}`, path)).toBe(200)
+    expect(await send(EMAIL, 'another', path)).toBe(429)
+  })
+
   it('requests that are refused do not count', async () => {
     for (let i = 0; i < 6; i++) {
       expect((await post(SEND, { email: EMAIL })).status).toBe(400)
@@ -193,8 +199,15 @@ describe("Better Auth's emailed codes", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM auth_verification WHERE identifier LIKE 'sent:%'").get()).toEqual({ n: 1 }) // the old ones are gone
   })
 
-  it.each([[SEND, 200], ['/auth/sign-in/email-otp', 400], ['/auth/sign-in/email-otp/', 0]])('limits %s per IP address', async (path, ok) => {
-    for (let i = 0; i < 30; i++) {
+  it('too many requests for codes from an IP address do not block signing in from it', async () => {
+    await send()
+    for (let i = 0; i < 61; i++) await post(SEND, { email: 'not-an-email', type: 'sign-in' }, '198.51.100.3')
+    expect((await post(SEND, { email: EMAIL, type: 'sign-in' }, '198.51.100.3')).status).toBe(429)
+    expect((await post('/auth/sign-in/email-otp', { email: EMAIL, otp: lastCode() }, '198.51.100.3')).status).toBe(200)
+  })
+
+  it.each([[SEND, 200], ['/auth/forget-password/email-otp', 200], ['/auth/sign-in/email-otp', 400], ['/auth/sign-in/email-otp/', 0]])('limits %s per IP address', async (path, ok) => {
+    for (let i = 0; i < 60; i++) {
       const { status } = await post(path, { email: `person${i}@sonic.test`, type: 'sign-in', otp: '000000' }, '198.51.100.1')
       if (ok) expect(status).toBe(ok)
       else expect(status).not.toBe(429)

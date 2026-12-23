@@ -36,6 +36,8 @@ export async function countEmailedCode(db: D1Database, identifier: string): Prom
   return meta.changes > 0
 }
 
+const SENDS = new Set(['/email-otp/send-verification-otp', '/email-otp/request-password-reset', '/forget-password/email-otp'])
+
 type AuthContext = { path?: string; body?: { email?: unknown; type?: unknown } } | null
 
 /**
@@ -49,7 +51,12 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
     if (!allowed.has(identifier)) allowed.set(identifier, await countEmailedCode(db, identifier))
     if (!allowed.get(identifier)) throw new APIError('TOO_MANY_REQUESTS', TOO_MANY_CODES)
   }
-  const pathOf = (context?: AuthContext) => context?.path ?? ''
+  // On the routes that send a code: its kind and address. An app may store the identifier hashed.
+  const sentCode = (context?: AuthContext) => {
+    const { email, type } = context?.body ?? {}
+    if (typeof email !== 'string' || !SENDS.has(context?.path ?? '')) return null
+    return `${type ?? 'forget-password'}-otp-${email.toLowerCase()}`
+  }
   return {
     id: 'sonicjs-emailed-code-limit',
     init: () => ({
@@ -59,15 +66,14 @@ export const emailedCodeLimitPlugin = (db: D1Database) => {
             create: {
               // A new code ends in its number of wrong guesses, 0.
               before: async ({ identifier, value }: { identifier: string; value: string }, context?: AuthContext) => {
-                if (value.endsWith(':0') && !STORES_AGAIN.test(pathOf(context))) await count(identifier)
+                if (value.endsWith(':0') && !STORES_AGAIN.test(context?.path ?? '')) await count(sentCode(context) ?? identifier)
               },
             },
             update: {
               // With `resendStrategy: 'reuse'`, sending a code again only updates it.
               before: async (_data: object, context?: AuthContext) => {
-                const { email, type } = context?.body ?? {}
-                const sends = ['/email-otp/send-verification-otp', '/email-otp/request-password-reset', '/forget-password/email-otp']
-                if (typeof email === 'string' && sends.includes(pathOf(context))) await count(`${type ?? 'forget-password'}-otp-${email.toLowerCase()}`)
+                const code = sentCode(context)
+                if (code) await count(code)
               },
             },
             // When a code can't be stored, Better Auth deletes the previous one and tries again. Keep that one.

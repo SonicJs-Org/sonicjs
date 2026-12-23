@@ -826,10 +826,10 @@ export function createSonicJSApp(config: SonicJSConfig = {}): SonicJSApp {
   // /auth/get-session, /auth/callback/* etc. Registered AFTER authRoutes so the
   // page-render routes (GET /auth/login, /auth/register) take precedence; only
   // Better Auth's own API paths fall through to this catch-all.
-  const emailedCodesPerIp = rateLimit({ max: 30, windowMs: 60 * 1000, keyPrefix: 'email-otp' })
-  app.use('/auth/email-otp/*', emailedCodesPerIp)
-  app.use('/auth/sign-in/email-otp/*', emailedCodesPerIp)
-  app.use('/auth/forget-password/email-otp/*', emailedCodesPerIp)
+  const emailedCodesPerIp = (keyPrefix: string) => rateLimit({ max: 60, windowMs: 60 * 1000, keyPrefix })
+  app.use('/auth/email-otp/*', emailedCodesPerIp('email-otp'))
+  app.use('/auth/forget-password/email-otp/*', emailedCodesPerIp('email-otp'))
+  app.use('/auth/sign-in/email-otp/*', emailedCodesPerIp('email-otp-sign-in'))
   app.on(['GET', 'POST'], '/auth/*', async (c) => {
     // Second-factor enforcement for the passwordless flows. BA's twoFactor plugin challenges
     // only on /sign-in/email|username|phone-number, so magicLink and emailOTP would otherwise

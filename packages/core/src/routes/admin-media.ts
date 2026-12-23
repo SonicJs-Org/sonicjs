@@ -548,13 +548,15 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
     // deleting anything: its rootId is not reliably the legacy row id (the
     // legacy backfill generates a fresh rootId), so soft-deleting by file.id
     // would leave a backfilled asset's document pointing at the deleted
-    // object. Null is a genuine legacy-only row; a lookup failure aborts
-    // that file untouched. Resolution also has to precede the reference
-    // decision: a partially completed move can leave the document and the
-    // legacy row pointing at different keys, and the selector serves the
-    // document's current key, so content may reference that key while the
-    // legacy row's key looks unused. Checking only the legacy key would
-    // delete a used asset from the library.
+    // object. A null document is a genuine legacy-only row, unless the
+    // filename matched several documents ambiguously — then which document
+    // is this asset is unknown and the file is left untouched. A lookup
+    // failure likewise aborts that file. Resolution also has to precede
+    // the reference decision: a partially completed move can leave the
+    // document and the legacy row pointing at different keys, and the
+    // selector serves the document's current key, so content may reference
+    // that key while the legacy row's key looks unused. Checking only the
+    // legacy key would delete a used asset from the library.
     const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
     const errors: Array<{ filename: string; error: string }> = []
     const resolved: Array<{
@@ -565,7 +567,11 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
 
     for (const file of candidates) {
       try {
-        const canonical = await mediaSvc.findCanonicalForLegacy(file.id, [file.r2_key], file.filename)
+        const { document: canonical, ambiguousFilename } =
+          await mediaSvc.resolveCanonicalForLegacy(file.id, [file.r2_key], file.filename)
+        if (ambiguousFilename) {
+          throw new Error('Multiple media documents share this filename; cannot reconcile media document')
+        }
         // A filename-only match must not be claimed when another legacy row
         // shares the filename; the association would be a guess.
         const canonicalData = (canonical?.data ?? {}) as Record<string, any>

@@ -125,6 +125,10 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
     for (const variant of new Set([r2Key, encodeURI(r2Key)])) {
       const patterns: Array<{ text: string; needsBoundary: boolean }> = [
         { text: `/${variant}`, needsBoundary: true },
+        // A leading-slash key served from a root public base is referenced
+        // as the key itself ('/uploads/hero.jpg'), which the '/<key>'
+        // pattern above would only match in its '//uploads/…' form.
+        ...(variant.startsWith('/') ? [{ text: variant, needsBoundary: true }] : []),
         { text: `"${variant}"`, needsBoundary: false },
         { text: `'${variant}'`, needsBoundary: false },
       ]
@@ -441,13 +445,17 @@ export class MediaDocumentService {
    * key is an unknown previous folder — on the stored filename, but only
    * when exactly one document carries it (upload filenames are generated, so
    * a unique filename identifies the asset; an ambiguous one must not be
-   * guessed). Tenant-scoped; null means a genuine legacy-only row.
+   * guessed). Tenant-scoped. A null document with `ambiguousFilename`
+   * false is a genuine legacy-only row; with it true, several documents
+   * carry the filename and none matched exactly, so which (if any) is this
+   * asset is unknown — destructive callers must fail closed rather than
+   * delete around live documents.
    */
-  async findCanonicalForLegacy(
+  async resolveCanonicalForLegacy(
     legacyId: string,
     r2Keys: string[],
     filename?: string,
-  ): Promise<Document | null> {
+  ): Promise<{ document: Document | null; ambiguousFilename: boolean }> {
     const keys = [...new Set(r2Keys.filter(Boolean))]
     const clauses = ['root_id = ?', "json_extract(data, '$.legacyMediaId') = ?"]
     const params: string[] = [legacyId, legacyId]
@@ -470,13 +478,22 @@ export class MediaDocumentService {
     const byFilename = filename
       ? docs.filter(doc => dataOf(doc).filename === filename && String(dataOf(doc).r2Key ?? '').split('/').pop() === filename)
       : []
-    return (
+    const exact =
       docs.find(doc => doc.rootId === legacyId) ??
       docs.find(doc => dataOf(doc).legacyMediaId === legacyId) ??
-      keys.map(key => docs.find(doc => dataOf(doc).r2Key === key)).find(Boolean) ??
-      (byFilename.length === 1 ? byFilename[0] : undefined) ??
-      null
-    )
+      keys.map(key => docs.find(doc => dataOf(doc).r2Key === key)).find(Boolean)
+    if (exact) return { document: exact, ambiguousFilename: false }
+    if (byFilename.length === 1) return { document: byFilename[0]!, ambiguousFilename: false }
+    return { document: null, ambiguousFilename: byFilename.length > 1 }
+  }
+
+  /** {@link resolveCanonicalForLegacy} for callers that only need the document. */
+  async findCanonicalForLegacy(
+    legacyId: string,
+    r2Keys: string[],
+    filename?: string,
+  ): Promise<Document | null> {
+    return (await this.resolveCanonicalForLegacy(legacyId, r2Keys, filename)).document
   }
 
   /** Soft-delete all version rows for a media_asset root (sets deleted_at; excludes from list). */

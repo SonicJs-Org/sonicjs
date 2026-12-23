@@ -184,6 +184,11 @@ describe('media-as-document (Phase 6)', () => {
     expect(isR2KeyReferenced(['/files/uploads/a.jpg'], key)).toBe(true)
     // The longer object itself is of course referenced by its own URL.
     expect(isR2KeyReferenced(['/files/uploads/a.jpg/b.jpg'], 'uploads/a.jpg/b.jpg')).toBe(true)
+    // A leading-slash key served from a root public base is referenced as
+    // '/uploads/hero.jpg' itself, not '//uploads/hero.jpg'.
+    expect(isR2KeyReferenced(['![x](/uploads/hero.jpg)'], '/uploads/hero.jpg')).toBe(true)
+    expect(isR2KeyReferenced(['/files//uploads/hero.jpg'], '/uploads/hero.jpg')).toBe(true)
+    expect(isR2KeyReferenced(['/uploads/hero.jpg2'], '/uploads/hero.jpg')).toBe(false)
     // The multi-key index applies the same boundary rule.
     const referenced = findReferencedR2Keys(['/files/uploads/a.jpg/b.jpg'], ['uploads/a.jpg', 'uploads/a.jpg/b.jpg'])
     expect([...referenced]).toEqual(['uploads/a.jpg/b.jpg'])
@@ -315,9 +320,15 @@ describe('media-as-document (Phase 6)', () => {
     expect((synced.data as any).legacyMediaId).toBe('legacy-row-id')
     expect((await svc.findCanonicalForLegacy('legacy-row-id', ['unrelated/key.jpg']))?.rootId).toBe(doc.rootId)
 
-    // An ambiguous filename (two documents carry it) is never guessed.
+    // An ambiguous filename (two documents carry it) is never guessed, and
+    // is distinguishable from a genuine legacy-only row so callers like
+    // cleanup can fail closed instead of deleting around live documents.
     await svc.createFromUpload({ ...META, folder: 'photos', r2Key: 'photos/hero.jpg' }, 'u1')
     expect(await svc.findCanonicalForLegacy('another-legacy-id', ['elsewhere/hero.jpg'], 'hero.jpg')).toBeNull()
+    expect(await svc.resolveCanonicalForLegacy('another-legacy-id', ['elsewhere/hero.jpg'], 'hero.jpg'))
+      .toEqual({ document: null, ambiguousFilename: true })
+    expect(await svc.resolveCanonicalForLegacy('another-legacy-id', ['elsewhere/other.jpg'], 'other.jpg'))
+      .toEqual({ document: null, ambiguousFilename: false })
   })
 
   it('thumbnail only for images with an Images account', () => {

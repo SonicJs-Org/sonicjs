@@ -162,6 +162,32 @@ describe('admin-media — document-authoritative upload + reference-aware delete
     expectAssetKept(doc.rootId)
   })
 
+  it('cleanup fails closed when the filename matches multiple documents and no exact association exists', async () => {
+    // Two live documents carry the filename; the legacy row matches neither
+    // by id nor key, so which document (if any) is this asset is a guess.
+    // Deleting the legacy object/row around them could strand a used asset.
+    const svc = new MediaDocumentService(db)
+    const meta = { filename: 'hero.jpg', originalName: 'Hero.jpg', mimeType: 'image/jpeg', size: 10 }
+    const a = await svc.createFromUpload({ ...meta, folder: 'archive', r2Key: 'archive/hero.jpg' }, 'u1')
+    const b = await svc.createFromUpload({ ...meta, folder: 'photos', r2Key: 'photos/hero.jpg' }, 'u1')
+    db.raw.prepare('CREATE TABLE media (id TEXT PRIMARY KEY, r2_key TEXT, filename TEXT, deleted_at INTEGER)').run()
+    db.raw.prepare('INSERT INTO media (id, r2_key, filename) VALUES (?, ?, ?)').run('legacy-1', 'uploads/hero.jpg', 'hero.jpg')
+    db.raw.prepare("INSERT INTO document_types (id,name,display_name,schema,queryable_fields,settings,source,schema_version,is_system,is_active,created_at,updated_at) VALUES ('faq2','faq2','FAQ2','{}','[]','{}','system',1,1,1,1,1)").run()
+    db.raw
+      .prepare("INSERT INTO documents (id,root_id,type_id,tenant_id,is_current_draft,is_published,data,created_at,updated_at) VALUES ('c1','c1','faq2','default',1,1,?,1,1)")
+      .run(JSON.stringify({ img: '/files/archive/hero.jpg' }))
+
+    const res = await app.request('/admin/media/cleanup', { method: 'DELETE' })
+    expect(res.status).toBe(200)
+    expect(await res.text()).toMatch(/Failed to delete 1 file/i)
+    expect(bucket.delete).not.toHaveBeenCalled()
+    expect(db.raw.prepare('SELECT deleted_at FROM media WHERE id=?').get('legacy-1').deleted_at).toBeNull()
+    for (const doc of [a, b]) {
+      const stored = db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id=? AND is_current_draft=1').get(doc.rootId)
+      expect(stored.deleted_at).toBeNull()
+    }
+  })
+
   it('cleanup still removes a diverged asset referenced under neither key, deleting both objects', async () => {
     const doc = await seedDivergedAsset({
       docKey: 'archive/hero.jpg',

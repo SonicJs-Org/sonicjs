@@ -22,6 +22,13 @@ export interface MediaUploadMeta {
   alt?: string
   caption?: string
   tags?: string[]
+  /**
+   * Original upload time, epoch SECONDS. Set by the legacy backfill so a
+   * mirrored asset keeps its real upload time instead of the backfill time;
+   * defaults to now for a fresh upload. Stored in the document payload
+   * because a document revision's created_at resets on every saveDraft.
+   */
+  uploadedAt?: number
 }
 
 export interface MediaUrlOptions {
@@ -51,8 +58,12 @@ function joinPublicBase(base: string, r2Key: string): string {
   // Trim trailing slashes on the base only. The stored r2Key is preserved
   // exactly (including any leading slash, e.g. an upload with folder='/uploads'
   // stores '/uploads/<file>'): stripping it would address a different R2 object.
-  // A base of '/' collapses to '/<r2Key>'.
-  return `${base.trim().replace(/\/+$/, '')}/${r2Key}`
+  const trimmed = base.trim().replace(/\/+$/, '')
+  // A root base ('/') collapses to '/<r2Key>'. Joining naively would produce
+  // '//uploads/<file>' for a leading-slash key, which browsers read as a
+  // network-path reference (host 'uploads'), not a same-origin path.
+  if (!trimmed) return r2Key.startsWith('/') ? r2Key : `/${r2Key}`
+  return `${trimmed}/${r2Key}`
 }
 
 /**
@@ -61,10 +72,14 @@ function joinPublicBase(base: string, r2Key: string): string {
  * was built with — the legacy `/files/<key>` route, a configured
  * MEDIA_PUBLIC_BASE (CDN/custom domain/Worker route), or the r2.dev URL — so
  * match on the key as a path suffix (`/<key>`) rather than one known prefix.
- * A bare quoted key (a field storing the key itself) also counts. Callers
- * should exclude the media_asset documents themselves, whose payload contains
- * their own r2Key. False positives only keep a file; false negatives delete
- * a used one, so err towards keeping.
+ * A bare quoted key (a field storing the key itself) also counts. The match
+ * must be a complete key: `/files/uploads/a.jpg/b.jpg` references the longer
+ * object, not `uploads/a.jpg`, so a path-continuing character after the key
+ * (another segment, a longer filename) disqualifies it, while a query string
+ * or fragment (`?v=1`, `#x`) still counts. Callers should exclude the
+ * media_asset documents themselves, whose payload contains their own r2Key.
+ * False positives only keep a file; false negatives delete a used one, so err
+ * towards keeping.
  */
 export function isR2KeyReferenced(content: string[], r2Key: string): boolean {
   return findReferencedR2Keys(content, [r2Key]).has(r2Key)
@@ -84,24 +99,39 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
   const referenced = new Set<string>()
   if (keys.length === 0 || content.length === 0) return referenced
 
-  // Trie nodes: transitions, failure link, and keys whose pattern ends here
-  // (including via failure links, merged in during construction).
+  // Trie nodes: transitions, failure link, and pattern matches ending here
+  // (including via failure links, merged in during construction). A match
+  // from a `/<key>` pattern needs a boundary check on the following
+  // character (see isR2KeyReferenced); a quoted pattern's closing quote is
+  // already the boundary.
+  interface Match { key: string; needsBoundary: boolean }
   const next: Array<Map<string, number>> = [new Map()]
   const fail: number[] = [0]
-  const output: string[][] = [[]]
+  const output: Match[][] = [[]]
   const addNode = (): number => {
     next.push(new Map())
     fail.push(0)
     output.push([])
     return next.length - 1
   }
+  const addMatch = (node: number, match: Match) => {
+    const existing = output[node]!.find(m => m.key === match.key)
+    if (!existing) output[node]!.push(match)
+    // A boundary-free match for the same key is strictly stronger.
+    else if (existing.needsBoundary && !match.needsBoundary) existing.needsBoundary = false
+  }
 
   for (const r2Key of keys) {
     for (const variant of new Set([r2Key, encodeURI(r2Key)])) {
-      for (const pattern of [`/${variant}`, `"${variant}"`, `'${variant}'`]) {
+      const patterns: Array<{ text: string; needsBoundary: boolean }> = [
+        { text: `/${variant}`, needsBoundary: true },
+        { text: `"${variant}"`, needsBoundary: false },
+        { text: `'${variant}'`, needsBoundary: false },
+      ]
+      for (const pattern of patterns) {
         let node = 0
-        for (let i = 0; i < pattern.length; i++) {
-          const ch = pattern[i]!
+        for (let i = 0; i < pattern.text.length; i++) {
+          const ch = pattern.text[i]!
           let child = next[node]!.get(ch)
           if (child === undefined) {
             child = addNode()
@@ -109,7 +139,7 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
           }
           node = child
         }
-        if (!output[node]!.includes(r2Key)) output[node]!.push(r2Key)
+        addMatch(node, { key: r2Key, needsBoundary: pattern.needsBoundary })
       }
     }
   }
@@ -124,12 +154,17 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
       while (fallback !== 0 && !next[fallback]!.has(ch)) fallback = fail[fallback]!
       const failChild = next[fallback]!.get(ch) ?? 0
       fail[child] = failChild === child ? 0 : failChild
-      for (const key of output[fail[child]!]!) {
-        if (!output[child]!.includes(key)) output[child]!.push(key)
-      }
+      for (const match of output[fail[child]!]!) addMatch(child, { ...match })
       queue.push(child)
     }
   }
+
+  // Characters that would extend the matched key into a different, longer
+  // key: another path segment, a longer filename, an encoded continuation.
+  // Everything else (quote, whitespace, `?`, `#`, `)`, end of string, …)
+  // terminates the reference. Deliberately conservative: a missed boundary
+  // only keeps a file, a wrong one could delete a used file.
+  const keyContinuation = /[\p{L}\p{N}/._~%+@-]/u
 
   for (const text of content) {
     let node = 0
@@ -137,7 +172,14 @@ export function findReferencedR2Keys(content: string[], r2Keys: Iterable<string>
       const ch = text[i]!
       while (node !== 0 && !next[node]!.has(ch)) node = fail[node]!
       node = next[node]!.get(ch) ?? 0
-      for (const key of output[node]!) referenced.add(key)
+      for (const match of output[node]!) {
+        if (referenced.has(match.key)) continue
+        if (match.needsBoundary && i + 1 < text.length) {
+          const following = String.fromCodePoint(text.codePointAt(i + 1)!)
+          if (keyContinuation.test(following)) continue
+        }
+        referenced.add(match.key)
+      }
       if (referenced.size === keys.length) return referenced
     }
   }
@@ -176,6 +218,20 @@ export function deriveMediaThumbnailUrl(r2Key: string, mimeType: string, opts: M
     : null
 }
 
+/**
+ * Original upload time of a media_asset document, epoch seconds. Stored in
+ * the payload (`uploadedAt`) because a revision's created_at resets whenever
+ * saveDraft replaces a published row (bulk move, metadata edit) — using it
+ * would make an old asset look freshly uploaded after a move. Documents
+ * created before the payload field existed fall back to created_at, and the
+ * update paths backfill the field from it (or from the legacy row) on their
+ * next write.
+ */
+export function mediaUploadedAt(doc: Document): number {
+  const uploadedAt = (doc.data as Record<string, any>)?.uploadedAt
+  return typeof uploadedAt === 'number' && uploadedAt > 0 ? uploadedAt : (doc.createdAt ?? 0)
+}
+
 function formatFileSize(bytes: number): string {
   if (!bytes) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -202,7 +258,7 @@ export function mediaDocToRecord(doc: Document, opts: MediaUrlOptions = {}) {
     caption: d.caption ?? null,
     tags: Array.isArray(d.tags) ? d.tags : [],
     uploaded_by: doc.ownerId ?? doc.createdBy ?? null,
-    uploaded_at: doc.createdAt,
+    uploaded_at: mediaUploadedAt(doc),
     updated_at: doc.updatedAt,
   }
 }
@@ -211,7 +267,7 @@ export function mediaDocToRecord(doc: Document, opts: MediaUrlOptions = {}) {
 export function mediaDocToFile(doc: Document, opts: MediaUrlOptions = {}) {
   const d = doc.data as Record<string, any>
   const mime = d.mimeType ?? ''
-  const iso = new Date((doc.createdAt ?? 0) * 1000).toISOString()
+  const iso = new Date(mediaUploadedAt(doc) * 1000).toISOString()
   return {
     id: doc.rootId,
     filename: d.filename ?? '',
@@ -272,6 +328,10 @@ export class MediaDocumentService {
   /** Create a media_asset document from R2 upload metadata. Published-on-create (immediately usable). */
   async createFromUpload(meta: MediaUploadMeta, createdBy?: string): Promise<Document> {
     const svc = new DocumentsService(this.db, { queryableFields: MEDIA_QUERYABLE, tenantId: this.tenantId, maxVersionsPerRoot: 5 })
+    // Immutable upload time (seconds): in the payload so later revisions keep
+    // it, and as the document timestamps so a backfilled asset does not look
+    // newly uploaded (or jump to the top of the updated_at-ordered list).
+    const uploadedAt = meta.uploadedAt ?? Math.floor(Date.now() / 1000)
     return svc.create(
       createDocumentSchema.parse({
         typeId: 'media_asset',
@@ -290,9 +350,12 @@ export class MediaDocumentService {
           alt: meta.alt ?? '',
           caption: meta.caption ?? '',
           tags: meta.tags ?? [],
+          uploadedAt,
         },
         ownerId: createdBy ?? null,
         publishOnCreate: true,
+        createdAt: uploadedAt,
+        updatedAt: uploadedAt,
       }),
       createdBy,
     )
@@ -365,6 +428,57 @@ export class MediaDocumentService {
     return row ? rowToMinimalDoc(row) : null
   }
 
+  /**
+   * Resolve the canonical media_asset document for a legacy `media` row.
+   * The legacy id is NOT reliably the canonical rootId: uploads dual-write
+   * both with the same id, but the legacy backfill mirrors an existing row
+   * into a document with a freshly generated rootId (idempotent by r2Key).
+   * Match, in order, on rootId, on the legacyMediaId association recorded by
+   * an earlier sync, on each candidate r2Key (callers pass the row's current
+   * key and, for a move, the target key, so a document left pointing at
+   * either side of a partially completed move is still found), and finally —
+   * for documents left stale by a move that predates all of the above, whose
+   * key is an unknown previous folder — on the stored filename, but only
+   * when exactly one document carries it (upload filenames are generated, so
+   * a unique filename identifies the asset; an ambiguous one must not be
+   * guessed). Tenant-scoped; null means a genuine legacy-only row.
+   */
+  async findCanonicalForLegacy(
+    legacyId: string,
+    r2Keys: string[],
+    filename?: string,
+  ): Promise<Document | null> {
+    const keys = [...new Set(r2Keys.filter(Boolean))]
+    const clauses = ['root_id = ?', "json_extract(data, '$.legacyMediaId') = ?"]
+    const params: string[] = [legacyId, legacyId]
+    if (keys.length > 0) {
+      clauses.push(`json_extract(data, '$.r2Key') IN (${keys.map(() => '?').join(', ')})`)
+      params.push(...keys)
+    }
+    if (filename) {
+      clauses.push("json_extract(data, '$.filename') = ?")
+      params.push(filename)
+    }
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM documents WHERE tenant_id = ? AND type_id = 'media_asset' AND is_current_draft = 1 AND deleted_at IS NULL AND (${clauses.join(' OR ')}) ORDER BY created_at ASC, id ASC`,
+      )
+      .bind(this.tenantId, ...params)
+      .all<Record<string, any>>()
+    const docs = (results ?? []).map(rowToMinimalDoc)
+    const dataOf = (doc: Document) => doc.data as Record<string, any>
+    const byFilename = filename
+      ? docs.filter(doc => dataOf(doc).filename === filename && String(dataOf(doc).r2Key ?? '').split('/').pop() === filename)
+      : []
+    return (
+      docs.find(doc => doc.rootId === legacyId) ??
+      docs.find(doc => dataOf(doc).legacyMediaId === legacyId) ??
+      keys.map(key => docs.find(doc => dataOf(doc).r2Key === key)).find(Boolean) ??
+      (byFilename.length === 1 ? byFilename[0] : undefined) ??
+      null
+    )
+  }
+
   /** Soft-delete all version rows for a media_asset root (sets deleted_at; excludes from list). */
   async softDeleteRoot(rootId: string): Promise<void> {
     const now = Math.floor(Date.now() / 1000)
@@ -380,6 +494,27 @@ export class MediaDocumentService {
       .run()
   }
 
+  /**
+   * Payload patch with the immutable upload time carried over. saveDraft on
+   * a published asset creates a replacement row with created_at = now, so an
+   * asset whose payload predates the uploadedAt field would otherwise start
+   * reporting the revision time as its upload time after any edit/move.
+   * `seedUploadedAt` (the legacy row's uploaded_at, when the caller has it)
+   * wins over the current revision's created_at, which for a backfilled
+   * asset is only the backfill time.
+   */
+  private async withPreservedUploadedAt(
+    rootId: string,
+    patch: Record<string, any>,
+    seedUploadedAt?: number,
+  ): Promise<Record<string, any>> {
+    const current = await this.getByRootId(rootId)
+    if (!current) return patch // saveDraft below throws the not-found error
+    const existing = (current.data as Record<string, any>).uploadedAt
+    if (typeof existing === 'number' && existing > 0) return patch
+    return { ...patch, uploadedAt: seedUploadedAt ?? current.createdAt }
+  }
+
   /** Update alt/caption/tags on a media_asset document (saveDraft + publish atomically). */
   async updateMetadata(
     rootId: string,
@@ -387,18 +522,25 @@ export class MediaDocumentService {
     updatedBy?: string,
   ): Promise<Document> {
     const svc = new DocumentsService(this.db, { queryableFields: MEDIA_QUERYABLE, tenantId: this.tenantId, maxVersionsPerRoot: 5 })
-    const newDraft = await svc.saveDraft(rootId, { data: meta }, updatedBy)
+    const data = await this.withPreservedUploadedAt(rootId, { ...meta })
+    const newDraft = await svc.saveDraft(rootId, { data }, updatedBy)
     return svc.publish(newDraft.id, updatedBy)
   }
 
   /** Update folder/r2Key on a media_asset document after a bulk move (saveDraft + publish). */
   async updateLocation(
     rootId: string,
-    loc: { folder: string; r2Key: string },
+    loc: { folder: string; r2Key: string; uploadedAt?: number; legacyId?: string },
     updatedBy?: string,
   ): Promise<Document> {
     const svc = new DocumentsService(this.db, { queryableFields: MEDIA_QUERYABLE, tenantId: this.tenantId, maxVersionsPerRoot: 5 })
-    const newDraft = await svc.saveDraft(rootId, { data: loc }, updatedBy)
+    const { uploadedAt: seedUploadedAt, legacyId, ...location } = loc
+    // Record the legacy-row association so a later partial move can always
+    // re-resolve this document, even if its key no longer matches either
+    // side of the move (see findCanonicalForLegacy).
+    const patch = legacyId ? { ...location, legacyMediaId: legacyId } : { ...location }
+    const data = await this.withPreservedUploadedAt(rootId, patch, seedUploadedAt)
+    const newDraft = await svc.saveDraft(rootId, { data }, updatedBy)
     return svc.publish(newDraft.id, updatedBy)
   }
 

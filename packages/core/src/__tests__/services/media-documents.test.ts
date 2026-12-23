@@ -149,6 +149,13 @@ describe('media-as-document (Phase 6)', () => {
       .toBe('/media//uploads/hero.jpg')
   })
 
+  it('a root publicBase stays same-origin even with a leading-slash r2Key', () => {
+    // '//uploads/hero.jpg' would be a network-path reference (host 'uploads').
+    expect(deriveMediaPublicUrl('/uploads/hero.jpg', { publicBase: '/' })).toBe('/uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('uploads/hero.jpg', { publicBase: '/' })).toBe('/uploads/hero.jpg')
+    expect(deriveMediaPublicUrl('/uploads/hero.jpg', { publicBase: '///' })).toBe('/uploads/hero.jpg')
+  })
+
   it('isR2KeyReferenced recognises references under any URL base (cleanup safety)', () => {
     const key = 'uploads/hero.jpg'
     expect(isR2KeyReferenced([JSON.stringify({ img: '/files/uploads/hero.jpg' })], key)).toBe(true)
@@ -159,6 +166,27 @@ describe('media-as-document (Phase 6)', () => {
     expect(isR2KeyReferenced([JSON.stringify({ img: '/files/uploads/other.jpg' })], key)).toBe(false)
     expect(isR2KeyReferenced([], key)).toBe(false)
     expect(isR2KeyReferenced(['anything'], '')).toBe(false)
+  })
+
+  it('isR2KeyReferenced matches a complete key, not another key\'s prefix', () => {
+    const key = 'uploads/a.jpg'
+    // Distinct, longer objects that merely start with this key.
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg/b.jpg'], key)).toBe(false)
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg2'], key)).toBe(false)
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg.bak'], key)).toBe(false)
+    expect(isR2KeyReferenced([JSON.stringify({ img: 'https://cdn.example.com/uploads/a.jpg/extra' })], key)).toBe(false)
+    // The complete key with a query string, fragment, or markdown/HTML
+    // terminator still counts, under any base.
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg?v=2'], key)).toBe(true)
+    expect(isR2KeyReferenced(['https://cdn.example.com/media/uploads/a.jpg#frag'], key)).toBe(true)
+    expect(isR2KeyReferenced(['![x](/media/uploads/a.jpg)'], key)).toBe(true)
+    expect(isR2KeyReferenced(["<img src='/files/uploads/a.jpg'>"], key)).toBe(true)
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg'], key)).toBe(true)
+    // The longer object itself is of course referenced by its own URL.
+    expect(isR2KeyReferenced(['/files/uploads/a.jpg/b.jpg'], 'uploads/a.jpg/b.jpg')).toBe(true)
+    // The multi-key index applies the same boundary rule.
+    const referenced = findReferencedR2Keys(['/files/uploads/a.jpg/b.jpg'], ['uploads/a.jpg', 'uploads/a.jpg/b.jpg'])
+    expect([...referenced]).toEqual(['uploads/a.jpg/b.jpg'])
   })
 
   it('findReferencedR2Keys indexes all keys in one pass with the same matching rules', () => {
@@ -197,6 +225,99 @@ describe('media-as-document (Phase 6)', () => {
     expect((moved.data as any).folder).toBe('archive')
     expect((moved.data as any).r2Key).toBe('archive/hero.jpg')
     expect(mediaDocToFile(moved).public_url).toBe('/files/archive/hero.jpg')
+  })
+
+  it('a move at a later time preserves the original upload time in both adapters', async () => {
+    const svc = new MediaDocumentService(db)
+    const uploadedAt = 1_700_000_000 // well in the past
+    const doc = await svc.createFromUpload({ ...META, uploadedAt }, 'u1')
+    expect(doc.createdAt).toBe(uploadedAt)
+
+    await svc.updateLocation(doc.rootId, { folder: 'archive', r2Key: 'archive/hero.jpg' }, 'u1')
+    const moved = await svc.getByRootId(doc.rootId)
+    // The replacement revision's created_at is now; the upload time is not.
+    expect(moved.createdAt).toBeGreaterThan(uploadedAt)
+    expect((moved.data as any).uploadedAt).toBe(uploadedAt)
+    expect(mediaDocToRecord(moved).uploaded_at).toBe(uploadedAt)
+    expect(mediaDocToFile(moved).uploadedAt).toBe(new Date(uploadedAt * 1000).toISOString())
+    expect(mediaDocToFile(moved).uploaded_at).toBe(new Date(uploadedAt * 1000).toISOString())
+
+    // A metadata edit (also a replacement revision) preserves it too.
+    await svc.updateMetadata(doc.rootId, { alt: 'New alt' }, 'u1')
+    const edited = await svc.getByRootId(doc.rootId)
+    expect(mediaDocToRecord(edited).uploaded_at).toBe(uploadedAt)
+  })
+
+  it('updateLocation backfills uploadedAt for documents that predate the field', async () => {
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload(META, 'u1')
+    // Simulate a pre-field document whose revision was created long ago.
+    const originalCreatedAt = 1_600_000_000
+    db.raw.prepare("UPDATE documents SET data = json_remove(data, '$.uploadedAt'), created_at = ? WHERE root_id = ?")
+      .run(originalCreatedAt, doc.rootId)
+    expect(mediaDocToRecord(await svc.getByRootId(doc.rootId)).uploaded_at).toBe(originalCreatedAt)
+
+    await svc.updateLocation(doc.rootId, { folder: 'archive', r2Key: 'archive/hero.jpg' }, 'u1')
+    const moved = await svc.getByRootId(doc.rootId)
+    expect((moved.data as any).uploadedAt).toBe(originalCreatedAt)
+    expect(mediaDocToRecord(moved).uploaded_at).toBe(originalCreatedAt)
+  })
+
+  it('updateLocation seeds uploadedAt from the legacy row when the payload lacks it', async () => {
+    const svc = new MediaDocumentService(db)
+    // Backfilled asset: document created at backfill time, legacy row older.
+    const doc = await svc.createFromUpload(META, 'u1')
+    db.raw.prepare("UPDATE documents SET data = json_remove(data, '$.uploadedAt') WHERE root_id = ?").run(doc.rootId)
+    const legacyUploadedAt = 1_500_000_000
+    await svc.updateLocation(
+      doc.rootId,
+      { folder: 'archive', r2Key: 'archive/hero.jpg', uploadedAt: legacyUploadedAt },
+      'u1',
+    )
+    const moved = await svc.getByRootId(doc.rootId)
+    expect((moved.data as any).uploadedAt).toBe(legacyUploadedAt)
+    expect(mediaDocToRecord(moved).uploaded_at).toBe(legacyUploadedAt)
+  })
+
+  it('findCanonicalForLegacy resolves a backfilled document whose rootId differs from the legacy id', async () => {
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload(META, 'u1')
+    expect(doc.rootId).not.toBe('legacy-row-id')
+
+    // By old key (before a move) and by target key (reconciling after one).
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['uploads/hero.jpg']))?.rootId).toBe(doc.rootId)
+    await svc.updateLocation(doc.rootId, { folder: 'archive', r2Key: 'archive/hero.jpg' }, 'u1')
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['uploads/hero.jpg', 'archive/hero.jpg']))?.rootId)
+      .toBe(doc.rootId)
+    // Root-id match still works, and a genuine legacy-only row resolves null.
+    expect((await svc.findCanonicalForLegacy(doc.rootId, ['nope.jpg']))?.rootId).toBe(doc.rootId)
+    expect(await svc.findCanonicalForLegacy('legacy-row-id', ['uploads/other.jpg'])).toBeNull()
+    // Tenant-scoped: another tenant must not resolve this tenant's document.
+    const otherTenant = new MediaDocumentService(db, 'other-tenant')
+    expect(await otherTenant.findCanonicalForLegacy('legacy-row-id', ['archive/hero.jpg'])).toBeNull()
+    expect(await otherTenant.findCanonicalForLegacy(doc.rootId, [])).toBeNull()
+  })
+
+  it('findCanonicalForLegacy falls back to a unique filename for a stale document, and records the association on sync', async () => {
+    const svc = new MediaDocumentService(db)
+    const doc = await svc.createFromUpload(META, 'u1')
+    // Stale from an earlier move: neither the legacy row's current key nor
+    // the target key matches the document's key.
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['archive/hero.jpg'], 'hero.jpg'))?.rootId)
+      .toBe(doc.rootId)
+    // Syncing records the legacy association for exact future resolution.
+    await svc.updateLocation(
+      doc.rootId,
+      { folder: 'archive', r2Key: 'archive/hero.jpg', legacyId: 'legacy-row-id' },
+      'u1',
+    )
+    const synced = await svc.getByRootId(doc.rootId)
+    expect((synced.data as any).legacyMediaId).toBe('legacy-row-id')
+    expect((await svc.findCanonicalForLegacy('legacy-row-id', ['unrelated/key.jpg']))?.rootId).toBe(doc.rootId)
+
+    // An ambiguous filename (two documents carry it) is never guessed.
+    await svc.createFromUpload({ ...META, folder: 'photos', r2Key: 'photos/hero.jpg' }, 'u1')
+    expect(await svc.findCanonicalForLegacy('another-legacy-id', ['elsewhere/hero.jpg'], 'hero.jpg')).toBeNull()
   })
 
   it('thumbnail only for images with an Images account', () => {

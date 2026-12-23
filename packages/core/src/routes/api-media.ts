@@ -506,6 +506,7 @@ apiMediaRoutes.post('/bulk-move', async (c) => {
 
     const results = []
     const errors = []
+    const mediaSvc = new MediaDocumentService(c.env.DB, getRequestTenant(c))
 
     for (const fileId of fileIds) {
       try {
@@ -524,8 +525,73 @@ apiMediaRoutes.post('/bulk-move', async (c) => {
           continue
         }
 
-        // Skip if already in target folder
+        const oldR2Key = fileRecord.r2_key
+        const filename = oldR2Key.split('/').pop() || fileRecord.filename
+        const newR2Key = `${targetFolder}/${filename}`
+        // Seed for the canonical document's immutable upload time, in case its
+        // payload predates that field (backfilled assets).
+        const seedUploadedAt = typeof fileRecord.uploaded_at === 'number' ? fileRecord.uploaded_at : undefined
+
+        // Resolve the canonical media_asset document BEFORE mutating anything.
+        // Its rootId is not reliably the legacy row id (the legacy backfill
+        // generates a fresh rootId), and after a partially completed move it
+        // may point at either the old or the new key — matching on both keeps
+        // the association recoverable so a retry can reconcile it. A null
+        // result is a genuine legacy-only row; a lookup failure is an error,
+        // not something to silently move past.
+        let canonical
+        try {
+          canonical = await mediaSvc.findCanonicalForLegacy(fileId, [oldR2Key, newR2Key], fileRecord.filename || filename)
+        } catch (error) {
+          errors.push({
+            fileId,
+            error: 'Failed to resolve media document',
+            details: error instanceof Error ? error.message : 'Unknown error'
+          })
+          continue
+        }
+        const canonicalData = (canonical?.data ?? {}) as Record<string, any>
+
+        // A document matched only by filename (stale from an earlier move)
+        // must not be claimed when another legacy row shares that filename:
+        // the association would be a guess between two assets.
+        if (
+          canonical &&
+          canonical.rootId !== fileId &&
+          canonicalData.legacyMediaId !== fileId &&
+          canonicalData.r2Key !== oldR2Key &&
+          canonicalData.r2Key !== newR2Key &&
+          fileRecord.filename
+        ) {
+          const namesake = await c.env.DB
+            .prepare('SELECT id FROM media WHERE filename = ? AND id != ? AND deleted_at IS NULL')
+            .bind(fileRecord.filename, fileId)
+            .first() as any
+          if (namesake) {
+            errors.push({ fileId, error: 'Multiple files share this filename; cannot reconcile media document' })
+            continue
+          }
+        }
+
+        // Already in the target folder: still reconcile a canonical document
+        // left stale by an earlier partial move instead of blindly skipping.
         if (fileRecord.folder === targetFolder) {
+          if (canonical && (canonicalData.r2Key !== oldR2Key || canonicalData.folder !== targetFolder)) {
+            try {
+              await mediaSvc.updateLocation(
+                canonical.rootId,
+                { folder: targetFolder, r2Key: oldR2Key, uploadedAt: seedUploadedAt, legacyId: fileId },
+                user.userId,
+              )
+            } catch (error) {
+              errors.push({
+                fileId,
+                error: 'Failed to sync media document',
+                details: error instanceof Error ? error.message : 'Unknown error'
+              })
+              continue
+            }
+          }
           results.push({
             fileId,
             filename: fileRecord.original_name,
@@ -535,39 +601,95 @@ apiMediaRoutes.post('/bulk-move', async (c) => {
           continue
         }
 
-        // Generate new R2 key with new folder
-        const oldR2Key = fileRecord.r2_key
-        const filename = oldR2Key.split('/').pop() || fileRecord.filename
-        const newR2Key = `${targetFolder}/${filename}`
+        // Never overwrite another file's object at the target key. A canonical
+        // document found only via the target key with a different filename is
+        // another asset occupying it, not this file's document awaiting
+        // reconciliation.
+        const occupant = await c.env.DB
+          .prepare('SELECT id FROM media WHERE r2_key = ? AND id != ? AND deleted_at IS NULL')
+          .bind(newR2Key, fileId)
+          .first() as any
+        const foreignCanonical =
+          canonical &&
+          canonical.rootId !== fileId &&
+          canonicalData.r2Key === newR2Key &&
+          canonicalData.r2Key !== oldR2Key &&
+          canonicalData.filename &&
+          fileRecord.filename &&
+          canonicalData.filename !== fileRecord.filename
+        if (occupant || foreignCanonical) {
+          errors.push({ fileId, error: 'A file already exists at the target location' })
+          continue
+        }
 
-        // Copy file to new location in R2
+        // Copy file to new location in R2. On a retry after the old object
+        // was already deleted, the copy at the new key is the surviving one.
         try {
           const object = await c.env.MEDIA_BUCKET.get(oldR2Key)
-          if (!object) {
-            errors.push({ fileId, error: 'File not found in storage' })
-            continue
-          }
-
-          await c.env.MEDIA_BUCKET.put(newR2Key, object.body, {
-            httpMetadata: object.httpMetadata,
-            customMetadata: {
-              ...object.customMetadata,
-              movedBy: user.userId,
-              movedAt: new Date().toISOString()
+          if (object) {
+            await c.env.MEDIA_BUCKET.put(newR2Key, object.body, {
+              httpMetadata: object.httpMetadata,
+              customMetadata: {
+                ...object.customMetadata,
+                movedBy: user.userId,
+                movedAt: new Date().toISOString()
+              }
+            })
+          } else {
+            const existing = c.env.MEDIA_BUCKET.head
+              ? await c.env.MEDIA_BUCKET.head(newR2Key)
+              : await c.env.MEDIA_BUCKET.get(newR2Key)
+            if (!existing) {
+              errors.push({ fileId, error: 'File not found in storage' })
+              continue
             }
-          })
-
-          // Delete old file from R2
-          await c.env.MEDIA_BUCKET.delete(oldR2Key)
+          }
         } catch (error) {
           console.warn(`Failed to move file in R2 for file ${fileId}:`, error)
           errors.push({ fileId, error: 'Failed to move file in storage' })
           continue
         }
 
-        // Update database with new folder and R2 key
-        const newPublicUrl = buildMediaPublicUrl(c.env, newR2Key)
+        // Sync the canonical document BEFORE deleting the old object or
+        // updating the legacy row: admin views derive URLs from its r2Key.
+        // If this fails, the legacy row and old object are untouched, the
+        // failure is reported, and retrying the same move re-resolves the
+        // document (by old key, or by new key if it did get synced) and
+        // completes the remaining steps.
+        if (canonical && (canonicalData.r2Key !== newR2Key || canonicalData.folder !== targetFolder)) {
+          try {
+            await mediaSvc.updateLocation(
+              canonical.rootId,
+              { folder: targetFolder, r2Key: newR2Key, uploadedAt: seedUploadedAt, legacyId: fileId },
+              user.userId,
+            )
+          } catch (error) {
+            errors.push({
+              fileId,
+              error: 'Failed to sync media document',
+              details: error instanceof Error ? error.message : 'Unknown error'
+            })
+            continue
+          }
+        }
 
+        // Delete the old object. A failure here is reported and leaves the
+        // legacy row on the old key, so a retry re-copies, re-syncs (already
+        // at the new key, so a no-op), and retries the delete.
+        if (oldR2Key !== newR2Key) {
+          try {
+            await c.env.MEDIA_BUCKET.delete(oldR2Key)
+          } catch (error) {
+            console.warn(`Failed to delete old R2 object for file ${fileId}:`, error)
+            errors.push({ fileId, error: 'Failed to delete old file in storage' })
+            continue
+          }
+        }
+
+        // Update the legacy row last. If this fails, a retry finds the
+        // canonical document by the new key, sees the surviving copy there,
+        // and only has this update left to redo.
+        const newPublicUrl = buildMediaPublicUrl(c.env, newR2Key)
         const updateStmt = c.env.DB.prepare(`
           UPDATE media
           SET folder = ?, r2_key = ?, public_url = ?, updated_at = ?
@@ -580,14 +702,6 @@ apiMediaRoutes.post('/bulk-move', async (c) => {
           Math.floor(Date.now() / 1000),
           fileId
         ).run()
-
-        // Keep the canonical media_asset document in sync: admin views derive
-        // URLs from its r2Key, so updating only the legacy row would leave
-        // them pointing at the deleted old object.
-        try {
-          await new MediaDocumentService(c.env.DB, getRequestTenant(c))
-            .updateLocation(fileId, { folder: targetFolder, r2Key: newR2Key }, user.userId)
-        } catch { /* media_asset document may not exist for legacy-only rows */ }
 
         results.push({
           fileId,

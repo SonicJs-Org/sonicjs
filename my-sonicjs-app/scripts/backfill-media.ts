@@ -53,6 +53,9 @@ async function backfill() {
           alt: row.alt ?? '',
           caption: row.caption ?? '',
           tags: row.tags ? (typeof row.tags === 'string' ? JSON.parse(row.tags) : row.tags) : [],
+          // Preserve the original upload time (legacy uploaded_at is epoch
+          // seconds) instead of stamping the asset with the backfill time.
+          uploadedAt: typeof row.uploaded_at === 'number' ? row.uploaded_at : undefined,
         },
         row.uploaded_by ?? undefined,
       )

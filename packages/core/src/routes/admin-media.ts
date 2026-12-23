@@ -6,7 +6,7 @@ import { requireAuth, requireRole } from '../middleware'
 import { renderMediaLibraryPage, MediaLibraryPageData, FolderStats, TypeStats } from '../templates/pages/admin-media-library.template'
 import { renderMediaFileDetails, MediaFileDetailsData } from '../templates/components/media-file-details.template'
 import { MediaFile, renderMediaGrid } from '../templates/components/media-grid.template'
-import { MediaDocumentService, mediaDocToFile, deriveMediaPublicUrl, findReferencedR2Keys } from '../services/media-documents'
+import { MediaDocumentService, mediaDocToFile, mediaUploadedAt, deriveMediaPublicUrl, findReferencedR2Keys } from '../services/media-documents'
 import { getRequestTenant } from '../services/document-request-context'
 import { PluginService } from '../services/plugin-service'
 import type { Bindings, Variables } from '../app'
@@ -229,7 +229,9 @@ adminMediaRoutes.get('/:id/details', async (c) => {
     const base = mediaDocToFile(doc, { publicBase: c.env.MEDIA_PUBLIC_BASE })
     const file: MediaFile & { width?: number; height?: number; folder: string; uploadedAt: string } = {
       ...base,
-      uploadedAt: new Date((doc.createdAt ?? 0) * 1000).toLocaleString(),
+      // Immutable payload upload time, not the revision's created_at (which
+      // resets when a move/metadata edit replaces the published row).
+      uploadedAt: new Date(mediaUploadedAt(doc) * 1000).toLocaleString(),
       width: d.width ?? undefined,
       height: d.height ?? undefined,
       folder: d.folder ?? 'uploads',
@@ -558,19 +560,43 @@ adminMediaRoutes.delete('/cleanup', requireRole('admin'), async (c) => {
     // Delete unused files from R2 and database
     let deletedCount = 0
     const errors = []
+    const mediaSvc = new MediaDocumentService(db, getRequestTenant(c))
 
     for (const file of unusedFiles) {
       try {
-        // Delete from R2
+        // Resolve the canonical media_asset document first: its rootId is not
+        // reliably the legacy row id (the legacy backfill generates a fresh
+        // rootId), so soft-deleting by file.id would leave a backfilled
+        // asset's document pointing at the deleted object. Null is a genuine
+        // legacy-only row; a lookup failure aborts this file untouched.
+        const canonical = await mediaSvc.findCanonicalForLegacy(file.id, [file.r2_key], file.filename)
+        // A filename-only match must not be claimed when another legacy row
+        // shares the filename; the association would be a guess.
+        const canonicalData = (canonical?.data ?? {}) as Record<string, any>
+        if (
+          canonical &&
+          canonical.rootId !== file.id &&
+          canonicalData.legacyMediaId !== file.id &&
+          canonicalData.r2Key !== file.r2_key &&
+          file.filename
+        ) {
+          const namesake = await db
+            .prepare('SELECT id FROM media WHERE filename = ? AND id != ? AND deleted_at IS NULL')
+            .bind(file.filename, file.id)
+            .first()
+          if (namesake) throw new Error('Multiple files share this filename; cannot reconcile media document')
+        }
+
+        // Delete from R2 (idempotent, so a retry after a later step fails is safe)
         await c.env.MEDIA_BUCKET.delete(file.r2_key)
 
-        // Soft delete in database (legacy row + canonical media_asset document,
-        // whose derived URLs would otherwise keep pointing at the deleted object)
+        // Soft-delete the canonical document before the legacy row: if this
+        // fails, the legacy row still lists the file and cleanup can be
+        // retried; the reverse order would strand the document.
+        if (canonical) await mediaSvc.softDeleteRoot(canonical.rootId)
+
         const deleteStmt = db.prepare('UPDATE media SET deleted_at = ? WHERE id = ?')
         await deleteStmt.bind(Math.floor(Date.now() / 1000), file.id).run()
-        try {
-          await new MediaDocumentService(db, getRequestTenant(c)).softDeleteRoot(file.id)
-        } catch { /* media_asset document may not exist for legacy-only rows */ }
 
         deletedCount++
       } catch (error) {

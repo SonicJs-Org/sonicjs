@@ -49,4 +49,10 @@ describe('buildMediaPublicUrl', () => {
     expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: 'https://cdn.example.com/media' }), '/uploads/a.png'))
       .toBe('https://cdn.example.com/media//uploads/a.png')
   })
+
+  it('a root MEDIA_PUBLIC_BASE with a leading-slash r2Key stays same-origin', () => {
+    // '//uploads/a.png' would be read by browsers as host 'uploads'.
+    expect(buildMediaPublicUrl(env({ MEDIA_PUBLIC_BASE: '/' }), '/uploads/a.png'))
+      .toBe('/uploads/a.png')
+  })
 })

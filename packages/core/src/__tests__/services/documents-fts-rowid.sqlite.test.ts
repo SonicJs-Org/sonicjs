@@ -14,6 +14,9 @@ import { MigrationService } from '../../services/migrations'
 import {
   FTS_DELETE_BY_DOCUMENT_SQL,
   FTS_INSERT_BY_DOCUMENT_SQL,
+  FTS_ENSURE_KEY_SQL,
+  FTS_REPAIR_KEY_SQL,
+  buildFtsUpsertStatements,
   buildFtsBulkDeleteSql,
 } from '../../services/fts-index'
 
@@ -92,25 +95,36 @@ function legacySchemaRaw() {
   return raw
 }
 
-function insertFts(raw, row) {
+function insertFts(raw, row, explicitRowid) {
+  const values = [
+    row.title,
+    row.slug,
+    row.body,
+    row.document_id,
+    row.type_id ?? 'article',
+    row.status ?? 'published',
+    row.created_at ?? 100,
+    row.updated_at ?? 200,
+    row.tenant_id ?? 'default',
+    row.is_published ?? 1,
+  ]
+  if (explicitRowid != null) {
+    raw
+      .prepare(
+        `INSERT INTO documents_fts
+         (rowid, title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(explicitRowid, ...values)
+    return explicitRowid
+  }
   const info = raw
     .prepare(
       `INSERT INTO documents_fts
        (title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
        VALUES (?,?,?,?,?,?,?,?,?,?)`,
     )
-    .run(
-      row.title,
-      row.slug,
-      row.body,
-      row.document_id,
-      row.type_id ?? 'article',
-      row.status ?? 'published',
-      row.created_at ?? 100,
-      row.updated_at ?? 200,
-      row.tenant_id ?? 'default',
-      row.is_published ?? 1,
-    )
+    .run(...values)
   return Number(info.lastInsertRowid)
 }
 
@@ -159,6 +173,7 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
         const older = insertFts(raw, { title: 'Old', slug: 'dup', body: 'obsolete walrus', document_id: 'dup-doc' })
         const newest = insertFts(raw, { title: 'New', slug: 'dup', body: 'current penguin', document_id: 'dup-doc' })
         insertFts(raw, { title: 'No id', slug: 'none', body: 'orphan', document_id: null })
+        insertFts(raw, { title: 'Empty id', slug: 'empty', body: 'another orphan', document_id: '' })
 
         raw.exec(readFileSync(join(MIGRATIONS_DIR, '0010_documents_fts_keys.sql'), 'utf8'))
 
@@ -298,6 +313,144 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
     })
   })
 
+  describe('rolling-deploy compatibility', () => {
+    let db
+
+    beforeEach(() => {
+      db = createTestD1()
+      db.raw
+        .prepare(
+          `INSERT INTO document_types (id,name,display_name,schema,queryable_fields,settings,source,schema_version,is_system,is_active,created_at,updated_at)
+           VALUES ('article','article','Article','{}','[]','{}','system',1,1,1,1,1)`,
+        )
+        .run()
+    })
+    afterEach(() => db.close())
+
+    it('old-worker unmapped insert does not collide with new key allocation and reconciles cleanly', async () => {
+      const oldRowid = insertFts(db.raw, {
+        title: 'Old Worker',
+        slug: 'old-worker',
+        body: 'stale walrus',
+        document_id: 'old-worker-doc',
+      })
+
+      await db.batch(
+        buildFtsUpsertStatements(db, {
+          documentId: 'old-worker-doc',
+          title: 'New Worker',
+          slug: 'new-worker',
+          body: 'fresh penguin',
+          typeId: 'article',
+          status: 'draft',
+          createdAt: 10,
+          updatedAt: 20,
+          tenantId: 'default',
+          isPublished: false,
+        }),
+      )
+
+      const key = ftsKey(db, 'old-worker-doc')
+      expect(key.fts_rowid).toBeGreaterThan(oldRowid)
+      expect(search(db, 'penguin')).toEqual(['old-worker-doc'])
+      // Until reconciliation, the old worker's unmapped row is still a duplicate.
+      expect(search(db, 'walrus')).toEqual(['old-worker-doc'])
+
+      await new MigrationService(db).reconcileFtsKeys()
+
+      expect(search(db, 'walrus')).toEqual([])
+      expect(search(db, 'penguin')).toEqual(['old-worker-doc'])
+      expect(ftsKey(db, 'old-worker-doc').fts_rowid).toBe(key.fts_rowid)
+      assertFtsKeyInvariant(db)
+    })
+
+    it('new update repairs a key left stale by an old worker and preserves other documents', async () => {
+      const s = svc(db, false)
+      const a = await s.create({ typeId: 'article', tenantId: 'default', title: 'A', data: { body: 'alpha document' } }, 'u1')
+      const b = await s.create({ typeId: 'article', tenantId: 'default', title: 'B', data: { body: 'bravo document' } }, 'u1')
+      const bKey = ftsKey(db, b.id).fts_rowid
+
+      // Simulate an old 3.0.1 worker rewriting non-max row A without touching the key table.
+      db.raw.prepare('DELETE FROM documents_fts WHERE document_id = ?').run(a.id)
+      const oldWorkerRowid = insertFts(db.raw, {
+        title: 'A old worker',
+        slug: 'a',
+        body: 'old worker charlie',
+        document_id: a.id,
+      })
+      expect(oldWorkerRowid).toBeGreaterThan(bKey)
+
+      await s.saveDraft(a.rootId, { data: { body: 'new worker delta' } }, 'u1')
+
+      expect(ftsKey(db, b.id).fts_rowid).toBe(bKey)
+      expect(ftsKey(db, a.id).fts_rowid).toBeGreaterThan(oldWorkerRowid)
+      expect(search(db, 'bravo')).toEqual([b.id])
+
+      await new MigrationService(db).reconcileFtsKeys()
+
+      expect(search(db, 'charlie')).toEqual([])
+      expect(search(db, 'delta')).toEqual([a.id])
+      expect(search(db, 'bravo')).toEqual([b.id])
+      assertFtsKeyInvariant(db)
+    })
+
+    it('a stale key pointing at another document never deletes that document on upsert or delete', async () => {
+      const s = svc(db, false)
+      const a = await s.create({ typeId: 'article', tenantId: 'default', title: 'A', data: { body: 'original a' } }, 'u1')
+      const mappedRowid = ftsKey(db, a.id).fts_rowid
+
+      // Replace the FTS row at A's mapped rowid with another document's row.
+      db.raw.prepare('DELETE FROM documents_fts WHERE rowid = ?').run(mappedRowid)
+      insertFts(
+        db.raw,
+        { title: 'Other', slug: 'other', body: 'stranger content', document_id: 'other-doc' },
+        mappedRowid,
+      )
+
+      await s.saveDraft(a.rootId, { data: { body: 'revised a' } }, 'u1')
+
+      expect(search(db, 'stranger')).toEqual(['other-doc'])
+      expect(search(db, 'revised')).toEqual([a.id])
+      expect(ftsKey(db, a.id).fts_rowid).not.toBe(mappedRowid)
+
+      await new MigrationService(db).reconcileFtsKeys()
+      expect(search(db, 'stranger')).toEqual(['other-doc'])
+      expect(search(db, 'revised')).toEqual([a.id])
+      assertFtsKeyInvariant(db)
+
+      // Delete guard: point A's key at another live row again, then delete A.
+      const aRowid = ftsKey(db, a.id).fts_rowid
+      db.raw.prepare('DELETE FROM documents_fts WHERE rowid = ?').run(aRowid)
+      insertFts(
+        db.raw,
+        { title: 'Other two', slug: 'other-two', body: 'protected content', document_id: 'protected-doc' },
+        aRowid,
+      )
+      await s.softDelete(a.id)
+
+      expect(search(db, 'protected')).toEqual(['protected-doc'])
+      expect(ftsKey(db, a.id)).toBeUndefined()
+      await new MigrationService(db).reconcileFtsKeys()
+      expect(search(db, 'protected')).toEqual(['protected-doc'])
+      assertFtsKeyInvariant(db)
+    })
+
+    it('old-worker delete leaving an orphan key is repaired by reconciliation', async () => {
+      const s = svc(db, false)
+      const a = await s.create({ typeId: 'article', tenantId: 'default', title: 'A', data: { body: 'orphan key target' } }, 'u1')
+      expect(ftsKey(db, a.id)).toBeTruthy()
+
+      db.raw.prepare('DELETE FROM documents_fts WHERE document_id = ?').run(a.id)
+      expect(search(db, 'orphan')).toEqual([])
+      expect(ftsKey(db, a.id)).toBeUndefined() // joined lookup finds no live FTS row
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(a.id).n).toBe(1)
+
+      await new MigrationService(db).reconcileFtsKeys()
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(a.id).n).toBe(0)
+      assertFtsKeyInvariant(db)
+    })
+  })
+
   describe('query plans (no document_id scan of documents_fts)', () => {
     let db
 
@@ -306,16 +459,31 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
     })
     afterEach(() => db.close())
 
-    const isFullFtsScan = (detail) => detail === 'SCAN documents_fts VIRTUAL TABLE INDEX 0:'
-    const isMappedFtsLookup = (detail) => detail.includes('documents_fts VIRTUAL TABLE INDEX 0:=')
+    const isFullFtsScan = (detail) => /VIRTUAL TABLE INDEX 0:\s*$/.test(detail)
+    const isMappedFtsLookup = (detail) => detail.includes('VIRTUAL TABLE INDEX 0:=')
     const isKeyLookup = (details) =>
-      details.some((d) => d.includes('SEARCH ') && d.includes('documents_fts_keys') && d.includes('document_id=?'))
+      details.some((d) =>
+        d.includes('SEARCH ') &&
+        (d.includes('documents_fts_keys') || /\bSEARCH k\b/.test(d)) &&
+        d.includes('document_id=?'),
+      )
 
     it('single-document delete resolves the key index, then looks up the FTS rowid', () => {
-      const details = explain(db, FTS_DELETE_BY_DOCUMENT_SQL, ['doc-a'])
+      const details = explain(db, FTS_DELETE_BY_DOCUMENT_SQL, ['doc-a', 'doc-a'])
       expect(details.some(isFullFtsScan)).toBe(false)
       expect(isKeyLookup(details)).toBe(true)
       expect(details.some(isMappedFtsLookup)).toBe(true)
+    })
+
+    it('key allocation and stale-key repair avoid a full FTS scan', () => {
+      const ensureDetails = explain(db, FTS_ENSURE_KEY_SQL, ['doc-a'])
+      expect(ensureDetails.some(isFullFtsScan)).toBe(false)
+      expect(ensureDetails.some((d) => d.includes('VIRTUAL TABLE INDEX 192:'))).toBe(true)
+
+      const repairDetails = explain(db, FTS_REPAIR_KEY_SQL, ['doc-a'])
+      expect(repairDetails.some(isFullFtsScan)).toBe(false)
+      expect(isKeyLookup(repairDetails)).toBe(true)
+      expect(repairDetails.some(isMappedFtsLookup)).toBe(true)
     })
 
     it('insert selects the rowid through the key index without scanning documents_fts', () => {
@@ -328,7 +496,7 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
 
     it('bulk delete uses key lookups and FTS rowid point lookups', () => {
       const sql = buildFtsBulkDeleteSql('SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?')
-      const details = explain(db, sql.fts, ['root-a', 'default'])
+      const details = explain(db, sql.fts, ['root-a', 'default', 'root-a', 'default'])
       expect(details.some(isFullFtsScan)).toBe(false)
       expect(isKeyLookup(details)).toBe(true)
       expect(details.some(isMappedFtsLookup)).toBe(true)

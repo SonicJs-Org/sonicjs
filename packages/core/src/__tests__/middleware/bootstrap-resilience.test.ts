@@ -111,6 +111,53 @@ describe('the KV fast path', () => {
     expect(adminRoles(db)).toBe(1)
   })
 
+  it('repairs a missing FTS key map before honoring a cached bootstrap marker', async () => {
+    const kv = makeKv()
+    await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    expect(kv.store.get(MARKER)).toBe('1')
+
+    db.raw.prepare(
+      `INSERT INTO documents_fts
+         (title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
+       VALUES ('Preserved', 'preserved', 'rollout content', 'doc-preserved', 'article', 'published', 1, 1, 'default', 1)`,
+    ).run()
+    db.raw.prepare('DROP TABLE documents_fts_keys').run()
+
+    resetBootstrap() // a new isolate carrying the valid-looking cached marker
+    const schema = vi.spyOn(MigrationService.prototype, 'ensureSchemaCompatibility')
+    const res = await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    expect(res.status).toBe(200)
+    expect(schema).toHaveBeenCalledTimes(1)
+    const backfilled = db.raw
+      .prepare("SELECT fts_rowid, document_id FROM documents_fts_keys WHERE document_id = 'doc-preserved'")
+      .get()
+    const ftsRow = db.raw
+      .prepare("SELECT rowid FROM documents_fts WHERE document_id = 'doc-preserved'")
+      .get()
+    expect(backfilled).toEqual({ fts_rowid: ftsRow.rowid, document_id: 'doc-preserved' })
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM documents_fts WHERE document_id = 'doc-preserved'").get().n).toBe(1)
+  })
+
+  it('runs deferred FTS reconciliation once when the post-deploy window is due', async () => {
+    const kv = makeKv()
+    await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    const reconcileKey = `_sonicjs_fts_reconcile_v${SONICJS_VERSION}`
+    await vi.waitFor(() => expect(kv.store.has(reconcileKey)).toBe(true))
+    kv.store.set(reconcileKey, `due:${Date.now() - 1}`)
+
+    resetBootstrap()
+    const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
+    const res = await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    expect(res.status).toBe(200)
+    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+    expect(kv.store.get(reconcileKey)).toBe('done')
+
+    resetBootstrap()
+    await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reconcile).toHaveBeenCalledTimes(1)
+  })
+
   it('still takes the fast path over a seeded database', async () => {
     const kv = makeKv()
     await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })

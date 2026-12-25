@@ -116,6 +116,78 @@ const BOOTSTRAP_SYNC_KV_KEY = (host?: string) => `${BOOTSTRAP_KV_KEY(host)}:sync
 const BOOTSTRAP_SYNC_THROTTLE_SECONDS = 60
 
 /**
+ * One-time post-deploy reconciliation for the FTS rowid mapping. Old workers from the previous
+ * deployment can still write documents_fts without maintaining documents_fts_keys during a
+ * rolling swap; the write path guards against deleting another document's row, and this pass
+ * repairs any unmapped duplicate rows after the deploy grace window. Version- and host-keyed so
+ * each deployment repairs once, not once per isolate/request.
+ */
+const FTS_RECONCILE_KV_KEY = (host?: string) =>
+  `_sonicjs_fts_reconcile_v${SONICJS_VERSION}${host ? `:${host}` : ''}`
+const FTS_RECONCILE_GRACE_MS = 5 * 60_000
+const FTS_RECONCILE_RETRY_MS = 60_000
+const FTS_RECONCILE_CLAIM_MS = 3 * 60_000
+const FTS_RECONCILE_TTL_SECONDS = 3600
+
+function ftsReconcileDeadline(state: string | null, prefix: 'due' | 'running'): number | null {
+  if (!state?.startsWith(`${prefix}:`)) return null
+  const value = Number(state.slice(prefix.length + 1))
+  return Number.isFinite(value) ? value : null
+}
+
+/** Schedule the deploy reconciliation when this version/host has not completed one yet. */
+async function ensureFtsReconcileScheduled(cacheKv: KVNamespace, host: string): Promise<void> {
+  const key = FTS_RECONCILE_KV_KEY(host)
+  const state = await cacheKv.get(key)
+  if (state === 'done' || ftsReconcileDeadline(state, 'due') !== null || ftsReconcileDeadline(state, 'running') !== null) {
+    return
+  }
+  await cacheKv.put(key, `due:${Date.now() + FTS_RECONCILE_GRACE_MS}`, {
+    expirationTtl: FTS_RECONCILE_TTL_SECONDS,
+  })
+}
+
+/** Run the deferred reconciliation once its grace window has elapsed (background only). */
+async function runFtsReconcileIfDue(
+  cacheKv: KVNamespace,
+  host: string,
+  db: D1Database,
+  state: string | null,
+): Promise<void> {
+  if (state === 'done') return
+  const key = FTS_RECONCILE_KV_KEY(host)
+  const now = Date.now()
+
+  const runningUntil = ftsReconcileDeadline(state, 'running')
+  if (runningUntil !== null && now < runningUntil) return
+
+  const due = ftsReconcileDeadline(state, 'due')
+  if (due === null && runningUntil === null) {
+    await cacheKv.put(key, `due:${now + FTS_RECONCILE_GRACE_MS}`, {
+      expirationTtl: FTS_RECONCILE_TTL_SECONDS,
+    })
+    return
+  }
+  if (due !== null && now < due) return
+
+  // Best-effort claim so isolates that saw the same due marker usually do not scan together.
+  await cacheKv.put(key, `running:${now + FTS_RECONCILE_CLAIM_MS}`, {
+    expirationTtl: Math.ceil(FTS_RECONCILE_CLAIM_MS / 1000) + 60,
+  })
+  try {
+    await new MigrationService(db).reconcileFtsKeys()
+    await cacheKv.put(key, 'done')
+  } catch (e) {
+    console.error('[Bootstrap] FTS key reconciliation failed:', e)
+    await cacheKv
+      .put(key, `due:${Date.now() + FTS_RECONCILE_RETRY_MS}`, {
+        expirationTtl: FTS_RECONCILE_TTL_SECONDS,
+      })
+      .catch(() => {})
+  }
+}
+
+/**
  * Hand a promise to the runtime so it outlives the response.
  *
  * `c.executionCtx` throws outside a real Workers fetch handler — the Vitest harness and
@@ -345,9 +417,10 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
         // Both reads in one round trip's worth of wall clock: the throttle marker is only
         // consulted when the flag says "already bootstrapped", but fetching it eagerly keeps the
         // fast path at a single KV latency instead of two serial ones.
-        const [kvDone, syncedRecently] = await Promise.all([
+        const [kvDone, syncedRecently, ftsReconcileState] = await Promise.all([
           cacheKv.get(BOOTSTRAP_KV_KEY(host)),
           cacheKv.get(BOOTSTRAP_SYNC_KV_KEY(host)),
+          cacheKv.get(FTS_RECONCILE_KV_KEY(host)),
         ])
         if (kvDone === '1') {
           // The KV marker is keyed by version+host, not by database, so it can be lying:
@@ -432,6 +505,14 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
                     )
                   }
                 })()
+              )
+            }
+            if (ftsReconcileState !== 'done') {
+              runInBackground(
+                c,
+                runFtsReconcileIfDue(cacheKv, host, c.env.DB as D1Database, ftsReconcileState).catch((e) =>
+                  console.error('[Bootstrap] KV fast-path: FTS reconciliation scheduling error:', e)
+                )
               )
             }
             bootstrapComplete = true
@@ -559,6 +640,12 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
           const cacheKv = (c.env as any).CACHE_KV as KVNamespace | undefined
           if (cacheKv) {
             await cacheKv.put(BOOTSTRAP_KV_KEY(host), '1', { expirationTtl: 86400 })
+            runInBackground(
+              c,
+              ensureFtsReconcileScheduled(cacheKv, host).catch((e) =>
+                console.error('[Bootstrap] Error scheduling FTS key reconciliation:', e)
+              )
+            )
           }
         } catch { /* KV write failure is non-fatal */ }
       } else {
@@ -664,10 +751,12 @@ async function isSystemSeedPresent(db: D1Database, requirePlugins: boolean): Pro
            (SELECT COUNT(*) FROM documents WHERE type_id = 'rbac_role' AND slug = 'role-admin'
               AND tenant_id = 'default' AND is_current_draft = 1 AND deleted_at IS NULL) AS roles,
            (SELECT COUNT(*) FROM documents WHERE type_id = 'plugin' AND slug = 'core-auth'
-              AND tenant_id = 'default' AND is_current_draft = 1 AND deleted_at IS NULL) AS auth`,
+              AND tenant_id = 'default' AND is_current_draft = 1 AND deleted_at IS NULL) AS auth,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts') AS fts,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_keys') AS fts_keys`,
       )
-      .first<{ roles: number; auth: number }>();
-    if (!row || !row.roles) return false;
+      .first<{ roles: number; auth: number; fts: number; fts_keys: number }>();
+    if (!row || !row.roles || !row.fts || !row.fts_keys) return false;
     return !requirePlugins || row.auth > 0;
   } catch {
     return false;

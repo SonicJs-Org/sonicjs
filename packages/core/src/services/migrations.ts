@@ -1,6 +1,7 @@
 import { D1Database } from '@cloudflare/workers-types'
 import { bundledMigrations } from '../db/migrations-bundle'
 import { ensureScalarSchema } from './document-scalar-schema'
+import { rebuildFtsKeyMap } from './fts-index'
 import type { QueryableField } from '../schemas/document'
 
 export interface Migration {
@@ -123,7 +124,7 @@ export class MigrationService {
    * "no such table: documents_fts_keys". These idempotent self-heals close that upgrade gap.
    * On a DB with both tables present this only runs the two table-existence probes.
    */
-  private async ensureFtsSchema(): Promise<void> {
+  private async ensureFtsTable(): Promise<void> {
     if (!(await this.checkTablesExist(['documents_fts']))) {
       // 10-column layout — MUST match 0009 exactly (positional bm25 weights; see the migration header).
       await this.db
@@ -137,36 +138,28 @@ export class MigrationService {
         )
         .run()
     }
+  }
+
+  private async ensureFtsSchema(): Promise<void> {
+    await this.ensureFtsTable()
     if (await this.checkTablesExist(['documents_fts_keys'])) return
 
     // Same shape and backfill as migration 0010. Adopt existing FTS rowids so current content,
     // ranking, and row order are preserved; keep the newest duplicate per document_id and drop
     // unaddressable rows. Batch atomically on D1 so a transient failure cannot leave an empty map
     // behind; the minimal test adapters without batch() still repair sequentially.
-    const statements = [
-      this.db.prepare(
-        `CREATE TABLE IF NOT EXISTS documents_fts_keys (
-           fts_rowid INTEGER PRIMARY KEY,
-           document_id TEXT NOT NULL UNIQUE
-         )`,
-      ),
-      this.db.prepare(
-        `INSERT OR IGNORE INTO documents_fts_keys (fts_rowid, document_id)
-         SELECT MAX(rowid), document_id
-         FROM documents_fts
-         WHERE document_id IS NOT NULL AND document_id <> ''
-         GROUP BY document_id`,
-      ),
-      this.db.prepare(
-        `DELETE FROM documents_fts
-         WHERE rowid NOT IN (SELECT fts_rowid FROM documents_fts_keys)`,
-      ),
-    ]
-    if (typeof this.db.batch === 'function') {
-      await this.db.batch(statements)
-    } else {
-      for (const statement of statements) await statement.run()
-    }
+    await rebuildFtsKeyMap(this.db, { createTable: true })
+  }
+
+  /**
+   * Rebuild the document_id -> FTS rowid map from the actual FTS rows. Run after a deploy window
+   * where old workers may have written documents_fts without maintaining documents_fts_keys.
+   * Keeps the newest row per document_id and preserves surviving content/rowids/ranking.
+   */
+  async reconcileFtsKeys(): Promise<void> {
+    if (!(await this.checkTablesExist(['documents']))) return
+    await this.ensureFtsTable()
+    await rebuildFtsKeyMap(this.db, { createTable: true })
   }
 
   /**

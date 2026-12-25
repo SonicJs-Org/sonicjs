@@ -9,7 +9,9 @@ import { loginAsAdmin } from './utils/test-helpers'
  * POST /api/search. This spec drives the full HTTP path: create → publish → search, and the
  * deindex paths (draft excluded, unpublish, delete).
  *
- * Prereq: the local D1 must have migrations 0009/0010 applied — `cd my-sonicjs-app && npm run setup:db`.
+ * Prereq: migrations 0009/0010 applied to a disposable local D1 (`E2E_PERSIST_DIR`) — see
+ * tests/e2e/README.md:
+ *   (cd my-sonicjs-app && npx wrangler d1 migrations apply DB --local --persist-to "$E2E_PERSIST_DIR")
  */
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }

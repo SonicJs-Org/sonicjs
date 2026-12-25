@@ -16,6 +16,7 @@ vi.mock('../../middleware/auth', () => ({
 import adminContentRoutes from '../../routes/admin-content'
 import { getCollectionRegistry, resetCollectionRegistry } from '../../services/collection-registry'
 import { registerCollections } from '../../services/collection-loader'
+import { DocumentsService } from '../../services/documents'
 
 const BLOG_SCHEMA = JSON.stringify({
   type: 'object',
@@ -344,12 +345,28 @@ describe('admin-content Option B (document-backed blog_post) — integration', (
     await createPost('del-a')
     await createPost('del-b')
     const ids = ['del-a', 'del-b'].map(rootOf)
+    // Give del-a a second, unpublished draft version with its own document id while the
+    // published root stays indexed: both versions must be deindexed by the bulk action.
+    const draft = await new DocumentsService(db, {
+      tenantId: 'default',
+      versioning: true,
+      queryableFields: [{ name: 'content', kind: 'fulltext' }],
+    }).saveDraft(ids[0], { title: 'Post del-a draft', slug: 'del-a', data: { content: 'draft version' } }, 'u1')
+    expect(draft.id).not.toBe(ids[0])
+    const rootADocIds = db.raw
+      .prepare('SELECT id FROM documents WHERE root_id = ?')
+      .all(ids[0])
+      .map((r: any) => r.id)
+    expect(rootADocIds).toContain(ids[0])
+    expect(rootADocIds).toContain(draft.id)
+    expect(new Set(rootADocIds).size).toBeGreaterThanOrEqual(2)
+
     const docIds = ids.flatMap((rootId) =>
       db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').all(rootId).map((r: any) => r.id),
     )
     for (const docId of docIds) {
-      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(1)
-      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(1)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n, `fts missing for ${docId}`).toBe(1)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n, `key missing for ${docId}`).toBe(1)
     }
 
     expect((await bulk('delete', ids)).status).toBe(200)
@@ -357,8 +374,8 @@ describe('admin-content Option B (document-backed blog_post) — integration', (
       expect(db.raw.prepare("SELECT COUNT(*) n FROM documents WHERE root_id=? AND deleted_at IS NOT NULL").get(id).n).toBeGreaterThan(0)
     }
     for (const docId of docIds) {
-      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(0)
-      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n, `fts stale for ${docId}`).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n, `key stale for ${docId}`).toBe(0)
     }
   })
 

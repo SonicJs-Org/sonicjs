@@ -73,6 +73,20 @@ WHERE rowid NOT IN (
   GROUP BY document_id
 )`
 
+/**
+ * Deferred reconciliation cleanup. Rows left by an old worker are unmapped, so a later soft
+ * delete/hide/erase cannot find them by mapped rowid. Joining `documents` lets reconciliation drop
+ * those rows once the deploy window has drained, while keeping rows for live visible documents.
+ */
+export const FTS_PRUNE_INACTIVE_DOCUMENTS_SQL = `DELETE FROM documents_fts
+WHERE NOT EXISTS (
+  SELECT 1 FROM documents d
+  WHERE d.id = documents_fts.document_id
+    AND d.deleted_at IS NULL
+    AND d.visible = 1
+    AND (d.is_current_draft = 1 OR d.is_published = 1)
+)`
+
 export const FTS_BACKFILL_KEYS_SQL = `INSERT INTO documents_fts_keys (fts_rowid, document_id)
 SELECT MAX(rowid), document_id
 FROM documents_fts
@@ -155,15 +169,21 @@ export function buildFtsBulkDeleteStatements(
   ]
 }
 
-/** Reconciliation statements: rebuild the key map from the live FTS rows, keeping newest only. */
+export interface FtsKeyRebuildOptions {
+  createTable?: boolean
+  pruneInactiveDocuments?: boolean
+}
+
+/** Reconciliation statements: rebuild the key map from live FTS rows, keeping newest only. */
 export function buildFtsKeyRebuildStatements(
   db: D1Database,
-  options: { createTable?: boolean } = {},
+  options: FtsKeyRebuildOptions = {},
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = []
   if (options.createTable) statements.push(db.prepare(FTS_CREATE_KEYS_TABLE_SQL))
+  statements.push(db.prepare(FTS_CLEAR_KEYS_SQL))
+  if (options.pruneInactiveDocuments) statements.push(db.prepare(FTS_PRUNE_INACTIVE_DOCUMENTS_SQL))
   statements.push(
-    db.prepare(FTS_CLEAR_KEYS_SQL),
     db.prepare(FTS_DELETE_UNMAPPED_SQL),
     db.prepare(FTS_BACKFILL_KEYS_SQL),
   )
@@ -171,13 +191,14 @@ export function buildFtsKeyRebuildStatements(
 }
 
 /**
- * Atomically rebuild documents_fts_keys from documents_fts, removing duplicate/unaddressable
- * rows. Preserves surviving content, rowids, and ranking. Minimal adapters without batch()
- * fall back to sequential execution.
+ * Atomically rebuild documents_fts_keys from documents_fts, removing duplicate rows and
+ * unaddressable ids (and, when requested against a full documents schema, rows whose document is
+ * deleted/hidden/historical). Preserves surviving content, rowids, and ranking. Minimal adapters
+ * without batch() fall back to sequential execution.
  */
 export async function rebuildFtsKeyMap(
   db: D1Database,
-  options: { createTable?: boolean } = {},
+  options: FtsKeyRebuildOptions = {},
 ): Promise<void> {
   const statements = buildFtsKeyRebuildStatements(db, options)
   if (typeof db.batch === 'function') {

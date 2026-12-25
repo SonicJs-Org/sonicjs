@@ -371,7 +371,11 @@ describe('admin-content Option B (document-backed blog_post) — integration', (
 
     expect((await bulk('delete', ids)).status).toBe(200)
     for (const id of ids) {
-      expect(db.raw.prepare("SELECT COUNT(*) n FROM documents WHERE root_id=? AND deleted_at IS NOT NULL").get(id).n).toBeGreaterThan(0)
+      const versions = db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id = ?').all(id)
+      expect(versions.length, `versions for ${id}`).toBeGreaterThan(0)
+      for (const version of versions) {
+        expect(version.deleted_at, `version not soft-deleted for ${id}`).not.toBeNull()
+      }
     }
     for (const docId of docIds) {
       expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n, `fts stale for ${docId}`).toBe(0)

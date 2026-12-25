@@ -144,22 +144,33 @@ export class MigrationService {
     await this.ensureFtsTable()
     if (await this.checkTablesExist(['documents_fts_keys'])) return
 
-    // Same shape and backfill as migration 0010. Adopt existing FTS rowids so current content,
-    // ranking, and row order are preserved; keep the newest duplicate per document_id and drop
-    // unaddressable rows. Batch atomically on D1 so a transient failure cannot leave an empty map
-    // behind; the minimal test adapters without batch() still repair sequentially.
-    await rebuildFtsKeyMap(this.db, { createTable: true })
+    // Same shape and backfill as migration 0010. Adopt existing FTS rowids for live visible
+    // documents so current content, ranking, and row order are preserved; keep the newest duplicate
+    // per document_id and drop rows for missing/deleted/hidden documents or unaddressable ids.
+    // Batch atomically on D1 so a transient failure cannot leave an empty map behind; the minimal
+    // test adapters without batch() still repair sequentially.
+    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
+    await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
+  }
+
+  private async hasDocumentLivenessColumns(): Promise<boolean> {
+    for (const column of ['deleted_at', 'visible', 'is_current_draft', 'is_published']) {
+      if (!(await this.checkColumnExists('documents', column))) return false
+    }
+    return true
   }
 
   /**
    * Rebuild the document_id -> FTS rowid map from the actual FTS rows. Run after a deploy window
    * where old workers may have written documents_fts without maintaining documents_fts_keys.
-   * Keeps the newest row per document_id and preserves surviving content/rowids/ranking.
+   * Drops rows whose document is no longer live/visible, keeps the newest row per document_id,
+   * and preserves surviving content/rowids/ranking.
    */
   async reconcileFtsKeys(): Promise<void> {
     if (!(await this.checkTablesExist(['documents']))) return
     await this.ensureFtsTable()
-    await rebuildFtsKeyMap(this.db, { createTable: true })
+    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
+    await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
   }
 
   /**

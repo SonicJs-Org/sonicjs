@@ -116,11 +116,16 @@ describe('the KV fast path', () => {
     await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
     expect(kv.store.get(MARKER)).toBe('1')
 
-    db.raw.prepare(
-      `INSERT INTO documents_fts
-         (title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
-       VALUES ('Preserved', 'preserved', 'rollout content', 'doc-preserved', 'article', 'published', 1, 1, 'default', 1)`,
-    ).run()
+    const preservedId = db.raw
+      .prepare("SELECT id FROM documents WHERE type_id = 'rbac_role' AND slug = 'role-admin' AND is_current_draft = 1")
+      .get().id
+    db.raw
+      .prepare(
+        `INSERT INTO documents_fts
+           (title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
+         VALUES ('Preserved', 'preserved', 'rollout content', ?, 'rbac_role', 'draft', 1, 1, 'default', 0)`,
+      )
+      .run(preservedId)
     db.raw.prepare('DROP TABLE documents_fts_keys').run()
 
     resetBootstrap() // a new isolate carrying the valid-looking cached marker
@@ -129,13 +134,13 @@ describe('the KV fast path', () => {
     expect(res.status).toBe(200)
     expect(schema).toHaveBeenCalledTimes(1)
     const backfilled = db.raw
-      .prepare("SELECT fts_rowid, document_id FROM documents_fts_keys WHERE document_id = 'doc-preserved'")
-      .get()
+      .prepare('SELECT fts_rowid, document_id FROM documents_fts_keys WHERE document_id = ?')
+      .get(preservedId)
     const ftsRow = db.raw
-      .prepare("SELECT rowid FROM documents_fts WHERE document_id = 'doc-preserved'")
-      .get()
-    expect(backfilled).toEqual({ fts_rowid: ftsRow.rowid, document_id: 'doc-preserved' })
-    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM documents_fts WHERE document_id = 'doc-preserved'").get().n).toBe(1)
+      .prepare('SELECT rowid FROM documents_fts WHERE document_id = ?')
+      .get(preservedId)
+    expect(backfilled).toEqual({ fts_rowid: ftsRow.rowid, document_id: preservedId })
+    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM documents_fts WHERE document_id = ?').get(preservedId).n).toBe(1)
   })
 
   it('runs deferred FTS reconciliation once when the post-deploy window is due', async () => {

@@ -81,6 +81,36 @@ function explain(db, sql, binds = []) {
   return db.raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...binds).map((r) => r.detail)
 }
 
+function insertDocumentRow(raw, id, opts = {}) {
+  const published = opts.published ?? 0
+  raw
+    .prepare(
+      `INSERT INTO documents
+         (id, root_id, type_id, is_current_draft, is_published, status, slug, title, visible, deleted_at, tenant_id)
+       VALUES (?, ?, 'article', ?, ?, ?, ?, ?, ?, ?, 'default')`,
+    )
+    .run(
+      id,
+      opts.rootId ?? id,
+      opts.currentDraft ?? 1,
+      published,
+      published ? 'published' : 'draft',
+      opts.slug ?? id,
+      opts.title ?? id,
+      opts.visible ?? 1,
+      opts.deletedAt ?? null,
+    )
+}
+
+// Reproduce a pre-mapping worker rewrite: it deletes by unindexed document_id and inserts a fresh
+// FTS row at a different auto rowid without touching documents_fts_keys.
+function simulateOldWorkerRewrite(db, documentId, row) {
+  const staleRowid = ftsKey(db, documentId)?.fts_rowid ?? 0
+  db.raw.prepare('DELETE FROM documents_fts WHERE document_id = ?').run(documentId)
+  const maxRowid = Number(db.raw.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM documents_fts').get().n)
+  return insertFts(db.raw, { ...row, document_id: documentId }, Math.max(maxRowid + 1, staleRowid + 1))
+}
+
 function legacySchemaRaw() {
   const raw = new Database(':memory:')
   const legacyMigrations = readdirSync(MIGRATIONS_DIR)
@@ -328,6 +358,7 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
     afterEach(() => db.close())
 
     it('old-worker unmapped insert does not collide with new key allocation and reconciles cleanly', async () => {
+      insertDocumentRow(db.raw, 'old-worker-doc')
       const oldRowid = insertFts(db.raw, {
         title: 'Old Worker',
         slug: 'old-worker',
@@ -397,6 +428,8 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
     it('a stale key pointing at another document never deletes that document on upsert or delete', async () => {
       const s = svc(db, false)
       const a = await s.create({ typeId: 'article', tenantId: 'default', title: 'A', data: { body: 'original a' } }, 'u1')
+      insertDocumentRow(db.raw, 'other-doc')
+      insertDocumentRow(db.raw, 'protected-doc')
       const mappedRowid = ftsKey(db, a.id).fts_rowid
 
       // Replace the FTS row at A's mapped rowid with another document's row.
@@ -432,6 +465,70 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       expect(ftsKey(db, a.id)).toBeUndefined()
       await new MigrationService(db).reconcileFtsKeys()
       expect(search(db, 'protected')).toEqual(['protected-doc'])
+      assertFtsKeyInvariant(db)
+    })
+
+    it('reconciliation removes old-worker rows for documents soft-deleted before reconciliation', async () => {
+      const s = svc(db, false)
+      const doc = await s.create(
+        { typeId: 'article', tenantId: 'default', title: 'Ghost', data: { body: 'ghost ship' } },
+        'u1',
+      )
+      // Old worker rewrites the FTS row without touching documents_fts_keys; the mapped key is
+      // left pointing at the deleted old rowid.
+      simulateOldWorkerRewrite(db, doc.id, { title: 'Old Ghost', slug: 'ghost', body: 'ghost ship' })
+
+      await s.softDelete(doc.id)
+
+      // The mapped-rowid delete cannot see the unmapped old-worker row.
+      expect(search(db, 'ghost')).toEqual([doc.id])
+      expect(ftsKey(db, doc.id)).toBeUndefined()
+
+      await new MigrationService(db).reconcileFtsKeys()
+
+      expect(search(db, 'ghost')).toEqual([])
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(doc.id).n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(doc.id).n).toBe(0)
+      assertFtsKeyInvariant(db)
+    })
+
+    it('reconciliation removes old-worker rows for newly hidden documents', async () => {
+      const s = svc(db, false)
+      const doc = await s.create(
+        { typeId: 'article', tenantId: 'default', title: 'Hawk', data: { body: 'hidden hawk' } },
+        'u1',
+      )
+      simulateOldWorkerRewrite(db, doc.id, { title: 'Old Hawk', slug: 'hawk', body: 'hidden hawk' })
+
+      await s.saveDraft(doc.rootId, { visible: false, data: { body: 'folded thrush' } }, 'u1')
+
+      expect(search(db, 'hawk')).toEqual([doc.id])
+      expect(ftsKey(db, doc.id)).toBeUndefined()
+
+      await new MigrationService(db).reconcileFtsKeys()
+
+      expect(search(db, 'hawk')).toEqual([])
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(doc.id).n).toBe(0)
+      assertFtsKeyInvariant(db)
+    })
+
+    it('reconciliation removes old-worker rows for hard-erased documents', async () => {
+      const s = svc(db, false)
+      const doc = await s.create(
+        { typeId: 'article', tenantId: 'default', title: 'Erased', data: { body: 'erased lynx' } },
+        'u1',
+      )
+      simulateOldWorkerRewrite(db, doc.id, { title: 'Old Lynx', slug: 'lynx', body: 'erased lynx' })
+
+      await s.erase(doc.rootId, 'default')
+
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents WHERE id = ?').get(doc.id).n).toBe(0)
+      expect(search(db, 'lynx')).toEqual([doc.id])
+
+      await new MigrationService(db).reconcileFtsKeys()
+
+      expect(search(db, 'lynx')).toEqual([])
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(doc.id).n).toBe(0)
       assertFtsKeyInvariant(db)
     })
 

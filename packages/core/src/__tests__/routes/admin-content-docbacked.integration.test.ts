@@ -340,14 +340,39 @@ describe('admin-content Option B (document-backed blog_post) — integration', (
     }
   })
 
-  it('D33: bulk delete soft-deletes document-backed roots', async () => {
+  it('D33: bulk delete soft-deletes document-backed roots and deindexes every version', async () => {
     await createPost('del-a')
     await createPost('del-b')
     const ids = ['del-a', 'del-b'].map(rootOf)
+    const docIds = ids.flatMap((rootId) =>
+      db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').all(rootId).map((r: any) => r.id),
+    )
+    for (const docId of docIds) {
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(1)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(1)
+    }
+
     expect((await bulk('delete', ids)).status).toBe(200)
     for (const id of ids) {
       expect(db.raw.prepare("SELECT COUNT(*) n FROM documents WHERE root_id=? AND deleted_at IS NOT NULL").get(id).n).toBeGreaterThan(0)
     }
+    for (const docId of docIds) {
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(0)
+    }
+  })
+
+  it('single delete soft-deletes the root and deindexes FTS through its rowid mapping', async () => {
+    await createPost('del-one')
+    const rootId = rootOf('del-one')
+    const docId = db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').get(rootId).id
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(1)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(1)
+
+    const res = await app.request(`/admin/content/${rootId}`, { method: 'DELETE' })
+    expect([200, 302]).toContain(res.status)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(0)
   })
 })
 

@@ -190,9 +190,11 @@ describe('document-backed content API — regression-audit fixes (§7)', () => {
     const res = await post({ collectionId: COLL, title: 'Findable', slug: 'findable-generic', status: 'published', data: {} })
     const rootId = (await res.json()).data.id
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(rootId).n).toBeGreaterThan(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id=?').get(rootId).n).toBe(1)
 
     const delRes = await app.request(`/api/${COLL}/${rootId}`, { method: 'DELETE', headers: json('admin') })
     expect(delRes.status).toBe(200)
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(rootId).n).toBe(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id=?').get(rootId).n).toBe(0)
   })
 })

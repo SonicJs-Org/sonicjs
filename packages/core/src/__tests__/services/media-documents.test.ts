@@ -185,9 +185,11 @@ describe('media-as-document (Phase 6)', () => {
     const mediaSvc = new MediaDocumentService(db)
     const media = await mediaSvc.createFromUpload(META, 'u1')
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(media.id).n).toBeGreaterThan(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id=?').get(media.id).n).toBe(1)
 
     await mediaSvc.softDeleteRoot(media.rootId)
 
     expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id=?').get(media.id).n).toBe(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id=?').get(media.id).n).toBe(0)
   })
 })

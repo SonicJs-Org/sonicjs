@@ -113,29 +113,60 @@ export class MigrationService {
   }
 
   /**
-   * Ensure the `documents_fts` FTS5 index exists (migration 0009).
+   * Ensure the `documents_fts` FTS5 index exists (migration 0009) and that its document-id ->
+   * rowid map exists (migration 0010).
    *
-   * Every DocumentsService write folds an unconditional `DELETE FROM documents_fts` into its batch, so
-   * the table is a hard dependency of ALL document writes — not just search. An existing install that
-   * upgrades `@sonicjs-cms/core` past 0005 but has not yet run `wrangler d1 migrations apply` would
-   * otherwise brick every write (content, media, api-key mint, audit log) with "no such table:
-   * documents_fts". This idempotent self-heal (same DDL as 0005, `IF NOT EXISTS`) closes that upgrade
-   * gap; on a DB that already ran 0005 it is a no-op. New rows are indexed on write; pre-existing rows
-   * enter the index via an admin reindex or scripts/backfill-fts.ts.
+   * Every DocumentsService write addresses `documents_fts` by rowid through
+   * `documents_fts_keys`, and the table is a hard dependency of ALL document writes. An existing
+   * install that upgrades `@sonicjs-cms/core` without running `wrangler d1 migrations apply`
+   * would otherwise brick every write with "no such table: documents_fts" or
+   * "no such table: documents_fts_keys". These idempotent self-heals close that upgrade gap.
+   * On a DB with both tables present this only runs the two table-existence probes.
    */
   private async ensureFtsSchema(): Promise<void> {
-    if (await this.checkTablesExist(['documents_fts'])) return
-    // 10-column layout — MUST match 0005 exactly (positional bm25 weights; see the migration header).
-    await this.db
-      .prepare(
-        `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
-           title, slug, body,
-           document_id UNINDEXED, type_id UNINDEXED, status UNINDEXED,
-           created_at UNINDEXED, updated_at UNINDEXED, tenant_id UNINDEXED, is_published UNINDEXED,
-           tokenize = 'porter unicode61 remove_diacritics 2'
+    if (!(await this.checkTablesExist(['documents_fts']))) {
+      // 10-column layout — MUST match 0009 exactly (positional bm25 weights; see the migration header).
+      await this.db
+        .prepare(
+          `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+             title, slug, body,
+             document_id UNINDEXED, type_id UNINDEXED, status UNINDEXED,
+             created_at UNINDEXED, updated_at UNINDEXED, tenant_id UNINDEXED, is_published UNINDEXED,
+             tokenize = 'porter unicode61 remove_diacritics 2'
+           )`,
+        )
+        .run()
+    }
+    if (await this.checkTablesExist(['documents_fts_keys'])) return
+
+    // Same shape and backfill as migration 0010. Adopt existing FTS rowids so current content,
+    // ranking, and row order are preserved; keep the newest duplicate per document_id and drop
+    // unaddressable rows. Batch atomically on D1 so a transient failure cannot leave an empty map
+    // behind; the minimal test adapters without batch() still repair sequentially.
+    const statements = [
+      this.db.prepare(
+        `CREATE TABLE IF NOT EXISTS documents_fts_keys (
+           fts_rowid INTEGER PRIMARY KEY,
+           document_id TEXT NOT NULL UNIQUE
          )`,
-      )
-      .run()
+      ),
+      this.db.prepare(
+        `INSERT OR IGNORE INTO documents_fts_keys (fts_rowid, document_id)
+         SELECT MAX(rowid), document_id
+         FROM documents_fts
+         WHERE document_id IS NOT NULL AND document_id <> ''
+         GROUP BY document_id`,
+      ),
+      this.db.prepare(
+        `DELETE FROM documents_fts
+         WHERE rowid NOT IN (SELECT fts_rowid FROM documents_fts_keys)`,
+      ),
+    ]
+    if (typeof this.db.batch === 'function') {
+      await this.db.batch(statements)
+    } else {
+      for (const statement of statements) await statement.run()
+    }
   }
 
   /**

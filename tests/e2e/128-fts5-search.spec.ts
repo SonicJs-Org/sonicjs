@@ -9,7 +9,7 @@ import { loginAsAdmin } from './utils/test-helpers'
  * POST /api/search. This spec drives the full HTTP path: create → publish → search, and the
  * deindex paths (draft excluded, unpublish, delete).
  *
- * Prereq: the local D1 must have migration 0009 applied — `cd my-sonicjs-app && npm run setup:db`.
+ * Prereq: the local D1 must have migrations 0009/0010 applied — `cd my-sonicjs-app && npm run setup:db`.
  */
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }

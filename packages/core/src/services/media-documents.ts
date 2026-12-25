@@ -3,6 +3,7 @@ import type { Document, QueryableField } from '../schemas/document'
 import { DocumentsService } from './documents'
 import { DocumentRepository } from './document-repository'
 import { createDocumentSchema } from '../schemas/document'
+import { buildFtsBulkDeleteStatements } from './fts-index'
 
 // Media as documents (Phase 6). File bytes stay in R2; metadata becomes a `media_asset` document.
 // The document payload stores only intrinsic facts (r2Key, dimensions, mime…) — NOT publicUrl/
@@ -243,16 +244,18 @@ export class MediaDocumentService {
   /** Soft-delete all version rows for a media_asset root (sets deleted_at; excludes from list). */
   async softDeleteRoot(rootId: string): Promise<void> {
     const now = Math.floor(Date.now() / 1000)
-    await this.db
-      .prepare('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?')
-      .bind(now, now, rootId, this.tenantId)
-      .run()
-    // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS so the deleted asset leaves
-    // public search. media_asset carries baseGrants.public:['read'], so it's reachable there.
-    await this.db
-      .prepare('DELETE FROM documents_fts WHERE document_id IN (SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?)')
-      .bind(rootId, this.tenantId)
-      .run()
+    await this.db.batch([
+      this.db
+        .prepare('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?')
+        .bind(now, now, rootId, this.tenantId),
+      // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
+      // deleted asset leaves public search. media_asset carries baseGrants.public:['read'].
+      ...buildFtsBulkDeleteStatements(
+        this.db,
+        'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
+        [rootId, this.tenantId],
+      ),
+    ])
   }
 
   /** Update alt/caption/tags on a media_asset document (saveDraft + publish atomically). */

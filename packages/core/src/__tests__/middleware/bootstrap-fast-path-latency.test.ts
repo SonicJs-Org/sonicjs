@@ -56,14 +56,15 @@ function makeContext(waited: Promise<unknown>[], kv: Record<string, string> = {}
       ENVIRONMENT: 'development',
       DB: {
         prepare() {
-          return {
-            bind: () => this,
+          const statement = {
+            bind() { return statement },
             // Non-zero counts == "D1 has data", which is what validates the KV flag.
             // Satisfies both the old COUNT(*) guard and the new isSystemSeedPresent check.
-            first: async () => ({ n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1 }),
+            first: async () => ({ n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1, fts_reconcile_state: 1 }),
             all: async () => ({ results: [] }),
             run: async () => ({}),
           }
+          return statement
         },
         batch: async () => [],
       },

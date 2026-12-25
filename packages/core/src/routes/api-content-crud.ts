@@ -15,7 +15,7 @@ import type { D1Database } from '@cloudflare/workers-types'
 import type { Context } from 'hono'
 import { dispatchHookEvent } from '../plugins/hooks/dispatch-event'
 import type { HookActor } from '../plugins/hooks/catalog'
-import { buildFtsBulkDeleteStatements } from '../services/fts-index'
+import { prepareFtsBulkDeleteStatements } from '../services/fts-index'
 
 const apiContentCrudRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -416,11 +416,11 @@ apiContentCrudRoutes.delete('/:id', requireAuth(), requireRole(['admin', 'editor
           .bind(now, now, id, tenantId),
         // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
         // deleted doc leaves public search, resolving mapped rowids before removing the keys.
-        ...buildFtsBulkDeleteStatements(
+        ...(await prepareFtsBulkDeleteStatements(
           db,
           'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
           [id, tenantId],
-        ),
+        )),
       ])
       const cache = getCacheService(CACHE_CONFIGS.api!)
       await cache.invalidate('api:content-filtered:*')

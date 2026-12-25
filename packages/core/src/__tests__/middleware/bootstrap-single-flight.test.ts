@@ -50,15 +50,16 @@ function makeContext(probe: Probe, opts: { failD1?: boolean } = {}) {
       DB: {
         prepare(sql: string) {
           probe.d1Queries.push(sql)
-          return {
-            bind: () => this,
+          const statement = {
+            bind() { return statement },
             first: async () => {
               if (opts.failD1) throw new Error('D1 unavailable')
-              return { n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1 }
+              return { n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1, fts_reconcile_state: 1 }
             },
             all: async () => ({ results: [] }),
             run: async () => ({}),
           }
+          return statement
         },
         batch: async () => [],
       },
@@ -118,7 +119,8 @@ describe('bootstrapMiddleware runs one bootstrap per isolate under concurrency',
     // repeat the round -- not that the round is one key wide.
     expect(probe.kvGets).toEqual([...new Set(probe.kvGets)])
     expect(probe.kvGets.length).toBeGreaterThan(0)
-    expect(probe.d1Queries.filter((q) => q.includes('documents'))).toHaveLength(1)
+    // The seed readiness probe ran once (the D1-backed FTS due-check is background work).
+    expect(probe.d1Queries.filter((q) => q.includes('role-admin'))).toHaveLength(1)
     // ...and every request still reached the handler behind it.
     expect(nextCalls).toBe(5)
   })

@@ -3,7 +3,7 @@ import type { Document, QueryableField } from '../schemas/document'
 import { DocumentsService } from './documents'
 import { DocumentRepository } from './document-repository'
 import { createDocumentSchema } from '../schemas/document'
-import { buildFtsBulkDeleteStatements } from './fts-index'
+import { prepareFtsBulkDeleteStatements } from './fts-index'
 
 // Media as documents (Phase 6). File bytes stay in R2; metadata becomes a `media_asset` document.
 // The document payload stores only intrinsic facts (r2Key, dimensions, mime…) — NOT publicUrl/
@@ -250,11 +250,11 @@ export class MediaDocumentService {
         .bind(now, now, rootId, this.tenantId),
       // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
       // deleted asset leaves public search. media_asset carries baseGrants.public:['read'].
-      ...buildFtsBulkDeleteStatements(
+      ...(await prepareFtsBulkDeleteStatements(
         this.db,
         'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
         [rootId, this.tenantId],
-      ),
+      )),
     ])
   }
 

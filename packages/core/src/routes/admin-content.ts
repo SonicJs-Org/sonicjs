@@ -21,7 +21,7 @@ import { createDocumentSchema } from '../schemas/document'
 import type { DocumentType, Permission, QueryableField } from '../schemas/document'
 import { contentWriteRefusal } from './content-write-access'
 import { loadCollectionConfigs, getVisibleCollections } from '../services/collection-loader'
-import { buildFtsBulkDeleteStatements } from '../services/fts-index'
+import { prepareFtsBulkDeleteStatements } from '../services/fts-index'
 
 // All-view count cap: count at most this many pages beyond the current offset (see the All-view branch).
 const ALL_VIEW_COUNT_WINDOW_PAGES = 10
@@ -409,11 +409,11 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
         .bind(now, now, rootId, tenantId),
       // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
       // deleted doc leaves public search. The mapping makes the FTS delete an indexed rowid lookup.
-      ...buildFtsBulkDeleteStatements(
+      ...(await prepareFtsBulkDeleteStatements(
         db,
         'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
         [rootId, tenantId],
-      ),
+      )),
     ])
   }
   await getCacheService(CACHE_CONFIGS.content!).invalidate('content:list:*')
@@ -2045,7 +2045,7 @@ adminContentRoutes.post('/bulk-action', async (c) => {
               .bind(nowSec, nowSec, tenantId, ...rootIds),
             // This raw deleted_at UPDATE bypasses DocumentProjection, so deindex FTS explicitly — else the
             // deleted docs linger in public keyword search. Resolve mapped rowids before removing the keys.
-            ...buildFtsBulkDeleteStatements(db, idSelect, [tenantId, ...rootIds]),
+            ...(await prepareFtsBulkDeleteStatements(db, idSelect, [tenantId, ...rootIds])),
           ])
         }
       } else {

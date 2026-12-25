@@ -39,12 +39,13 @@ function makeContext(path: string, probe: Probe, host = 'sonicjs-pr-demo.workers
       DB: {
         prepare(sql: string) {
           probe.d1Queries.push(sql)
-          return {
-            bind: () => this,
-            first: async () => ({ n: docTypeCount, roles: docTypeCount, auth: docTypeCount, fts: docTypeCount, fts_keys: docTypeCount }),
+          const statement = {
+            bind() { return statement },
+            first: async () => ({ n: docTypeCount, roles: docTypeCount, auth: docTypeCount, fts: docTypeCount, fts_keys: docTypeCount, fts_reconcile_state: docTypeCount }),
             all: async () => ({ results: [] }),
             run: async () => ({}),
           }
+          return statement
         },
         batch: async () => [],
       },

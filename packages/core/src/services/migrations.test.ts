@@ -105,9 +105,9 @@ describe('MigrationService', () => {
       // The greenfield inventory. 0006 (auth_two_factor lockout columns) and 0007
       // (auth_user.two_factor_required) are ALTERs rather than edits to 0001, because D1 tracks
       // applied migrations by filename — an edit to 0001 would reach greenfield installs only.
-      // 0008 (documents_list_index), 0009 (documents_fts), and 0010 (documents_fts_keys) are
-      // straight new migrations.
-      expect(migrations.map(m => m.id)).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010'])
+      // 0008 (documents_list_index), 0009 (documents_fts), 0010 (documents_fts_keys), and
+      // 0011 (documents_fts_reconcile_state) are straight new migrations.
+      expect(migrations.map(m => m.id)).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011'])
       expect(migrations.find(m => m.id === '029')).toBeUndefined()
       expect(db._mocks.prepare).not.toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS migrations'))
     })
@@ -144,6 +144,7 @@ describe('MigrationService', () => {
           { name: '0008_documents_list_index.sql', applied_at: '2026-01-01T00:00:07.000Z' },
           { name: '0009_documents_fts.sql', applied_at: '2026-01-01T00:00:08.000Z' },
           { name: '0010_documents_fts_keys.sql', applied_at: '2026-01-01T00:00:09.000Z' },
+          { name: '0011_documents_fts_reconcile_state.sql', applied_at: '2026-01-01T00:00:10.000Z' },
         ],
         existingTables: ['users', 'documents', 'document_types'],
         existingColumns: []
@@ -152,9 +153,9 @@ describe('MigrationService', () => {
       const service = new MigrationService(db as any)
       const status = await service.getMigrationStatus()
 
-      expect(status.appliedMigrations).toBe(10)
+      expect(status.appliedMigrations).toBe(11)
       expect(status.pendingMigrations).toBe(0)
-      expect(status.lastApplied).toBe('2026-01-01T00:00:09.000Z')
+      expect(status.lastApplied).toBe('2026-01-01T00:00:10.000Z')
     })
   })
 })

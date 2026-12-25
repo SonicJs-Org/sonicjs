@@ -5,6 +5,8 @@ import { extractSearchableText } from './searchable-text'
 import {
   buildFtsDeleteStatements as buildIndexedFtsDeleteStatements,
   buildFtsUpsertStatements as buildIndexedFtsUpsertStatements,
+  getFtsDeleteCleanupNeeded,
+  getFtsMappingState,
 } from './fts-index'
 
 // D1 hard limit: 100 bound parameters per statement. Keep under 90 for safety.
@@ -161,31 +163,56 @@ export class DocumentProjection {
    * indexed lookup: ensure the document's key, delete any prior FTS row by its mapped rowid, then
    * insert the new FTS row with that same rowid. `doc` must carry the post-mutation flags (e.g.
    * is_published after publish), since the index snapshots is_published.
+   *
+   * Existing documents are preflighted with an indexed key/rowid check. Only a missing or stale
+   * mapping (an old-worker rollout row) adds a guarded document_id fallback delete; healthy writes
+   * stay rowid-lookup-only. Brand-new documents pass `isNew` because they cannot have a prior row.
    */
-  buildFtsUpsertStatements(doc: Document, queryableFields: QueryableField[]): D1PreparedStatement[] {
+  async buildFtsUpsertStatements(
+    doc: Document,
+    queryableFields: QueryableField[],
+    options: { isNew?: boolean } = {},
+  ): Promise<D1PreparedStatement[]> {
     if (doc.deletedAt != null || !doc.visible) {
-      return this.buildFtsDeleteStatements(doc.id)
+      return this.buildFtsDeleteStatements(doc.id, { isNew: options.isNew })
     }
 
     const body = this.computeFtsBody(doc, queryableFields)
+    const cleanupUnmapped =
+      !options.isNew && (await getFtsMappingState(this.db, doc.id)) !== 'healthy'
     // R5: 10 columns / 10 binds — matches the 10-column documents_fts layout (migration 0009).
-    return buildIndexedFtsUpsertStatements(this.db, {
-      documentId: doc.id,
-      title: doc.title ?? '',
-      slug: doc.slug ?? '',
-      body,
-      typeId: doc.typeId,
-      status: doc.status,
-      createdAt: doc.createdAt,
-      updatedAt: doc.updatedAt,
-      tenantId: doc.tenantId,
-      isPublished: doc.isPublished,
-    })
+    return buildIndexedFtsUpsertStatements(
+      this.db,
+      {
+        documentId: doc.id,
+        title: doc.title ?? '',
+        slug: doc.slug ?? '',
+        body,
+        typeId: doc.typeId,
+        status: doc.status,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        tenantId: doc.tenantId,
+        isPublished: doc.isPublished,
+      },
+      { cleanupUnmapped },
+    )
   }
 
-  /** Deindex a document (used on supersede-to-history, soft delete, and erase). */
-  buildFtsDeleteStatements(documentId: string): D1PreparedStatement[] {
-    return buildIndexedFtsDeleteStatements(this.db, documentId)
+  /**
+   * Deindex a document (used on supersede-to-history, soft delete, and erase). A stale key or a
+   * missing key on a currently indexable document means an old worker may have left an unmapped
+   * row; include the fallback delete immediately instead of waiting for deferred reconciliation.
+   * A missing key on a never-indexed row (hidden draft/history) does not trigger a scan.
+   */
+  async buildFtsDeleteStatements(
+    documentId: string,
+    options: { isNew?: boolean; cleanupUnmapped?: boolean } = {},
+  ): Promise<D1PreparedStatement[]> {
+    const cleanupUnmapped =
+      options.cleanupUnmapped ??
+      (!options.isNew && (await getFtsDeleteCleanupNeeded(this.db, documentId)))
+    return buildIndexedFtsDeleteStatements(this.db, documentId, { cleanupUnmapped })
   }
 
   // Rebuild derived rows for all current-draft and published rows of a type.
@@ -215,7 +242,7 @@ export class DocumentProjection {
         statements.push(...this.buildDerivedDeleteStatements(doc.id))
         statements.push(...this.buildDerivedInsertStatements(doc, queryableFields, now))
         // Rebuild the FTS row too (idempotent upsert) — this is also the backfill primitive (T0.5).
-        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields))
+        statements.push(...(await this.buildFtsUpsertStatements(doc, queryableFields)))
       }
 
       if (statements.length > 0) {

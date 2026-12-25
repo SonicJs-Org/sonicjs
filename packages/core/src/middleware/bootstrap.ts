@@ -2,6 +2,13 @@ import { Context, Next } from "hono";
 import { loadCollectionConfigs } from "../services/collection-loader";
 import { getCollectionRegistry } from "../services/collection-registry";
 import { MigrationService } from "../services/migrations";
+import {
+  claimFtsReconcile,
+  completeFtsReconcile,
+  getFtsReconcileState,
+  retryFtsReconcile,
+  scheduleFtsReconcile,
+} from "../services/fts-reconcile-state";
 import { PluginBootstrapService } from "../services/plugin-bootstrap";
 import { bootstrapDocumentTypes, autoRegisterCollectionDocumentTypes, bootstrapDefaultContent } from "../services/document-types-seed";
 import { getHookSystem, hasHookSystem } from "../plugins/hooks/hook-system-singleton";
@@ -121,70 +128,89 @@ const BOOTSTRAP_SYNC_THROTTLE_SECONDS = 60
  * rolling swap; the write path guards against deleting another document's row, and this pass
  * repairs any unmapped duplicate rows after the deploy grace window. Version- and host-keyed so
  * each deployment repairs once, not once per isolate/request.
+ *
+ * State lives in D1 (documents_fts_reconcile_state), not KV: deadlines remain durable under
+ * sparse traffic, the conditional UPDATE is an atomic exclusive claim, completion is
+ * ownership-checked, and reconciliation runs even when CACHE_KV is not configured.
  */
-const FTS_RECONCILE_KV_KEY = (host?: string) =>
-  `_sonicjs_fts_reconcile_v${SONICJS_VERSION}${host ? `:${host}` : ''}`
-const FTS_RECONCILE_GRACE_MS = 5 * 60_000
-const FTS_RECONCILE_RETRY_MS = 60_000
-const FTS_RECONCILE_CLAIM_MS = 3 * 60_000
-const FTS_RECONCILE_TTL_SECONDS = 3600
+let FTS_RECONCILE_GRACE_MS = 5 * 60_000
+let FTS_RECONCILE_RETRY_MS = 60_000
+let FTS_RECONCILE_CLAIM_MS = 3 * 60_000
+let FTS_RECONCILE_CHECK_INTERVAL_MS = 60_000
+let lastFtsReconcileCheckAt = 0
 
-function ftsReconcileDeadline(state: string | null, prefix: 'due' | 'running'): number | null {
-  if (!state?.startsWith(`${prefix}:`)) return null
-  const value = Number(state.slice(prefix.length + 1))
-  return Number.isFinite(value) ? value : null
-}
-
-/** Schedule the deploy reconciliation when this version/host has not completed one yet. */
-async function ensureFtsReconcileScheduled(cacheKv: KVNamespace, host: string): Promise<void> {
-  const key = FTS_RECONCILE_KV_KEY(host)
-  const state = await cacheKv.get(key)
-  if (state === 'done' || ftsReconcileDeadline(state, 'due') !== null || ftsReconcileDeadline(state, 'running') !== null) {
-    return
-  }
-  await cacheKv.put(key, `due:${Date.now() + FTS_RECONCILE_GRACE_MS}`, {
-    expirationTtl: FTS_RECONCILE_TTL_SECONDS,
-  })
-}
-
-/** Run the deferred reconciliation once its grace window has elapsed (background only). */
+/** Run the deferred reconciliation once its grace window has elapsed and claim it atomically. */
 async function runFtsReconcileIfDue(
-  cacheKv: KVNamespace,
-  host: string,
   db: D1Database,
-  state: string | null,
+  host: string,
+  now = Date.now(),
 ): Promise<void> {
-  if (state === 'done') return
-  const key = FTS_RECONCILE_KV_KEY(host)
-  const now = Date.now()
-
-  const runningUntil = ftsReconcileDeadline(state, 'running')
-  if (runningUntil !== null && now < runningUntil) return
-
-  const due = ftsReconcileDeadline(state, 'due')
-  if (due === null && runningUntil === null) {
-    await cacheKv.put(key, `due:${now + FTS_RECONCILE_GRACE_MS}`, {
-      expirationTtl: FTS_RECONCILE_TTL_SECONDS,
-    })
+  const version = SONICJS_VERSION
+  const state = await getFtsReconcileState(db, version, host)
+  if (!state) {
+    await scheduleFtsReconcile(db, version, host, now + FTS_RECONCILE_GRACE_MS, now)
     return
   }
-  if (due !== null && now < due) return
+  if (state.status === 'done') return
+  if (state.status === 'due') {
+    if (state.due_at === null || now < state.due_at) return
+  } else if (state.status === 'running') {
+    if (state.claim_until !== null && now < state.claim_until) return
+  } else {
+    return
+  }
 
-  // Best-effort claim so isolates that saw the same due marker usually do not scan together.
-  await cacheKv.put(key, `running:${now + FTS_RECONCILE_CLAIM_MS}`, {
-    expirationTtl: Math.ceil(FTS_RECONCILE_CLAIM_MS / 1000) + 60,
-  })
+  const claimToken = crypto.randomUUID()
+  const claimed = await claimFtsReconcile(
+    db,
+    version,
+    host,
+    claimToken,
+    now,
+    now + FTS_RECONCILE_CLAIM_MS,
+  )
+  if (!claimed) return
+
   try {
     await new MigrationService(db).reconcileFtsKeys()
-    await cacheKv.put(key, 'done')
+    const completed = await completeFtsReconcile(db, version, host, claimToken, Date.now())
+    if (!completed) {
+      console.warn('[Bootstrap] FTS key reconciliation finished after its claim was replaced')
+    }
   } catch (e) {
     console.error('[Bootstrap] FTS key reconciliation failed:', e)
-    await cacheKv
-      .put(key, `due:${Date.now() + FTS_RECONCILE_RETRY_MS}`, {
-        expirationTtl: FTS_RECONCILE_TTL_SECONDS,
-      })
-      .catch(() => {})
+    const failedAt = Date.now()
+    await retryFtsReconcile(
+      db,
+      version,
+      host,
+      claimToken,
+      failedAt + FTS_RECONCILE_RETRY_MS,
+      failedAt,
+    ).catch(() => {})
   }
+}
+
+/**
+ * Throttled warm-path dispatch. Kept off the request path (waitUntil) and cheap enough to check
+ * on every bootstrapped isolate; the D1 state row decides whether any work is actually due.
+ */
+function dispatchFtsReconcile(
+  c: Context,
+  db: D1Database | undefined,
+  host: string,
+  options: { force?: boolean } = {},
+): void {
+  if (!db) return
+  const now = Date.now()
+  if (!options.force && now - lastFtsReconcileCheckAt < FTS_RECONCILE_CHECK_INTERVAL_MS) return
+  lastFtsReconcileCheckAt = now
+  runInBackground(
+    c,
+    runFtsReconcileIfDue(db, host, now).catch((e) =>
+      console.error('[Bootstrap] FTS reconciliation scheduling error:', e),
+    ),
+  )
 }
 
 /**
@@ -325,8 +351,11 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
     // Production with a bad/missing JWT_SECRET must fail closed.
     verifySecurityConfigMemoized(c.env as Bindings);
 
-    // Skip if already bootstrapped in this worker instance
+    // Skip if already bootstrapped in this worker instance. Warm requests still dispatch the
+    // throttled D1 due-check so a deploy reconciliation scheduled by an earlier request actually
+    // runs once its grace window elapses (including on deployments without CACHE_KV).
     if (bootstrapComplete) {
+      dispatchFtsReconcile(c, c.env.DB as D1Database | undefined, c.req.header('host') || '')
       return next();
     }
 
@@ -417,10 +446,9 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
         // Both reads in one round trip's worth of wall clock: the throttle marker is only
         // consulted when the flag says "already bootstrapped", but fetching it eagerly keeps the
         // fast path at a single KV latency instead of two serial ones.
-        const [kvDone, syncedRecently, ftsReconcileState] = await Promise.all([
+        const [kvDone, syncedRecently] = await Promise.all([
           cacheKv.get(BOOTSTRAP_KV_KEY(host)),
           cacheKv.get(BOOTSTRAP_SYNC_KV_KEY(host)),
-          cacheKv.get(FTS_RECONCILE_KV_KEY(host)),
         ])
         if (kvDone === '1') {
           // The KV marker is keyed by version+host, not by database, so it can be lying:
@@ -507,14 +535,7 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
                 })()
               )
             }
-            if (ftsReconcileState !== 'done') {
-              runInBackground(
-                c,
-                runFtsReconcileIfDue(cacheKv, host, c.env.DB as D1Database, ftsReconcileState).catch((e) =>
-                  console.error('[Bootstrap] KV fast-path: FTS reconciliation scheduling error:', e)
-                )
-              )
-            }
+            dispatchFtsReconcile(c, c.env.DB as D1Database, host)
             bootstrapComplete = true
             lastBootstrapFailureAt = 0
             return next()
@@ -640,14 +661,10 @@ export function bootstrapMiddleware(config: SonicJSConfig = {}, allPlugins?: Arr
           const cacheKv = (c.env as any).CACHE_KV as KVNamespace | undefined
           if (cacheKv) {
             await cacheKv.put(BOOTSTRAP_KV_KEY(host), '1', { expirationTtl: 86400 })
-            runInBackground(
-              c,
-              ensureFtsReconcileScheduled(cacheKv, host).catch((e) =>
-                console.error('[Bootstrap] Error scheduling FTS key reconciliation:', e)
-              )
-            )
           }
         } catch { /* KV write failure is non-fatal */ }
+        // Schedule/check D1-backed reconciliation with or without CACHE_KV.
+        dispatchFtsReconcile(c, c.env.DB as D1Database, host)
       } else {
         console.warn("[Bootstrap] System initialization completed WITH ERRORS — not caching the skip marker; the next request will retry.");
       }
@@ -753,10 +770,11 @@ async function isSystemSeedPresent(db: D1Database, requirePlugins: boolean): Pro
            (SELECT COUNT(*) FROM documents WHERE type_id = 'plugin' AND slug = 'core-auth'
               AND tenant_id = 'default' AND is_current_draft = 1 AND deleted_at IS NULL) AS auth,
            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts') AS fts,
-           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_keys') AS fts_keys`,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_keys') AS fts_keys,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_reconcile_state') AS fts_reconcile_state`,
       )
-      .first<{ roles: number; auth: number; fts: number; fts_keys: number }>();
-    if (!row || !row.roles || !row.fts || !row.fts_keys) return false;
+      .first<{ roles: number; auth: number; fts: number; fts_keys: number; fts_reconcile_state: number }>();
+    if (!row || !row.roles || !row.fts || !row.fts_keys || !row.fts_reconcile_state) return false;
     return !requirePlugins || row.auth > 0;
   } catch {
     return false;
@@ -773,15 +791,31 @@ export function resetBootstrap(complete?: boolean) {
   lastBootstrapFailureAt = 0;
   BOOTSTRAP_DEADLINE_MS = 20_000;
   BOOTSTRAP_BACKOFF_MS = 30_000;
+  FTS_RECONCILE_GRACE_MS = 5 * 60_000;
+  FTS_RECONCILE_RETRY_MS = 60_000;
+  FTS_RECONCILE_CLAIM_MS = 3 * 60_000;
+  FTS_RECONCILE_CHECK_INTERVAL_MS = 60_000;
+  lastFtsReconcileCheckAt = 0;
   lastSecurityBindings = null
   lastSecurityError = null
   securityWarned = false
 }
 
 /** Test-only: override bootstrap timing windows. Undone by resetBootstrap(). */
-export function _setBootstrapTimingForTests(timing: { waitMs?: number; retryBackoffMs?: number }) {
+export function _setBootstrapTimingForTests(timing: {
+  waitMs?: number;
+  retryBackoffMs?: number;
+  ftsReconcileGraceMs?: number;
+  ftsReconcileRetryMs?: number;
+  ftsReconcileClaimMs?: number;
+  ftsReconcileCheckMs?: number;
+}) {
   if (timing.waitMs !== undefined) BOOTSTRAP_DEADLINE_MS = timing.waitMs;
   if (timing.retryBackoffMs !== undefined) BOOTSTRAP_BACKOFF_MS = timing.retryBackoffMs;
+  if (timing.ftsReconcileGraceMs !== undefined) FTS_RECONCILE_GRACE_MS = timing.ftsReconcileGraceMs;
+  if (timing.ftsReconcileRetryMs !== undefined) FTS_RECONCILE_RETRY_MS = timing.ftsReconcileRetryMs;
+  if (timing.ftsReconcileClaimMs !== undefined) FTS_RECONCILE_CLAIM_MS = timing.ftsReconcileClaimMs;
+  if (timing.ftsReconcileCheckMs !== undefined) FTS_RECONCILE_CHECK_INTERVAL_MS = timing.ftsReconcileCheckMs;
 }
 
 /**

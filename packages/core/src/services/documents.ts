@@ -8,6 +8,7 @@ import type {
   QueryableField,
 } from '../schemas/document'
 import { DocumentProjection } from './document-projection'
+import { findFtsCleanupDocumentIds } from './fts-index'
 import { retryTransientD1 } from './d1-retry'
 
 const DEFAULT_MAX_VERSIONS = 50
@@ -144,7 +145,11 @@ export class DocumentsService {
     )
 
     const derivedInserts = this.projection.buildDerivedInsertStatements(doc, this.opts.queryableFields ?? [], now)
-    const ftsStmts = this.projection.buildFtsUpsertStatements(doc, this.opts.queryableFields ?? [])
+    const ftsStmts = await this.projection.buildFtsUpsertStatements(
+      doc,
+      this.opts.queryableFields ?? [],
+      { isNew: true },
+    )
 
     await retryTransientD1(() => this.db.batch([insertDoc, ...derivedInserts, ...ftsStmts]))
     return doc
@@ -204,6 +209,16 @@ export class DocumentsService {
       return this.updateInPlace(prevDraft, input, now, updatedBy)
     }
 
+    const prevFtsDeleteStatements = !prevIsPublished
+      ? await this.projection.buildFtsDeleteStatements(prevDraft.id)
+      : []
+    // newDoc carries a fresh id, so it cannot have an old-worker FTS row to clean up.
+    const newFtsUpsertStatements = await this.projection.buildFtsUpsertStatements(
+      newDoc,
+      this.opts.queryableFields ?? [],
+      { isNew: true },
+    )
+
     const statements: D1PreparedStatement[] = [
       // 1. Demote previous current draft FIRST (unique index: never two current drafts mid-batch).
       this.db.prepare('UPDATE documents SET is_current_draft = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
@@ -241,8 +256,8 @@ export class DocumentsService {
       ...this.projection.buildDerivedInsertStatements(newDoc, this.opts.queryableFields ?? [], now),
 
       // 4b. FTS: deindex the demoted prev draft if it became history (mirrors step 2); index the new draft.
-      ...(!prevIsPublished ? this.projection.buildFtsDeleteStatements(prevDraft.id) : []),
-      ...this.projection.buildFtsUpsertStatements(newDoc, this.opts.queryableFields ?? []),
+      ...prevFtsDeleteStatements,
+      ...newFtsUpsertStatements,
     ]
 
     // 5. Prune excess versions (beyond maxVersionsPerRoot), never the published or current-draft row,
@@ -312,7 +327,7 @@ export class DocumentsService {
       ...this.projection.buildDerivedDeleteStatements(updated.id),
       ...this.projection.buildDerivedInsertStatements(updated, this.opts.queryableFields ?? [], now),
       // FTS: reproject this draft row (is_published unchanged = false on the in-place path).
-      ...this.projection.buildFtsUpsertStatements(updated, this.opts.queryableFields ?? []),
+      ...(await this.projection.buildFtsUpsertStatements(updated, this.opts.queryableFields ?? [])),
     ]
 
     await retryTransientD1(() => this.db.batch(statements))
@@ -382,21 +397,21 @@ export class DocumentsService {
       if (prevPublishedRow.is_current_draft === 1) {
         // is_published cleared but the row stays the live draft → refresh its FTS row to is_published=0.
         statements.push(
-          ...this.projection.buildFtsUpsertStatements(
+          ...(await this.projection.buildFtsUpsertStatements(
             { ...rowToDocument(prevPublishedRow), isPublished: false, status: 'draft' },
             qf,
-          ),
+          )),
         )
       } else {
         // hard-deleted or demoted to history → deindex.
-        statements.push(...this.projection.buildFtsDeleteStatements(prevPublishedRow.id))
+        statements.push(...(await this.projection.buildFtsDeleteStatements(prevPublishedRow.id)))
       }
     }
     statements.push(
-      ...this.projection.buildFtsUpsertStatements(
+      ...(await this.projection.buildFtsUpsertStatements(
         { ...rowToDocument(targetRow), isPublished: true, status: 'published' },
         qf,
-      ),
+      )),
     )
 
     await retryTransientD1(() => this.db.batch(statements))
@@ -431,13 +446,13 @@ export class DocumentsService {
     // FTS: row is now is_published=0. Refresh it if it stays the live draft, else deindex.
     if (row.is_current_draft === 1) {
       statements.push(
-        ...this.projection.buildFtsUpsertStatements(
+        ...(await this.projection.buildFtsUpsertStatements(
           { ...rowToDocument(row), isPublished: false, status: 'draft' },
           this.opts.queryableFields ?? [],
-        ),
+        )),
       )
     } else {
-      statements.push(...this.projection.buildFtsDeleteStatements(documentId))
+      statements.push(...(await this.projection.buildFtsDeleteStatements(documentId)))
     }
 
     await retryTransientD1(() => this.db.batch(statements))
@@ -450,13 +465,14 @@ export class DocumentsService {
 
   async softDelete(documentId: string): Promise<void> {
     const now = Math.floor(Date.now() / 1000)
+    const ftsDelete = await this.projection.buildFtsDeleteStatements(documentId)
     // Deindex from FTS in the same batch so a soft-deleted doc leaves public search immediately (LA2).
     await retryTransientD1(() =>
       this.db.batch([
         this.db
           .prepare('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
           .bind(now, now, documentId, this.tenantId),
-        ...this.projection.buildFtsDeleteStatements(documentId),
+        ...ftsDelete,
       ]),
     )
   }
@@ -475,12 +491,17 @@ export class DocumentsService {
     if (docIds.length === 0) return
 
     const statements: D1PreparedStatement[] = []
+    const cleanupFtsIds = await findFtsCleanupDocumentIds(this.db, docIds)
 
     // Delete derived tables first (explicit; don't rely on FK cascade).
     for (const id of docIds) {
       statements.push(this.db.prepare('DELETE FROM document_facets WHERE document_id = ?').bind(id))
       statements.push(this.db.prepare('DELETE FROM document_references WHERE from_document_id = ?').bind(id))
-      statements.push(...this.projection.buildFtsDeleteStatements(id))
+      statements.push(
+        ...(await this.projection.buildFtsDeleteStatements(id, {
+          cleanupUnmapped: cleanupFtsIds.has(id),
+        })),
+      )
     }
 
     statements.push(this.db.prepare('DELETE FROM document_permissions WHERE root_id = ? AND tenant_id = ?').bind(rootId, tenantId))

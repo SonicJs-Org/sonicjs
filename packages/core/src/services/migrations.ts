@@ -2,6 +2,7 @@ import { D1Database } from '@cloudflare/workers-types'
 import { bundledMigrations } from '../db/migrations-bundle'
 import { ensureScalarSchema } from './document-scalar-schema'
 import { rebuildFtsKeyMap } from './fts-index'
+import { FTS_RECONCILE_STATE_TABLE_SQL } from './fts-reconcile-state'
 import type { QueryableField } from '../schemas/document'
 
 export interface Migration {
@@ -142,15 +143,18 @@ export class MigrationService {
 
   private async ensureFtsSchema(): Promise<void> {
     await this.ensureFtsTable()
-    if (await this.checkTablesExist(['documents_fts_keys'])) return
-
-    // Same shape and backfill as migration 0010. Adopt existing FTS rowids for live visible
-    // documents so current content, ranking, and row order are preserved; keep the newest duplicate
-    // per document_id and drop rows for missing/deleted/hidden documents or unaddressable ids.
-    // Batch atomically on D1 so a transient failure cannot leave an empty map behind; the minimal
-    // test adapters without batch() still repair sequentially.
-    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
-    await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
+    if (!(await this.checkTablesExist(['documents_fts_keys']))) {
+      // Same shape and backfill as migration 0010. Adopt existing FTS rowids for live visible
+      // documents so current content, ranking, and row order are preserved; keep the newest duplicate
+      // per document_id and drop rows for missing/deleted/hidden documents or unaddressable ids.
+      // Batch atomically on D1 so a transient failure cannot leave an empty map behind; the minimal
+      // test adapters without batch() still repair sequentially.
+      const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
+      await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
+    }
+    if (!(await this.checkTablesExist(['documents_fts_reconcile_state']))) {
+      await this.db.prepare(FTS_RECONCILE_STATE_TABLE_SQL).run()
+    }
   }
 
   private async hasDocumentLivenessColumns(): Promise<boolean> {

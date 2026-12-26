@@ -15,7 +15,7 @@ import type { D1Database } from '@cloudflare/workers-types'
 import type { Context } from 'hono'
 import { dispatchHookEvent } from '../plugins/hooks/dispatch-event'
 import type { HookActor } from '../plugins/hooks/catalog'
-import { prepareFtsBulkDeleteStatements } from '../services/fts-index'
+import { buildFtsBulkDeleteStatements } from '../services/fts-index'
 
 const apiContentCrudRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -412,15 +412,17 @@ apiContentCrudRoutes.delete('/:id', requireAuth(), requireRole(['admin', 'editor
 
       const now = Math.floor(Date.now() / 1000)
       await db.batch([
-        db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?")
-          .bind(now, now, id, tenantId),
         // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
-        // deleted doc leaves public search, resolving mapped rowids before removing the keys.
-        ...(await prepareFtsBulkDeleteStatements(
+        // deleted doc leaves public search. FTS cleanup runs before the UPDATE so its atomic health
+        // check sees pre-mutation liveness; healthy mappings stay rowid-lookup-only.
+        ...buildFtsBulkDeleteStatements(
           db,
           'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
           [id, tenantId],
-        )),
+          { tenantId },
+        ),
+        db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?")
+          .bind(now, now, id, tenantId),
       ])
       const cache = getCacheService(CACHE_CONFIGS.api!)
       await cache.invalidate('api:content-filtered:*')

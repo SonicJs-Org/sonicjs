@@ -8,7 +8,6 @@ import type {
   QueryableField,
 } from '../schemas/document'
 import { DocumentProjection } from './document-projection'
-import { findFtsCleanupDocumentIds } from './fts-index'
 import { retryTransientD1 } from './d1-retry'
 
 const DEFAULT_MAX_VERSIONS = 50
@@ -145,7 +144,7 @@ export class DocumentsService {
     )
 
     const derivedInserts = this.projection.buildDerivedInsertStatements(doc, this.opts.queryableFields ?? [], now)
-    const ftsStmts = await this.projection.buildFtsUpsertStatements(
+    const ftsStmts = this.projection.buildFtsUpsertStatements(
       doc,
       this.opts.queryableFields ?? [],
       { isNew: true },
@@ -210,16 +209,19 @@ export class DocumentsService {
     }
 
     const prevFtsDeleteStatements = !prevIsPublished
-      ? await this.projection.buildFtsDeleteStatements(prevDraft.id)
+      ? this.projection.buildFtsDeleteStatements(prevDraft.id, { tenantId: this.tenantId })
       : []
     // newDoc carries a fresh id, so it cannot have an old-worker FTS row to clean up.
-    const newFtsUpsertStatements = await this.projection.buildFtsUpsertStatements(
+    const newFtsUpsertStatements = this.projection.buildFtsUpsertStatements(
       newDoc,
       this.opts.queryableFields ?? [],
       { isNew: true },
     )
 
     const statements: D1PreparedStatement[] = [
+      // FTS cleanup evaluates the pre-mutation liveness of the demoted draft, so it runs first.
+      ...prevFtsDeleteStatements,
+
       // 1. Demote previous current draft FIRST (unique index: never two current drafts mid-batch).
       this.db.prepare('UPDATE documents SET is_current_draft = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
         .bind(now, prevDraft.id, this.tenantId),
@@ -255,8 +257,7 @@ export class DocumentsService {
       // 4. Materialize derived rows for new draft.
       ...this.projection.buildDerivedInsertStatements(newDoc, this.opts.queryableFields ?? [], now),
 
-      // 4b. FTS: deindex the demoted prev draft if it became history (mirrors step 2); index the new draft.
-      ...prevFtsDeleteStatements,
+      // 4b. FTS: index the new draft (the demoted prev draft was already deindexed above).
       ...newFtsUpsertStatements,
     ]
 
@@ -310,7 +311,14 @@ export class DocumentsService {
       updatedAt: now,
     }
 
+    const ftsStatements = this.projection.buildFtsUpsertStatements(
+      updated,
+      this.opts.queryableFields ?? [],
+    )
+
     const statements: D1PreparedStatement[] = [
+      // FTS cleanup runs before the document UPDATE so it sees the pre-mutation liveness state.
+      ...ftsStatements,
       // R5: 11 SET '?' + 2 WHERE '?' (id, tenant_id) = 13 binds, matching .bind() below.
       this.db.prepare(
         `UPDATE documents SET
@@ -326,8 +334,6 @@ export class DocumentsService {
       // R7: derived rows track the new data — delete then reinsert for this row.
       ...this.projection.buildDerivedDeleteStatements(updated.id),
       ...this.projection.buildDerivedInsertStatements(updated, this.opts.queryableFields ?? [], now),
-      // FTS: reproject this draft row (is_published unchanged = false on the in-place path).
-      ...(await this.projection.buildFtsUpsertStatements(updated, this.opts.queryableFields ?? [])),
     ]
 
     await retryTransientD1(() => this.db.batch(statements))
@@ -353,7 +359,35 @@ export class DocumentsService {
       .bind(targetRow.root_id, this.tenantId, documentId)
       .first<DocumentRow>()
 
-    const statements: D1PreparedStatement[] = []
+    const qf = this.opts.queryableFields ?? []
+    const ftsStatements: D1PreparedStatement[] = []
+    if (prevPublishedRow) {
+      if (prevPublishedRow.is_current_draft === 1) {
+        // is_published cleared but the row stays the live draft → refresh its FTS row to is_published=0.
+        ftsStatements.push(
+          ...this.projection.buildFtsUpsertStatements(
+            { ...rowToDocument(prevPublishedRow), isPublished: false, status: 'draft' },
+            qf,
+          ),
+        )
+      } else {
+        // hard-deleted or demoted to history → deindex.
+        ftsStatements.push(
+          ...this.projection.buildFtsDeleteStatements(prevPublishedRow.id, { tenantId: this.tenantId }),
+        )
+      }
+    }
+    ftsStatements.push(
+      ...this.projection.buildFtsUpsertStatements(
+        { ...rowToDocument(targetRow), isPublished: true, status: 'published' },
+        qf,
+      ),
+    )
+
+    const statements: D1PreparedStatement[] = [
+      // FTS cleanup checks pre-mutation liveness, so it must run before the document updates.
+      ...ftsStatements,
+    ]
 
     if (prevPublishedRow) {
       if (!this.versioning && prevPublishedRow.is_current_draft !== 1) {
@@ -388,31 +422,8 @@ export class DocumentsService {
     // Ensure derived rows exist for the target (they do if it was current draft; materialize if not).
     if (targetRow.is_current_draft !== 1) {
       const targetDoc = rowToDocument(targetRow)
-      statements.push(...this.projection.buildDerivedInsertStatements(targetDoc, this.opts.queryableFields ?? [], now))
+      statements.push(...this.projection.buildDerivedInsertStatements(targetDoc, qf, now))
     }
-
-    // FTS snapshots is_published, so reproject every row whose published state changed in this batch.
-    const qf = this.opts.queryableFields ?? []
-    if (prevPublishedRow) {
-      if (prevPublishedRow.is_current_draft === 1) {
-        // is_published cleared but the row stays the live draft → refresh its FTS row to is_published=0.
-        statements.push(
-          ...(await this.projection.buildFtsUpsertStatements(
-            { ...rowToDocument(prevPublishedRow), isPublished: false, status: 'draft' },
-            qf,
-          )),
-        )
-      } else {
-        // hard-deleted or demoted to history → deindex.
-        statements.push(...(await this.projection.buildFtsDeleteStatements(prevPublishedRow.id)))
-      }
-    }
-    statements.push(
-      ...(await this.projection.buildFtsUpsertStatements(
-        { ...rowToDocument(targetRow), isPublished: true, status: 'published' },
-        qf,
-      )),
-    )
 
     await retryTransientD1(() => this.db.batch(statements))
 
@@ -433,7 +444,18 @@ export class DocumentsService {
     if (!row) throw new Error(`Document ${documentId} not found`)
     if (!row.is_published) throw new Error(`Document ${documentId} is not published`)
 
+    // FTS: row is now is_published=0. Refresh it if it stays the live draft, else deindex.
+    // Cleanup check runs before the UPDATE so it sees the pre-mutation published/live state.
+    const ftsStatements =
+      row.is_current_draft === 1
+        ? this.projection.buildFtsUpsertStatements(
+            { ...rowToDocument(row), isPublished: false, status: 'draft' },
+            this.opts.queryableFields ?? [],
+          )
+        : this.projection.buildFtsDeleteStatements(documentId, { tenantId: this.tenantId })
+
     const statements: D1PreparedStatement[] = [
+      ...ftsStatements,
       this.db.prepare(`UPDATE documents SET is_published = 0, status = 'draft', updated_at = ? WHERE id = ?`)
         .bind(now, documentId),
     ]
@@ -441,18 +463,6 @@ export class DocumentsService {
     // If the unpublished row is not the current draft, remove its derived rows.
     if (row.is_current_draft !== 1) {
       statements.push(...this.projection.buildDerivedDeleteStatements(documentId))
-    }
-
-    // FTS: row is now is_published=0. Refresh it if it stays the live draft, else deindex.
-    if (row.is_current_draft === 1) {
-      statements.push(
-        ...(await this.projection.buildFtsUpsertStatements(
-          { ...rowToDocument(row), isPublished: false, status: 'draft' },
-          this.opts.queryableFields ?? [],
-        )),
-      )
-    } else {
-      statements.push(...(await this.projection.buildFtsDeleteStatements(documentId)))
     }
 
     await retryTransientD1(() => this.db.batch(statements))
@@ -465,14 +475,15 @@ export class DocumentsService {
 
   async softDelete(documentId: string): Promise<void> {
     const now = Math.floor(Date.now() / 1000)
-    const ftsDelete = await this.projection.buildFtsDeleteStatements(documentId)
+    const ftsDelete = this.projection.buildFtsDeleteStatements(documentId, { tenantId: this.tenantId })
     // Deindex from FTS in the same batch so a soft-deleted doc leaves public search immediately (LA2).
+    // FTS cleanup runs before the UPDATE so it sees the pre-mutation liveness state.
     await retryTransientD1(() =>
       this.db.batch([
+        ...ftsDelete,
         this.db
           .prepare('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
           .bind(now, now, documentId, this.tenantId),
-        ...ftsDelete,
       ]),
     )
   }
@@ -491,16 +502,17 @@ export class DocumentsService {
     if (docIds.length === 0) return
 
     const statements: D1PreparedStatement[] = []
-    const cleanupFtsIds = await findFtsCleanupDocumentIds(this.db, docIds)
 
-    // Delete derived tables first (explicit; don't rely on FK cascade).
+    // Delete derived tables first (explicit; don't rely on FK cascade). Erase must cover every
+    // version (deleted, hidden, historical), so it always includes the fallback FTS cleanup.
     for (const id of docIds) {
       statements.push(this.db.prepare('DELETE FROM document_facets WHERE document_id = ?').bind(id))
       statements.push(this.db.prepare('DELETE FROM document_references WHERE from_document_id = ?').bind(id))
       statements.push(
-        ...(await this.projection.buildFtsDeleteStatements(id, {
-          cleanupUnmapped: cleanupFtsIds.has(id),
-        })),
+        ...this.projection.buildFtsDeleteStatements(id, {
+          tenantId,
+          cleanupUnmapped: true,
+        }),
       )
     }
 

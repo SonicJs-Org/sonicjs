@@ -54,7 +54,7 @@ function makeContext(probe: Probe, opts: { failD1?: boolean } = {}) {
             bind() { return statement },
             first: async () => {
               if (opts.failD1) throw new Error('D1 unavailable')
-              return { n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1, fts_reconcile_state: 1 }
+              return { n: 1, roles: 1, auth: 1, fts: 1, fts_keys: 1, fts_reconcile_state: 1, fts_cleanup_queue: 1, fts_cleanup_trigger: 1 }
             },
             all: async () => ({ results: [] }),
             run: async () => ({}),

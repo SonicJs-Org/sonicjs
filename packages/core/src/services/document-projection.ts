@@ -5,8 +5,6 @@ import { extractSearchableText } from './searchable-text'
 import {
   buildFtsDeleteStatements as buildIndexedFtsDeleteStatements,
   buildFtsUpsertStatements as buildIndexedFtsUpsertStatements,
-  getFtsDeleteCleanupNeeded,
-  getFtsMappingState,
 } from './fts-index'
 
 // D1 hard limit: 100 bound parameters per statement. Keep under 90 for safety.
@@ -164,22 +162,24 @@ export class DocumentProjection {
    * insert the new FTS row with that same rowid. `doc` must carry the post-mutation flags (e.g.
    * is_published after publish), since the index snapshots is_published.
    *
-   * Existing documents are preflighted with an indexed key/rowid check. Only a missing or stale
-   * mapping (an old-worker rollout row) adds a guarded document_id fallback delete; healthy writes
-   * stay rowid-lookup-only. Brand-new documents pass `isNew` because they cannot have a prior row.
+   * The cleanup decision is an indexed SQL condition inside the same atomic batch as the write, so
+   * a rolling-deploy race cannot leave an old-worker row behind. Healthy writes insert no cleanup
+   * queue row and stay rowid-lookup-only. Brand-new documents pass `isNew` because they cannot
+   * have a prior row.
    */
-  async buildFtsUpsertStatements(
+  buildFtsUpsertStatements(
     doc: Document,
     queryableFields: QueryableField[],
     options: { isNew?: boolean } = {},
-  ): Promise<D1PreparedStatement[]> {
+  ): D1PreparedStatement[] {
     if (doc.deletedAt != null || !doc.visible) {
-      return this.buildFtsDeleteStatements(doc.id, { isNew: options.isNew })
+      return this.buildFtsDeleteStatements(doc.id, {
+        isNew: options.isNew,
+        tenantId: doc.tenantId,
+      })
     }
 
     const body = this.computeFtsBody(doc, queryableFields)
-    const cleanupUnmapped =
-      !options.isNew && (await getFtsMappingState(this.db, doc.id)) !== 'healthy'
     // R5: 10 columns / 10 binds — matches the 10-column documents_fts layout (migration 0009).
     return buildIndexedFtsUpsertStatements(
       this.db,
@@ -195,24 +195,21 @@ export class DocumentProjection {
         tenantId: doc.tenantId,
         isPublished: doc.isPublished,
       },
-      { cleanupUnmapped },
+      { isNew: options.isNew },
     )
   }
 
   /**
-   * Deindex a document (used on supersede-to-history, soft delete, and erase). A stale key or a
-   * missing key on a currently indexable document means an old worker may have left an unmapped
-   * row; include the fallback delete immediately instead of waiting for deferred reconciliation.
-   * A missing key on a never-indexed row (hidden draft/history) does not trigger a scan.
+   * Deindex a document (used on supersede-to-history, soft delete, and erase). The cleanup
+   * condition runs inside the same atomic batch as the document mutation so an old-worker row
+   * cannot slip in between a preflight check and the delete. Erase passes `cleanupUnmapped: true`
+   * to cover every version regardless of liveness.
    */
-  async buildFtsDeleteStatements(
+  buildFtsDeleteStatements(
     documentId: string,
-    options: { isNew?: boolean; cleanupUnmapped?: boolean } = {},
-  ): Promise<D1PreparedStatement[]> {
-    const cleanupUnmapped =
-      options.cleanupUnmapped ??
-      (!options.isNew && (await getFtsDeleteCleanupNeeded(this.db, documentId)))
-    return buildIndexedFtsDeleteStatements(this.db, documentId, { cleanupUnmapped })
+    options: { isNew?: boolean; cleanupUnmapped?: boolean; tenantId: string },
+  ): D1PreparedStatement[] {
+    return buildIndexedFtsDeleteStatements(this.db, documentId, options)
   }
 
   // Rebuild derived rows for all current-draft and published rows of a type.
@@ -242,7 +239,7 @@ export class DocumentProjection {
         statements.push(...this.buildDerivedDeleteStatements(doc.id))
         statements.push(...this.buildDerivedInsertStatements(doc, queryableFields, now))
         // Rebuild the FTS row too (idempotent upsert) — this is also the backfill primitive (T0.5).
-        statements.push(...(await this.buildFtsUpsertStatements(doc, queryableFields)))
+        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields))
       }
 
       if (statements.length > 0) {

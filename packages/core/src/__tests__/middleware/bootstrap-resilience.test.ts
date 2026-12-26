@@ -149,13 +149,13 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status, due_at FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toMatchObject({ status: 'due' }),
     )
     db.raw
-      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ? AND host = ?')
-      .run(Date.now() - 1, SONICJS_VERSION, '')
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
 
     resetBootstrap()
     const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
@@ -165,8 +165,8 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'done' }),
     )
 
@@ -184,13 +184,13 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'due' }),
     )
     db.raw
-      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ? AND host = ?')
-      .run(Date.now() - 1, SONICJS_VERSION, '')
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
 
     const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
     // Same isolate: bootstrapComplete stays true and the request takes the warm short-circuit.
@@ -200,8 +200,8 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'done' }),
     )
   })
@@ -212,13 +212,13 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'due' }),
     )
     db.raw
-      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ? AND host = ?')
-      .run(Date.now() - 1, SONICJS_VERSION, '')
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
 
     resetBootstrap()
     const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
@@ -228,8 +228,8 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'done' }),
     )
   })
@@ -242,13 +242,13 @@ describe('the KV fast path', () => {
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'due' }),
     )
     db.raw
-      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ? AND host = ?')
-      .run(Date.now() - 1, SONICJS_VERSION, '')
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
 
     const reconcile = vi
       .spyOn(MigrationService.prototype, 'reconcileFtsKeys')
@@ -259,8 +259,8 @@ describe('the KV fast path', () => {
     await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
     await vi.waitFor(() => {
       const row = db.raw
-        .prepare('SELECT status, due_at, claim_token FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-        .get(SONICJS_VERSION, '')
+        .prepare('SELECT status, due_at, claim_token FROM documents_fts_reconcile_state WHERE version = ?')
+        .get(SONICJS_VERSION)
       expect(row.status).toBe('due')
       expect(row.claim_token).toBeNull()
       expect(row.due_at).toBeGreaterThan(Date.now() - 1000)
@@ -277,15 +277,15 @@ describe('the KV fast path', () => {
     resetBootstrap()
     _setBootstrapTimingForTests({ ftsReconcileCheckMs: 0 })
     db.raw
-      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ? AND host = ?')
-      .run(Date.now() - 1, SONICJS_VERSION, '')
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
     await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
     await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(2))
     await vi.waitFor(() =>
       expect(
         db.raw
-          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ? AND host = ?')
-          .get(SONICJS_VERSION, ''),
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
       ).toEqual({ status: 'done' }),
     )
   })
@@ -304,6 +304,86 @@ describe('the KV fast path', () => {
         .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_reconcile_state'")
         .get().n,
     ).toBe(1)
+  })
+
+  it('keys reconciliation state by deployment identity instead of request host, and resets for a new deployment', async () => {
+    _setBootstrapTimingForTests({ ftsReconcileGraceMs: 0, ftsReconcileCheckMs: 0 })
+    const kv = makeKv()
+    const app = makeApp()
+    const envA = { DB: db, CACHE_KV: kv, DEPLOYMENT_ID: 'deploy-a' }
+    await app.request('/', { headers: { host: 'first.example' } }, envA)
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT deployment_id, status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toEqual({ deployment_id: 'deploy-a', status: 'done' })
+    })
+    const firstDueAt = db.raw
+      .prepare('SELECT due_at FROM documents_fts_reconcile_state WHERE version = ?')
+      .get(SONICJS_VERSION).due_at
+
+    const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
+
+    // A warm request on a different Host for the same deployment must not create another state row
+    // or reset the completed deadline.
+    await app.request('/', { headers: { host: 'untrusted.example' } }, envA)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reconcile).not.toHaveBeenCalled()
+    expect(
+      db.raw.prepare('SELECT COUNT(*) AS n FROM documents_fts_reconcile_state').get().n,
+    ).toBe(1)
+    expect(
+      db.raw
+        .prepare('SELECT deployment_id, status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+        .get(SONICJS_VERSION),
+    ).toEqual({ deployment_id: 'deploy-a', status: 'done', due_at: firstDueAt })
+
+    // A later rollout at the same package version resets the row to due and reconciles again.
+    _setBootstrapTimingForTests({ ftsReconcileGraceMs: 0, ftsReconcileCheckMs: 0 })
+    await app.request(
+      '/',
+      { headers: { host: 'untrusted.example' } },
+      { DB: db, CACHE_KV: kv, DEPLOYMENT_ID: 'deploy-b' },
+    )
+    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT deployment_id, status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toEqual({ deployment_id: 'deploy-b', status: 'done' })
+    })
+  })
+
+  it('re-arms a completed reconciliation after the cooldown when no deployment identity exists', async () => {
+    _setBootstrapTimingForTests({ ftsReconcileGraceMs: 0, ftsReconcileCheckMs: 0 })
+    const kv = makeKv()
+    const app = makeApp()
+    await app.request('/', {}, { DB: db, CACHE_KV: kv })
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT status FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toEqual({ status: 'done' })
+    })
+
+    const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
+    // Simulate the re-arm deadline elapsing.
+    db.raw
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
+    _setBootstrapTimingForTests({ ftsReconcileGraceMs: 0, ftsReconcileCheckMs: 0 })
+    await app.request('/', {}, { DB: db, CACHE_KV: kv })
+    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toMatchObject({ status: 'done', due_at: expect.any(Number) })
+    })
   })
 
   it('still takes the fast path over a seeded database', async () => {

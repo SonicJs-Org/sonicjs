@@ -56,14 +56,6 @@ WHERE rowid = (SELECT k.fts_rowid FROM documents_fts_keys k WHERE k.document_id 
 export const FTS_DELETE_KEY_BY_DOCUMENT_SQL =
   'DELETE FROM documents_fts_keys WHERE document_id = ?'
 
-/**
- * Fallback cleanup for an unmapped/stale row left by a pre-mapping worker. Only included when
- * the indexed preflight check below reports that this document has no healthy mapping, so
- * normal writes never scan documents_fts.
- */
-export const FTS_CLEANUP_BY_DOCUMENT_SQL =
-  'DELETE FROM documents_fts WHERE document_id = ?'
-
 export const FTS_INSERT_BY_DOCUMENT_SQL = `INSERT INTO documents_fts (
   rowid, title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published
 )
@@ -101,50 +93,45 @@ FROM documents_fts
 WHERE document_id IS NOT NULL AND document_id <> ''
 GROUP BY document_id`
 
-/** Indexed health lookup: returns a row only when the key points at the matching FTS row. */
-export const FTS_MAPPING_STATE_SQL = `SELECT k.document_id, f.rowid AS mapped_rowid, f.document_id AS mapped_document_id
-FROM documents_fts_keys k
-LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
-WHERE k.document_id = ?`
+/**
+ * Atomic fallback cleanup queue. A conditional INSERT into this normal table only produces a row
+ * when the indexed mapping health check says cleanup is needed. The trigger runs the unindexed
+ * `document_id` DELETE only for those inserted rows, so healthy writes never scan documents_fts.
+ * Because the INSERT and the document mutation share one D1 batch transaction, the decision
+ * cannot go stale between a preflight query and the batch.
+ */
+export const FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS documents_fts_cleanup_queue (
+  document_id TEXT PRIMARY KEY
+)`
+
+export const FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL = `CREATE TRIGGER IF NOT EXISTS documents_fts_cleanup_queue_delete_fts
+AFTER INSERT ON documents_fts_cleanup_queue
+BEGIN
+  DELETE FROM documents_fts WHERE document_id = NEW.document_id;
+  DELETE FROM documents_fts_cleanup_queue WHERE document_id = NEW.document_id;
+END`
+
+/** Unconditional fallback cleanup for erase: cover every selected version, even hidden/history. */
+export const FTS_QUEUE_CLEANUP_UNCONDITIONAL_SQL =
+  'INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id) VALUES (?)'
 
 /**
- * Single-document delete preflight. Returns needs_cleanup = 1 when either:
+ * Single-document conditional cleanup. Queues a row when either:
  *  - a key exists but points at a missing or foreign FTS row (old-worker rewrite), or
  *  - no key exists even though the document is currently indexable (an old worker created the
  *    document/FTS row during the rolling deploy without registering a key).
  *
  * A missing key on a never-indexed row (history version, hidden draft) is legitimate and does not
- * trigger the document_id fallback scan. All lookups are indexed.
+ * trigger the unindexed document_id fallback. All lookups here are indexed, and the condition is
+ * evaluated inside the mutation batch against pre-mutation document liveness.
  */
-export const FTS_DELETE_CLEANUP_CHECK_SQL = `SELECT (
-  EXISTS (
-    SELECT 1
-    FROM documents_fts_keys k
-    LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
-    WHERE k.document_id = ?
-      AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id)
-  )
-  OR (
-    NOT EXISTS (SELECT 1 FROM documents_fts_keys k WHERE k.document_id = ?)
-    AND EXISTS (
-      SELECT 1
-      FROM documents d
-      WHERE d.id = ?
-        AND d.deleted_at IS NULL
-        AND d.visible = 1
-        AND (d.is_current_draft = 1 OR d.is_published = 1)
-    )
-  )
-) AS needs_cleanup`
-
-/** Indexed cleanup lookup for a known set of document ids (stale keys or missing indexable keys). */
-export function buildFtsCleanupDocumentIdsSql(idCount: number): string {
-  const placeholders = Array.from({ length: idCount }, () => '?').join(',')
-  return `SELECT d.id
+export const FTS_QUEUE_CLEANUP_CHECK_SQL = `INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
+SELECT d.id
 FROM documents d
 LEFT JOIN documents_fts_keys k ON k.document_id = d.id
 LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
-WHERE d.id IN (${placeholders})
+WHERE d.id = ?
+  AND d.tenant_id = ?
   AND (
     (k.document_id IS NOT NULL AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id))
     OR (
@@ -154,37 +141,11 @@ WHERE d.id IN (${placeholders})
       AND (d.is_current_draft = 1 OR d.is_published = 1)
     )
   )`
-}
 
-/**
- * Check whether any document selected by an internal id subquery needs fallback cleanup: a stale
- * key mapping or an indexable document whose key is missing. Never-indexed history/hidden rows do
- * not trigger the scan. The subquery must return a single `id` column. Binds are supplied once.
- */
-export function buildUnhealthyFtsSelectionSql(documentIdSelectSql: string): string {
-  return `SELECT EXISTS (
-  SELECT 1
-  FROM (${documentIdSelectSql}) selected
-  WHERE EXISTS (
-    SELECT 1
-    FROM documents_fts_keys k
-    LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
-    WHERE k.document_id = selected.id
-      AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id)
-  )
-  OR (
-    NOT EXISTS (SELECT 1 FROM documents_fts_keys k WHERE k.document_id = selected.id)
-    AND EXISTS (
-      SELECT 1
-      FROM documents d
-      WHERE d.id = selected.id
-        AND d.deleted_at IS NULL
-        AND d.visible = 1
-        AND (d.is_current_draft = 1 OR d.is_published = 1)
-    )
-  )
-) AS unhealthy`
-}
+export const FTS_MAPPING_STATE_SQL = `SELECT k.document_id, f.rowid AS mapped_rowid, f.document_id AS mapped_document_id
+FROM documents_fts_keys k
+LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
+WHERE k.document_id = ?`
 
 export type FtsMappingState = 'healthy' | 'stale' | 'missing'
 
@@ -202,20 +163,42 @@ export interface FtsIndexRow {
 }
 
 export interface FtsWriteOptions {
-  /** Prepend a document_id fallback delete when an old worker may have left an unmapped row. */
+  /** Brand-new document: it cannot have an old-worker FTS row, so skip the cleanup check. */
+  isNew?: boolean
+  /** Force the unindexed fallback cleanup (erase covers every version regardless of liveness). */
   cleanupUnmapped?: boolean
 }
 
-/** Repair a stale key, ensure one exists, delete the prior mapped row, then insert with that rowid. */
+export interface FtsDeleteOptions extends FtsWriteOptions {
+  /** Tenant used by the indexed cleanup check against `documents`. */
+  tenantId: string
+}
+
+/**
+ * Build the atomic fallback cleanup statement. It queues either conditionally (indexed health
+ * check evaluated inside the batch) or unconditionally for erase.
+ */
+function buildSingleCleanupStatement(
+  db: D1Database,
+  documentId: string,
+  tenantId: string,
+  options: { isNew?: boolean; cleanupUnmapped?: boolean },
+): D1PreparedStatement[] {
+  if (options.cleanupUnmapped) {
+    return [db.prepare(FTS_QUEUE_CLEANUP_UNCONDITIONAL_SQL).bind(documentId)]
+  }
+  if (options.isNew) return []
+  return [db.prepare(FTS_QUEUE_CLEANUP_CHECK_SQL).bind(documentId, tenantId)]
+}
+
+/** Repair a stale key, ensure one exists, delete any prior mapped row, then insert with that rowid. */
 export function buildFtsUpsertStatements(
   db: D1Database,
   row: FtsIndexRow,
   options: FtsWriteOptions = {},
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = []
-  if (options.cleanupUnmapped) {
-    statements.push(db.prepare(FTS_CLEANUP_BY_DOCUMENT_SQL).bind(row.documentId))
-  }
+  statements.push(...buildSingleCleanupStatement(db, row.documentId, row.tenantId, options))
   statements.push(
     db.prepare(FTS_REPAIR_KEY_SQL).bind(row.documentId),
     db.prepare(FTS_ENSURE_KEY_SQL).bind(row.documentId),
@@ -236,16 +219,16 @@ export function buildFtsUpsertStatements(
   return statements
 }
 
-/** Remove a document's FTS row by mapped rowid, then drop its key. Order matters. */
+/** Remove any old-worker rows, then the mapped FTS row by rowid, then drop its key. */
 export function buildFtsDeleteStatements(
   db: D1Database,
   documentId: string,
-  options: FtsWriteOptions = {},
+  options: FtsDeleteOptions,
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = []
-  if (options.cleanupUnmapped) {
-    statements.push(db.prepare(FTS_CLEANUP_BY_DOCUMENT_SQL).bind(documentId))
-  }
+  statements.push(
+    ...buildSingleCleanupStatement(db, documentId, options.tenantId, options),
+  )
   statements.push(
     db.prepare(FTS_DELETE_BY_DOCUMENT_SQL).bind(documentId, documentId),
     db.prepare(FTS_DELETE_KEY_BY_DOCUMENT_SQL).bind(documentId),
@@ -258,17 +241,43 @@ export function buildFtsDeleteStatements(
  * SELECT returning document ids (`id`) and may contain placeholders. Each statement references
  * the fragment once through a bound CTE so a 50-root admin delete stays within D1's 100-parameter
  * statement limit.
+ *
+ * The cleanup statement queues selected ids whose mapping is unhealthy (or every selected id when
+ * `cleanupUnmapped` is true for erase). The conditional form takes one extra bind for the tenant
+ * predicate on the `documents` health read; the unconditional form takes only the select binds.
  */
-export function buildFtsBulkDeleteSql(documentIdSelectSql: string): {
+export function buildFtsBulkDeleteSql(
+  documentIdSelectSql: string,
+  options: { cleanupUnmapped?: boolean } = {},
+): {
   cleanup: string
   fts: string
   keys: string
 } {
   const cte = `WITH selected(id) AS (${documentIdSelectSql})`
+  const cleanup = options.cleanupUnmapped
+    ? `${cte}
+INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
+SELECT id FROM selected`
+    : `${cte}
+INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
+SELECT d.id
+FROM documents d
+JOIN selected s ON s.id = d.id
+LEFT JOIN documents_fts_keys k ON k.document_id = d.id
+LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
+WHERE d.tenant_id = ?
+  AND (
+    (k.document_id IS NOT NULL AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id))
+    OR (
+      k.document_id IS NULL
+      AND d.deleted_at IS NULL
+      AND d.visible = 1
+      AND (d.is_current_draft = 1 OR d.is_published = 1)
+    )
+  )`
   return {
-    cleanup: `${cte}
-DELETE FROM documents_fts
-WHERE document_id IN (SELECT id FROM selected)`,
+    cleanup,
     fts: `${cte}
 DELETE FROM documents_fts
 WHERE rowid IN (
@@ -283,25 +292,24 @@ DELETE FROM documents_fts_keys WHERE document_id IN (SELECT id FROM selected)`,
 }
 
 /**
- * Build the bulk-deindex statements. The optional cleanup statement must execute first, then the
- * guarded FTS delete, then the key delete. Every statement binds `binds` exactly once.
+ * Build the bulk-deindex statements. The cleanup queue INSERT must execute first (before any
+ * liveness UPDATE), then the guarded FTS delete, then the key delete.
  */
 export function buildFtsBulkDeleteStatements(
   db: D1Database,
   documentIdSelectSql: string,
   binds: unknown[],
-  options: FtsWriteOptions = {},
+  options: FtsDeleteOptions,
 ): D1PreparedStatement[] {
-  const sql = buildFtsBulkDeleteSql(documentIdSelectSql)
-  const statements: D1PreparedStatement[] = []
-  if (options.cleanupUnmapped) {
-    statements.push(db.prepare(sql.cleanup).bind(...binds))
-  }
-  statements.push(
+  const sql = buildFtsBulkDeleteSql(documentIdSelectSql, {
+    cleanupUnmapped: options.cleanupUnmapped,
+  })
+  const cleanupBinds = options.cleanupUnmapped ? binds : [...binds, options.tenantId]
+  return [
+    db.prepare(sql.cleanup).bind(...cleanupBinds),
     db.prepare(sql.fts).bind(...binds),
     db.prepare(sql.keys).bind(...binds),
-  )
-  return statements
+  ]
 }
 
 export async function getFtsMappingState(db: D1Database, documentId: string): Promise<FtsMappingState> {
@@ -311,69 +319,6 @@ export async function getFtsMappingState(db: D1Database, documentId: string): Pr
     .first<{ document_id: string; mapped_rowid: number | null; mapped_document_id: string | null }>()
   if (!row) return 'missing'
   return row.mapped_rowid !== null && row.mapped_document_id === documentId ? 'healthy' : 'stale'
-}
-
-/** True when deleting this document should also run the guarded document_id fallback delete. */
-export async function getFtsDeleteCleanupNeeded(
-  db: D1Database,
-  documentId: string,
-): Promise<boolean> {
-  const row = await db
-    .prepare(FTS_DELETE_CLEANUP_CHECK_SQL)
-    .bind(documentId, documentId, documentId)
-    .first<{ needs_cleanup: number }>()
-  return !!row?.needs_cleanup
-}
-
-/**
- * Return the subset of ids that need the guarded fallback delete: stale keys, or missing keys on
- * currently indexable documents. Used by erase to preflight a root's versions in one read per
- * chunk rather than querying per id.
- */
-export async function findFtsCleanupDocumentIds(
-  db: D1Database,
-  documentIds: string[],
-): Promise<Set<string>> {
-  const cleanup = new Set<string>()
-  const unique = [...new Set(documentIds)].filter(Boolean)
-  for (let i = 0; i < unique.length; i += 80) {
-    const chunk = unique.slice(i, i + 80)
-    const result = await db
-      .prepare(buildFtsCleanupDocumentIdsSql(chunk.length))
-      .bind(...chunk)
-      .all<{ id: string }>()
-    for (const row of result.results ?? []) cleanup.add(row.id)
-  }
-  return cleanup
-}
-
-/** True when any selected document has no healthy key/FTS row pair. */
-export async function ftsBulkSelectionNeedsCleanup(
-  db: D1Database,
-  documentIdSelectSql: string,
-  binds: unknown[],
-): Promise<boolean> {
-  const row = await db
-    .prepare(buildUnhealthyFtsSelectionSql(documentIdSelectSql))
-    .bind(...binds)
-    .first<{ unhealthy: number }>()
-  return !!row?.unhealthy
-}
-
-/**
- * Preflight the selected documents with indexed lookups, then build the bulk deindex statements
- * with a guarded fallback cleanup only when an old worker left an unhealthy mapping behind.
- */
-export async function prepareFtsBulkDeleteStatements(
-  db: D1Database,
-  documentIdSelectSql: string,
-  binds: unknown[],
-  options: FtsWriteOptions = {},
-): Promise<D1PreparedStatement[]> {
-  const cleanupUnmapped =
-    options.cleanupUnmapped ??
-    (await ftsBulkSelectionNeedsCleanup(db, documentIdSelectSql, binds))
-  return buildFtsBulkDeleteStatements(db, documentIdSelectSql, binds, { cleanupUnmapped })
 }
 
 export interface FtsKeyRebuildOptions {

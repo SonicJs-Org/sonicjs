@@ -1,7 +1,11 @@
 import { D1Database } from '@cloudflare/workers-types'
 import { bundledMigrations } from '../db/migrations-bundle'
 import { ensureScalarSchema } from './document-scalar-schema'
-import { rebuildFtsKeyMap } from './fts-index'
+import {
+  rebuildFtsKeyMap,
+  FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL,
+  FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL,
+} from './fts-index'
 import { FTS_RECONCILE_STATE_TABLE_SQL } from './fts-reconcile-state'
 import type { QueryableField } from '../schemas/document'
 
@@ -123,10 +127,10 @@ export class MigrationService {
    * install that upgrades `@sonicjs-cms/core` without running `wrangler d1 migrations apply`
    * would otherwise brick every write with "no such table: documents_fts" or
    * "no such table: documents_fts_keys". These idempotent self-heals close that upgrade gap.
-   * On a DB with both tables present this only runs the two table-existence probes.
+   * On a DB with the tables present this only runs table/trigger existence probes.
    */
-  private async ensureFtsTable(): Promise<void> {
-    if (!(await this.checkTablesExist(['documents_fts']))) {
+  private async ensureFtsTable(strict = false): Promise<void> {
+    if (!(await this.checkTablesExist(['documents_fts'], { strict }))) {
       // 10-column layout — MUST match 0009 exactly (positional bm25 weights; see the migration header).
       await this.db
         .prepare(
@@ -155,11 +159,32 @@ export class MigrationService {
     if (!(await this.checkTablesExist(['documents_fts_reconcile_state']))) {
       await this.db.prepare(FTS_RECONCILE_STATE_TABLE_SQL).run()
     }
+    await this.ensureFtsCleanupQueue()
   }
 
-  private async hasDocumentLivenessColumns(): Promise<boolean> {
+  private async ensureFtsCleanupQueue(strict = false): Promise<void> {
+    if (!(await this.checkTablesExist(['documents_fts_cleanup_queue'], { strict }))) {
+      await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL).run()
+    }
+    let hasTrigger: unknown
+    try {
+      hasTrigger = await this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'",
+        )
+        .first()
+    } catch (error) {
+      if (strict) throw error
+      hasTrigger = null
+    }
+    if (!hasTrigger) {
+      await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL).run()
+    }
+  }
+
+  private async hasDocumentLivenessColumns(strict = false): Promise<boolean> {
     for (const column of ['deleted_at', 'visible', 'is_current_draft', 'is_published']) {
-      if (!(await this.checkColumnExists('documents', column))) return false
+      if (!(await this.checkColumnExists('documents', column, { strict }))) return false
     }
     return true
   }
@@ -171,9 +196,12 @@ export class MigrationService {
    * and preserves surviving content/rowids/ranking.
    */
   async reconcileFtsKeys(): Promise<void> {
-    if (!(await this.checkTablesExist(['documents']))) return
-    await this.ensureFtsTable()
-    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
+    // Strict probes: an absent table/column means "nothing to reconcile", but a transient query
+    // error must throw so bootstrap's error handler schedules a retry instead of recording done.
+    if (!(await this.checkTablesExist(['documents'], { strict: true }))) return
+    await this.ensureFtsTable(true)
+    await this.ensureFtsCleanupQueue(true)
+    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns(true)
     await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
   }
 
@@ -203,7 +231,10 @@ export class MigrationService {
   /**
    * Check if specific tables exist in the database
    */
-  private async checkTablesExist(tableNames: string[]): Promise<boolean> {
+  private async checkTablesExist(
+    tableNames: string[],
+    options: { strict?: boolean } = {},
+  ): Promise<boolean> {
     try {
       for (const tableName of tableNames) {
         const result = await this.db.prepare(
@@ -216,6 +247,7 @@ export class MigrationService {
       }
       return true
     } catch (error) {
+      if (options.strict) throw error
       return false
     }
   }
@@ -223,7 +255,11 @@ export class MigrationService {
   /**
    * Check if a specific column exists in a table
    */
-  private async checkColumnExists(tableName: string, columnName: string): Promise<boolean> {
+  private async checkColumnExists(
+    tableName: string,
+    columnName: string,
+    options: { strict?: boolean } = {},
+  ): Promise<boolean> {
     try {
       const result = await this.db.prepare(
         `SELECT * FROM pragma_table_info(?) WHERE name = ?`
@@ -231,6 +267,7 @@ export class MigrationService {
 
       return !!result
     } catch (error) {
+      if (options.strict) throw error
       return false
     }
   }

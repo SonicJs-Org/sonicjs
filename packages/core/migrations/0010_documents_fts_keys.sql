@@ -10,13 +10,20 @@
 -- and the existing content/ranking stays byte-for-byte intact. Duplicate document_ids (possible
 -- only from inconsistent old writes) retain the newest row (MAX(rowid)); null/empty document_ids
 -- are unaddressable and are removed.
+--
+-- The key table is rebuilt from the current FTS rows before any deletion. `INSERT OR IGNORE`
+-- alone would retain a stale key (for example a key pointing at an old rowid after a pre-mapping
+-- worker rewrote the row), and the cleanup delete below would then remove the document's valid
+-- newer FTS row.
 
 CREATE TABLE IF NOT EXISTS documents_fts_keys (
   fts_rowid INTEGER PRIMARY KEY,
   document_id TEXT NOT NULL UNIQUE
 );
 
-INSERT OR IGNORE INTO documents_fts_keys (fts_rowid, document_id)
+DELETE FROM documents_fts_keys;
+
+INSERT INTO documents_fts_keys (fts_rowid, document_id)
 SELECT MAX(rowid), document_id
 FROM documents_fts
 WHERE document_id IS NOT NULL AND document_id <> ''

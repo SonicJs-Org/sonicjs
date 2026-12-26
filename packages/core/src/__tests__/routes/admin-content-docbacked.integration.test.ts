@@ -16,6 +16,7 @@ vi.mock('../../middleware/auth', () => ({
 import adminContentRoutes from '../../routes/admin-content'
 import { getCollectionRegistry, resetCollectionRegistry } from '../../services/collection-registry'
 import { registerCollections } from '../../services/collection-loader'
+import { DocumentsService } from '../../services/documents'
 
 const BLOG_SCHEMA = JSON.stringify({
   type: 'object',
@@ -340,14 +341,73 @@ describe('admin-content Option B (document-backed blog_post) — integration', (
     }
   })
 
-  it('D33: bulk delete soft-deletes document-backed roots', async () => {
+  it('D33: bulk delete soft-deletes document-backed roots and deindexes every version', async () => {
     await createPost('del-a')
     await createPost('del-b')
+    await createPost('del-control')
     const ids = ['del-a', 'del-b'].map(rootOf)
+    const controlRootId = rootOf('del-control')
+    const controlDocId = db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').get(controlRootId).id
+    // Give del-a a second, unpublished draft version with its own document id while the
+    // published root stays indexed: both versions must be deindexed by the bulk action.
+    const draft = await new DocumentsService(db, {
+      tenantId: 'default',
+      versioning: true,
+      queryableFields: [{ name: 'content', kind: 'fulltext' }],
+    }).saveDraft(ids[0], { title: 'Post del-a draft', slug: 'del-a', data: { content: 'draft version' } }, 'u1')
+    expect(draft.id).not.toBe(ids[0])
+    const rootADocIds = db.raw
+      .prepare('SELECT id FROM documents WHERE root_id = ?')
+      .all(ids[0])
+      .map((r: any) => r.id)
+    expect(rootADocIds).toContain(ids[0])
+    expect(rootADocIds).toContain(draft.id)
+    expect(new Set(rootADocIds).size).toBeGreaterThanOrEqual(2)
+
+    const docIds = ids.flatMap((rootId) =>
+      db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').all(rootId).map((r: any) => r.id),
+    )
+    for (const docId of docIds) {
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n, `fts missing for ${docId}`).toBe(1)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n, `key missing for ${docId}`).toBe(1)
+    }
+
     expect((await bulk('delete', ids)).status).toBe(200)
     for (const id of ids) {
-      expect(db.raw.prepare("SELECT COUNT(*) n FROM documents WHERE root_id=? AND deleted_at IS NOT NULL").get(id).n).toBeGreaterThan(0)
+      const versions = db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id = ?').all(id)
+      expect(versions.length, `versions for ${id}`).toBeGreaterThan(0)
+      for (const version of versions) {
+        expect(version.deleted_at, `version not soft-deleted for ${id}`).not.toBeNull()
+      }
     }
+    for (const docId of docIds) {
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n, `fts stale for ${docId}`).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n, `key stale for ${docId}`).toBe(0)
+    }
+    // Unselected similar root is untouched: document row, FTS row, and key all survive.
+    expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id = ?').get(controlRootId).deleted_at).toBeNull()
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(controlDocId).n).toBe(1)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(controlDocId).n).toBe(1)
+  })
+
+  it('single delete soft-deletes the root and deindexes FTS through its rowid mapping', async () => {
+    await createPost('del-one')
+    await createPost('del-one-control')
+    const rootId = rootOf('del-one')
+    const controlRootId = rootOf('del-one-control')
+    const docId = db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').get(rootId).id
+    const controlDocId = db.raw.prepare('SELECT id FROM documents WHERE root_id = ?').get(controlRootId).id
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(1)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(1)
+
+    const res = await app.request(`/admin/content/${rootId}`, { method: 'DELETE' })
+    expect([200, 302]).toContain(res.status)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(docId).n).toBe(0)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(docId).n).toBe(0)
+    // Unselected similar root is untouched.
+    expect(db.raw.prepare('SELECT deleted_at FROM documents WHERE root_id = ?').get(controlRootId).deleted_at).toBeNull()
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(controlDocId).n).toBe(1)
+    expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?').get(controlDocId).n).toBe(1)
   })
 })
 

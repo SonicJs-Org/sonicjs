@@ -2,6 +2,11 @@ import { D1Database } from '@cloudflare/workers-types'
 import { nanoid } from 'nanoid'
 import type { Document, QueryableField, DocumentRow } from '../schemas/document'
 import { extractSearchableText } from './searchable-text'
+import {
+  buildFtsDeleteStatements as buildIndexedFtsDeleteStatements,
+  buildFtsEraseStatements as buildIndexedFtsEraseStatements,
+  buildFtsUpsertStatements as buildIndexedFtsUpsertStatements,
+} from './fts-index'
 
 // D1 hard limit: 100 bound parameters per statement. Keep under 90 for safety.
 const MAX_PARAMS = 90
@@ -134,10 +139,11 @@ export class DocumentProjection {
 
   // ─── Full-text projection (documents_fts) ─────────────────────────────────
   // The FTS index is one more write-time projection alongside facets/references (spike Q6), keyed by
-  // document_id. Callers in DocumentsService fold these statements into the same atomic db.batch as the
-  // document row write, so the index can never silently diverge. Visibility/soft-delete is kept native
-  // (no query JOIN): a soft-deleted or visible=0 row emits the DELETE only, so the index holds only live,
-  // visible rows and the public query filters on is_published/tenant_id directly (LA2).
+  // document_id in its content columns and addressed by rowid for writes. Callers in DocumentsService
+  // fold these statements into the same atomic db.batch as the document row write, so the index can
+  // never silently diverge. Visibility/soft-delete is kept native (no query JOIN): a soft-deleted or
+  // visible=0 row emits the DELETE only, so the index holds only live, visible rows and the public
+  // query filters on is_published/tenant_id directly (LA2).
 
   /** Render a document's declared `kind:'fulltext'` fields to the plain text indexed into `body`. */
   private computeFtsBody(doc: Document, queryableFields: QueryableField[]): string {
@@ -152,43 +158,68 @@ export class DocumentProjection {
   }
 
   /**
-   * Upsert a document's FTS row to match its CURRENT state. Always DELETEs the existing row first
-   * (idempotent re-index), then INSERTs only if the row is live + visible. `doc` must carry the
-   * post-mutation flags (e.g. is_published after publish), since the index snapshots is_published.
+   * Upsert a document's FTS row to match its CURRENT state. The rowid mapping makes the delete an
+   * indexed lookup: ensure the document's key, delete any prior FTS row by its mapped rowid, then
+   * insert the new FTS row with that same rowid. `doc` must carry the post-mutation flags (e.g.
+   * is_published after publish), since the index snapshots is_published.
+   *
+   * The cleanup decision is an indexed SQL condition inside the same atomic batch as the write, so
+   * a rolling-deploy race cannot leave an old-worker row behind. Missing keys are cleaned before an
+   * inactive row becomes indexable (publish/visibility transition); healthy mapped writes insert no
+   * cleanup queue row and stay rowid-lookup-only. Brand-new documents pass `isNew` because they
+   * cannot have a prior row; reindex backfills pass `skipCleanup` and let reconciliation handle
+   * legacy unmapped duplicates.
    */
-  buildFtsUpsertStatements(doc: Document, queryableFields: QueryableField[]): D1PreparedStatement[] {
-    const statements: D1PreparedStatement[] = [
-      this.db.prepare('DELETE FROM documents_fts WHERE document_id = ?').bind(doc.id),
-    ]
-    if (doc.deletedAt == null && doc.visible) {
-      const body = this.computeFtsBody(doc, queryableFields)
-      // R5: 10 columns / 10 binds — matches the 10-column documents_fts layout (migration 0009).
-      statements.push(
-        this.db
-          .prepare(
-            `INSERT INTO documents_fts (title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published)
-             VALUES (?,?,?,?,?,?,?,?,?,?)`,
-          )
-          .bind(
-            doc.title ?? '',
-            doc.slug ?? '',
-            body,
-            doc.id,
-            doc.typeId,
-            doc.status,
-            doc.createdAt,
-            doc.updatedAt,
-            doc.tenantId,
-            doc.isPublished ? 1 : 0,
-          ),
-      )
+  buildFtsUpsertStatements(
+    doc: Document,
+    queryableFields: QueryableField[],
+    options: { isNew?: boolean; skipCleanup?: boolean } = {},
+  ): D1PreparedStatement[] {
+    if (doc.deletedAt != null || !doc.visible) {
+      return this.buildFtsDeleteStatements(doc.id, {
+        isNew: options.isNew,
+        skipCleanup: options.skipCleanup,
+        tenantId: doc.tenantId,
+      })
     }
-    return statements
+
+    const body = this.computeFtsBody(doc, queryableFields)
+    // R5: 10 columns / 10 binds — matches the 10-column documents_fts layout (migration 0009).
+    return buildIndexedFtsUpsertStatements(
+      this.db,
+      {
+        documentId: doc.id,
+        title: doc.title ?? '',
+        slug: doc.slug ?? '',
+        body,
+        typeId: doc.typeId,
+        status: doc.status,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        tenantId: doc.tenantId,
+        isPublished: doc.isPublished,
+      },
+      { isNew: options.isNew, skipCleanup: options.skipCleanup },
+    )
   }
 
-  /** Deindex a document (used on supersede-to-history, soft delete, and erase). */
-  buildFtsDeleteStatements(documentId: string): D1PreparedStatement[] {
-    return [this.db.prepare('DELETE FROM documents_fts WHERE document_id = ?').bind(documentId)]
+  /**
+   * Deindex a document (used on supersede-to-history, soft delete, and single-row delete). The
+   * cleanup condition runs inside the same atomic batch as the document mutation so an old-worker
+   * row cannot slip in between a preflight check and the delete.
+   */
+  buildFtsDeleteStatements(
+    documentId: string,
+    options: { isNew?: boolean; skipCleanup?: boolean; tenantId: string },
+  ): D1PreparedStatement[] {
+    return buildIndexedFtsDeleteStatements(this.db, documentId, options)
+  }
+
+  /** Set-based erase cleanup: one unindexed FTS scan for every selected root in this batch. */
+  buildFtsEraseStatements(rootIds: string[], tenantId: string): D1PreparedStatement[] {
+    const placeholders = rootIds.map(() => '?').join(',')
+    const select = `SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${placeholders})`
+    return buildIndexedFtsEraseStatements(this.db, select, [tenantId, ...rootIds])
   }
 
   // Rebuild derived rows for all current-draft and published rows of a type.
@@ -218,7 +249,8 @@ export class DocumentProjection {
         statements.push(...this.buildDerivedDeleteStatements(doc.id))
         statements.push(...this.buildDerivedInsertStatements(doc, queryableFields, now))
         // Rebuild the FTS row too (idempotent upsert) — this is also the backfill primitive (T0.5).
-        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields))
+        // Skip legacy fallback scans across the whole type; reconciliation removes duplicate rows.
+        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields, { skipCleanup: true }))
       }
 
       if (statements.length > 0) {

@@ -18,6 +18,7 @@ import { DocumentPermissionsService } from '../services/document-permissions'
 import { RbacService } from '../services/rbac'
 import { recordCatalogRequest, scheduleKvWrite } from '../plugins/cache/services/catalog'
 import { getAndConsumeStale } from '../plugins/cache/services/swr'
+import { buildFtsBulkDeleteStatements } from '../services/fts-index'
 
 // Anonymous principal = unauthenticated request. Authenticated users (even with role 'public')
 // must pass isAllowed so the document ACL is enforced — not just is_published.
@@ -1440,9 +1441,18 @@ apiRoutes.delete('/:collection/:id', requireAuth(), requireRole(['admin', 'edito
     }
 
     const now = Math.floor(Date.now() / 1000)
-    await db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = 'default'").bind(now, now, id).run()
-    // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS so the deleted doc leaves public search.
-    await db.prepare("DELETE FROM documents_fts WHERE document_id IN (SELECT id FROM documents WHERE root_id = ? AND tenant_id = 'default')").bind(id).run()
+    await db.batch([
+      // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
+      // deleted doc leaves public search. FTS cleanup runs before the UPDATE so its atomic health
+      // check sees pre-mutation liveness; healthy mappings stay rowid-lookup-only.
+      ...buildFtsBulkDeleteStatements(
+        db,
+        "SELECT id FROM documents WHERE root_id = ? AND tenant_id = 'default'",
+        [id],
+        { tenantId: 'default' },
+      ),
+      db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = 'default'").bind(now, now, id),
+    ])
     const cache = getCacheService(CACHE_CONFIGS.api!)
     // Deliberately no SWR stash here — `getAndConsumeStale` would hand the value this write
     // just retired to the next reader, with no revalidation behind it. See services/swr.ts.

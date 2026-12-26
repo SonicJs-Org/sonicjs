@@ -23,6 +23,9 @@ const DOC_MIGRATIONS = [
   '0007_two_factor_required.sql',
   '0008_documents_list_index.sql',
   '0009_documents_fts.sql',
+  '0010_documents_fts_keys.sql',
+  '0011_documents_fts_reconcile_state.sql',
+  '0012_documents_fts_cleanup_queue.sql',
 ]
 
 // better-sqlite3 only accepts numbers/strings/bigints/buffers/null. Coerce the values the

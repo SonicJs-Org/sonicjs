@@ -21,6 +21,7 @@ import { createDocumentSchema } from '../schemas/document'
 import type { DocumentType, Permission, QueryableField } from '../schemas/document'
 import { contentWriteRefusal } from './content-write-access'
 import { loadCollectionConfigs, getVisibleCollections } from '../services/collection-loader'
+import { buildFtsBulkDeleteStatements } from '../services/fts-index'
 
 // All-view count cap: count at most this many pages beyond the current offset (see the All-view branch).
 const ALL_VIEW_COUNT_WINDOW_PAGES = 10
@@ -403,9 +404,19 @@ async function softDeleteDocumentRoot(c: Context, db: D1Database, tenantId: stri
     await makeDocService(db, docDelType, tenantId).erase(rootId, tenantId)
   } else {
     const now = Math.floor(Date.now() / 1000)
-    await db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?").bind(now, now, rootId, tenantId).run()
-    // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS so the deleted doc leaves public search.
-    await db.prepare("DELETE FROM documents_fts WHERE document_id IN (SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?)").bind(rootId, tenantId).run()
+    // Raw deleted_at UPDATE bypasses DocumentProjection — deindex FTS in the same batch so the
+    // deleted doc leaves public search. FTS cleanup runs before the UPDATE so its atomic health
+    // check evaluates pre-mutation liveness, and healthy mappings stay rowid-lookup-only.
+    await db.batch([
+      ...buildFtsBulkDeleteStatements(
+        db,
+        'SELECT id FROM documents WHERE root_id = ? AND tenant_id = ?',
+        [rootId, tenantId],
+        { tenantId },
+      ),
+      db.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND tenant_id = ?")
+        .bind(now, now, rootId, tenantId),
+    ])
   }
   await getCacheService(CACHE_CONFIGS.content!).invalidate('content:list:*')
   const apiCacheDel = getCacheService(CACHE_CONFIGS.api!)
@@ -2022,22 +2033,26 @@ adminContentRoutes.post('/bulk-action', async (c) => {
     }
     if (docRoots.length > 0) {
       if (action === 'delete') {
-        for (const [rootId, docType] of piiTypes) await makeDocService(db, docType, tenantId).erase(rootId, tenantId)
+        const piiRootIds = [...piiTypes.keys()]
+        if (piiRootIds.length > 0) {
+          await new DocumentsService(db, { tenantId }).eraseRoots(piiRootIds, tenantId)
+        }
         // Soft-delete every version row of each root (mirror the single-row DELETE). Seconds (D29).
         const softRoots = docRoots.filter(r => !piiTypes.has(r.root_id))
         if (softRoots.length > 0) {
           const nowSec = Math.floor(now / 1000)
           const dph = softRoots.map(() => '?').join(',')
-          await db
-            .prepare(`UPDATE documents SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND root_id IN (${dph})`)
-            .bind(nowSec, nowSec, tenantId, ...softRoots.map(r => r.root_id))
-            .run()
-          // This raw deleted_at UPDATE bypasses DocumentProjection, so deindex FTS explicitly — else the
-          // deleted docs linger in public keyword search (documents_fts is keyed by each version's id).
-          await db
-            .prepare(`DELETE FROM documents_fts WHERE document_id IN (SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${dph}))`)
-            .bind(tenantId, ...softRoots.map(r => r.root_id))
-            .run()
+          const rootIds = softRoots.map(r => r.root_id)
+          const idSelect = `SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${dph})`
+          await db.batch([
+            // This raw deleted_at UPDATE bypasses DocumentProjection, so deindex FTS explicitly — else the
+            // deleted docs linger in public keyword search. FTS cleanup runs before the UPDATE so its
+            // atomic health check sees pre-mutation liveness; healthy mappings stay rowid-lookup-only.
+            ...buildFtsBulkDeleteStatements(db, idSelect, [tenantId, ...rootIds], { tenantId }),
+            db
+              .prepare(`UPDATE documents SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND root_id IN (${dph})`)
+              .bind(nowSec, nowSec, tenantId, ...rootIds),
+          ])
         }
       } else {
         // publish / draft → run through DocumentsService so the published flag, prev-published

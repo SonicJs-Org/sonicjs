@@ -1,6 +1,12 @@
 import { D1Database } from '@cloudflare/workers-types'
 import { bundledMigrations } from '../db/migrations-bundle'
 import { ensureScalarSchema } from './document-scalar-schema'
+import {
+  rebuildFtsKeyMap,
+  FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL,
+  FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL,
+} from './fts-index'
+import { FTS_RECONCILE_STATE_TABLE_SQL } from './fts-reconcile-state'
 import type { QueryableField } from '../schemas/document'
 
 export interface Migration {
@@ -113,29 +119,90 @@ export class MigrationService {
   }
 
   /**
-   * Ensure the `documents_fts` FTS5 index exists (migration 0009).
+   * Ensure the `documents_fts` FTS5 index exists (migration 0009) and that its document-id ->
+   * rowid map exists (migration 0010).
    *
-   * Every DocumentsService write folds an unconditional `DELETE FROM documents_fts` into its batch, so
-   * the table is a hard dependency of ALL document writes — not just search. An existing install that
-   * upgrades `@sonicjs-cms/core` past 0005 but has not yet run `wrangler d1 migrations apply` would
-   * otherwise brick every write (content, media, api-key mint, audit log) with "no such table:
-   * documents_fts". This idempotent self-heal (same DDL as 0005, `IF NOT EXISTS`) closes that upgrade
-   * gap; on a DB that already ran 0005 it is a no-op. New rows are indexed on write; pre-existing rows
-   * enter the index via an admin reindex or scripts/backfill-fts.ts.
+   * Every DocumentsService write addresses `documents_fts` by rowid through
+   * `documents_fts_keys`, and the table is a hard dependency of ALL document writes. An existing
+   * install that upgrades `@sonicjs-cms/core` without running `wrangler d1 migrations apply`
+   * would otherwise brick every write with "no such table: documents_fts" or
+   * "no such table: documents_fts_keys". These idempotent self-heals close that upgrade gap.
+   * On a DB with the tables present this only runs table/trigger existence probes.
    */
+  private async ensureFtsTable(strict = false): Promise<void> {
+    if (!(await this.checkTablesExist(['documents_fts'], { strict }))) {
+      // 10-column layout — MUST match 0009 exactly (positional bm25 weights; see the migration header).
+      await this.db
+        .prepare(
+          `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+             title, slug, body,
+             document_id UNINDEXED, type_id UNINDEXED, status UNINDEXED,
+             created_at UNINDEXED, updated_at UNINDEXED, tenant_id UNINDEXED, is_published UNINDEXED,
+             tokenize = 'porter unicode61 remove_diacritics 2'
+           )`,
+        )
+        .run()
+    }
+  }
+
   private async ensureFtsSchema(): Promise<void> {
-    if (await this.checkTablesExist(['documents_fts'])) return
-    // 10-column layout — MUST match 0005 exactly (positional bm25 weights; see the migration header).
-    await this.db
-      .prepare(
-        `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
-           title, slug, body,
-           document_id UNINDEXED, type_id UNINDEXED, status UNINDEXED,
-           created_at UNINDEXED, updated_at UNINDEXED, tenant_id UNINDEXED, is_published UNINDEXED,
-           tokenize = 'porter unicode61 remove_diacritics 2'
-         )`,
-      )
-      .run()
+    await this.ensureFtsTable()
+    if (!(await this.checkTablesExist(['documents_fts_keys']))) {
+      // Same shape and backfill as migration 0010. Adopt existing FTS rowids for live visible
+      // documents so current content, ranking, and row order are preserved; keep the newest duplicate
+      // per document_id and drop rows for missing/deleted/hidden documents or unaddressable ids.
+      // Batch atomically on D1 so a transient failure cannot leave an empty map behind; the minimal
+      // test adapters without batch() still repair sequentially.
+      const pruneInactiveDocuments = await this.hasDocumentLivenessColumns()
+      await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
+    }
+    if (!(await this.checkTablesExist(['documents_fts_reconcile_state']))) {
+      await this.db.prepare(FTS_RECONCILE_STATE_TABLE_SQL).run()
+    }
+    await this.ensureFtsCleanupQueue()
+  }
+
+  private async ensureFtsCleanupQueue(strict = false): Promise<void> {
+    if (!(await this.checkTablesExist(['documents_fts_cleanup_queue'], { strict }))) {
+      await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL).run()
+    }
+    let hasTrigger: unknown
+    try {
+      hasTrigger = await this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'",
+        )
+        .first()
+    } catch (error) {
+      if (strict) throw error
+      hasTrigger = null
+    }
+    if (!hasTrigger) {
+      await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL).run()
+    }
+  }
+
+  private async hasDocumentLivenessColumns(strict = false): Promise<boolean> {
+    for (const column of ['deleted_at', 'visible', 'is_current_draft', 'is_published']) {
+      if (!(await this.checkColumnExists('documents', column, { strict }))) return false
+    }
+    return true
+  }
+
+  /**
+   * Rebuild the document_id -> FTS rowid map from the actual FTS rows. Run after a deploy window
+   * where old workers may have written documents_fts without maintaining documents_fts_keys.
+   * Drops rows whose document is no longer live/visible, keeps the newest row per document_id,
+   * and preserves surviving content/rowids/ranking.
+   */
+  async reconcileFtsKeys(): Promise<void> {
+    // Strict probes: an absent table/column means "nothing to reconcile", but a transient query
+    // error must throw so bootstrap's error handler schedules a retry instead of recording done.
+    if (!(await this.checkTablesExist(['documents'], { strict: true }))) return
+    await this.ensureFtsTable(true)
+    await this.ensureFtsCleanupQueue(true)
+    const pruneInactiveDocuments = await this.hasDocumentLivenessColumns(true)
+    await rebuildFtsKeyMap(this.db, { createTable: true, pruneInactiveDocuments })
   }
 
   /**
@@ -164,7 +231,10 @@ export class MigrationService {
   /**
    * Check if specific tables exist in the database
    */
-  private async checkTablesExist(tableNames: string[]): Promise<boolean> {
+  private async checkTablesExist(
+    tableNames: string[],
+    options: { strict?: boolean } = {},
+  ): Promise<boolean> {
     try {
       for (const tableName of tableNames) {
         const result = await this.db.prepare(
@@ -177,6 +247,7 @@ export class MigrationService {
       }
       return true
     } catch (error) {
+      if (options.strict) throw error
       return false
     }
   }
@@ -184,7 +255,11 @@ export class MigrationService {
   /**
    * Check if a specific column exists in a table
    */
-  private async checkColumnExists(tableName: string, columnName: string): Promise<boolean> {
+  private async checkColumnExists(
+    tableName: string,
+    columnName: string,
+    options: { strict?: boolean } = {},
+  ): Promise<boolean> {
     try {
       const result = await this.db.prepare(
         `SELECT * FROM pragma_table_info(?) WHERE name = ?`
@@ -192,6 +267,7 @@ export class MigrationService {
 
       return !!result
     } catch (error) {
+      if (options.strict) throw error
       return false
     }
   }

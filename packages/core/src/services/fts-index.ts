@@ -51,10 +51,16 @@ WHERE document_id = ?
 
 export const FTS_DELETE_BY_DOCUMENT_SQL = `DELETE FROM documents_fts
 WHERE rowid = (SELECT k.fts_rowid FROM documents_fts_keys k WHERE k.document_id = ?)
-  AND document_id = ?`
+  AND document_id = ?
+  AND tenant_id = ?`
 
-export const FTS_DELETE_KEY_BY_DOCUMENT_SQL =
-  'DELETE FROM documents_fts_keys WHERE document_id = ?'
+export const FTS_DELETE_KEY_BY_DOCUMENT_SQL = `DELETE FROM documents_fts_keys
+WHERE document_id = ?
+  AND EXISTS (
+    SELECT 1 FROM documents d
+    WHERE d.id = documents_fts_keys.document_id
+      AND d.tenant_id = ?
+  )`
 
 export const FTS_INSERT_BY_DOCUMENT_SQL = `INSERT INTO documents_fts (
   rowid, title, slug, body, document_id, type_id, status, created_at, updated_at, tenant_id, is_published
@@ -111,19 +117,16 @@ BEGIN
   DELETE FROM documents_fts_cleanup_queue WHERE document_id = NEW.document_id;
 END`
 
-/** Unconditional fallback cleanup for erase: cover every selected version, even hidden/history. */
-export const FTS_QUEUE_CLEANUP_UNCONDITIONAL_SQL =
-  'INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id) VALUES (?)'
-
 /**
- * Single-document conditional cleanup. Queues a row when either:
+ * Single-document conditional cleanup for delete/hide paths. Queues a row when either:
  *  - a key exists but points at a missing or foreign FTS row (old-worker rewrite), or
- *  - no key exists even though the document is currently indexable (an old worker created the
- *    document/FTS row during the rolling deploy without registering a key).
+ *  - no key exists even though the row is (or was, before deletion) indexable: visible current
+ *    draft / published.
  *
- * A missing key on a never-indexed row (history version, hidden draft) is legitimate and does not
- * trigger the unindexed document_id fallback. All lookups here are indexed, and the condition is
- * evaluated inside the mutation batch against pre-mutation document liveness.
+ * Leaving `deleted_at` out of the missing-key predicate lets a retried delete clean an old-worker
+ * row that an earlier raw `deleted_at` update left unmapped. A missing key on a never-indexed row
+ * (history version, hidden draft) is legitimate and does not trigger the unindexed fallback. All
+ * lookups here are indexed, and the condition runs inside the mutation batch before liveness changes.
  */
 export const FTS_QUEUE_CLEANUP_CHECK_SQL = `INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
 SELECT d.id
@@ -136,10 +139,28 @@ WHERE d.id = ?
     (k.document_id IS NOT NULL AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id))
     OR (
       k.document_id IS NULL
-      AND d.deleted_at IS NULL
       AND d.visible = 1
       AND (d.is_current_draft = 1 OR d.is_published = 1)
     )
+  )`
+
+/**
+ * Single-document conditional cleanup for upserts. Every upsert is writing an indexable row, so a
+ * missing key is unhealthy regardless of the pre-mutation liveness flags. This covers a history or
+ * hidden row becoming published/visible in the same batch, where an old worker may have left an
+ * unmapped row behind. Healthy mapped writes still queue nothing and avoid the unindexed fallback.
+ */
+export const FTS_QUEUE_CLEANUP_UPSERT_CHECK_SQL = `INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
+SELECT d.id
+FROM documents d
+LEFT JOIN documents_fts_keys k ON k.document_id = d.id
+LEFT JOIN documents_fts f ON f.rowid = k.fts_rowid
+WHERE d.id = ?
+  AND d.tenant_id = ?
+  AND (
+    k.document_id IS NULL
+    OR f.rowid IS NULL
+    OR f.document_id IS NOT k.document_id
   )`
 
 export const FTS_MAPPING_STATE_SQL = `SELECT k.document_id, f.rowid AS mapped_rowid, f.document_id AS mapped_document_id
@@ -165,30 +186,29 @@ export interface FtsIndexRow {
 export interface FtsWriteOptions {
   /** Brand-new document: it cannot have an old-worker FTS row, so skip the cleanup check. */
   isNew?: boolean
-  /** Force the unindexed fallback cleanup (erase covers every version regardless of liveness). */
-  cleanupUnmapped?: boolean
+  /** Skip conditional fallback cleanup (reindex backfills rely on reconciliation for legacy rows). */
+  skipCleanup?: boolean
 }
 
 export interface FtsDeleteOptions extends FtsWriteOptions {
-  /** Tenant used by the indexed cleanup check against `documents`. */
+  /** Tenant used by the indexed cleanup check and mapped deletes against `documents`. */
   tenantId: string
 }
 
 /**
- * Build the atomic fallback cleanup statement. It queues either conditionally (indexed health
- * check evaluated inside the batch) or unconditionally for erase.
+ * Build the atomic conditional fallback cleanup statement. The indexed health check is evaluated
+ * inside the batch; it queues a row only when cleanup is needed, so healthy writes never scan FTS.
  */
 function buildSingleCleanupStatement(
   db: D1Database,
   documentId: string,
   tenantId: string,
-  options: { isNew?: boolean; cleanupUnmapped?: boolean },
+  options: FtsWriteOptions,
+  kind: 'upsert' | 'delete',
 ): D1PreparedStatement[] {
-  if (options.cleanupUnmapped) {
-    return [db.prepare(FTS_QUEUE_CLEANUP_UNCONDITIONAL_SQL).bind(documentId)]
-  }
-  if (options.isNew) return []
-  return [db.prepare(FTS_QUEUE_CLEANUP_CHECK_SQL).bind(documentId, tenantId)]
+  if (options.isNew || options.skipCleanup) return []
+  const sql = kind === 'upsert' ? FTS_QUEUE_CLEANUP_UPSERT_CHECK_SQL : FTS_QUEUE_CLEANUP_CHECK_SQL
+  return [db.prepare(sql).bind(documentId, tenantId)]
 }
 
 /** Repair a stale key, ensure one exists, delete any prior mapped row, then insert with that rowid. */
@@ -198,11 +218,13 @@ export function buildFtsUpsertStatements(
   options: FtsWriteOptions = {},
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = []
-  statements.push(...buildSingleCleanupStatement(db, row.documentId, row.tenantId, options))
+  statements.push(
+    ...buildSingleCleanupStatement(db, row.documentId, row.tenantId, options, 'upsert'),
+  )
   statements.push(
     db.prepare(FTS_REPAIR_KEY_SQL).bind(row.documentId),
     db.prepare(FTS_ENSURE_KEY_SQL).bind(row.documentId),
-    db.prepare(FTS_DELETE_BY_DOCUMENT_SQL).bind(row.documentId, row.documentId),
+    db.prepare(FTS_DELETE_BY_DOCUMENT_SQL).bind(row.documentId, row.documentId, row.tenantId),
     db.prepare(FTS_INSERT_BY_DOCUMENT_SQL).bind(
       row.title,
       row.slug,
@@ -227,11 +249,11 @@ export function buildFtsDeleteStatements(
 ): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = []
   statements.push(
-    ...buildSingleCleanupStatement(db, documentId, options.tenantId, options),
+    ...buildSingleCleanupStatement(db, documentId, options.tenantId, options, 'delete'),
   )
   statements.push(
-    db.prepare(FTS_DELETE_BY_DOCUMENT_SQL).bind(documentId, documentId),
-    db.prepare(FTS_DELETE_KEY_BY_DOCUMENT_SQL).bind(documentId),
+    db.prepare(FTS_DELETE_BY_DOCUMENT_SQL).bind(documentId, documentId, options.tenantId),
+    db.prepare(FTS_DELETE_KEY_BY_DOCUMENT_SQL).bind(documentId, options.tenantId),
   )
   return statements
 }
@@ -242,24 +264,18 @@ export function buildFtsDeleteStatements(
  * the fragment once through a bound CTE so a 50-root admin delete stays within D1's 100-parameter
  * statement limit.
  *
- * The cleanup statement queues selected ids whose mapping is unhealthy (or every selected id when
- * `cleanupUnmapped` is true for erase). The conditional form takes one extra bind for the tenant
- * predicate on the `documents` health read; the unconditional form takes only the select binds.
+ * The cleanup statement queues selected ids whose mapping is unhealthy. It takes one extra bind for
+ * the tenant predicate on the `documents` health read.
  */
 export function buildFtsBulkDeleteSql(
   documentIdSelectSql: string,
-  options: { cleanupUnmapped?: boolean } = {},
 ): {
   cleanup: string
   fts: string
   keys: string
 } {
   const cte = `WITH selected(id) AS (${documentIdSelectSql})`
-  const cleanup = options.cleanupUnmapped
-    ? `${cte}
-INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
-SELECT id FROM selected`
-    : `${cte}
+  const cleanup = `${cte}
 INSERT OR IGNORE INTO documents_fts_cleanup_queue (document_id)
 SELECT d.id
 FROM documents d
@@ -271,7 +287,6 @@ WHERE d.tenant_id = ?
     (k.document_id IS NOT NULL AND (f.rowid IS NULL OR f.document_id IS NOT k.document_id))
     OR (
       k.document_id IS NULL
-      AND d.deleted_at IS NULL
       AND d.visible = 1
       AND (d.is_current_draft = 1 OR d.is_published = 1)
     )
@@ -299,16 +314,32 @@ export function buildFtsBulkDeleteStatements(
   db: D1Database,
   documentIdSelectSql: string,
   binds: unknown[],
-  options: FtsDeleteOptions,
+  options: { tenantId: string },
 ): D1PreparedStatement[] {
-  const sql = buildFtsBulkDeleteSql(documentIdSelectSql, {
-    cleanupUnmapped: options.cleanupUnmapped,
-  })
-  const cleanupBinds = options.cleanupUnmapped ? binds : [...binds, options.tenantId]
+  const sql = buildFtsBulkDeleteSql(documentIdSelectSql)
   return [
-    db.prepare(sql.cleanup).bind(...cleanupBinds),
+    db.prepare(sql.cleanup).bind(...binds, options.tenantId),
     db.prepare(sql.fts).bind(...binds),
     db.prepare(sql.keys).bind(...binds),
+  ]
+}
+
+/**
+ * Set-based unconditional FTS cleanup for hard erase. It covers every selected version, including
+ * hidden/historical rows and unmapped old-worker rows, with one unindexed documents_fts scan for
+ * the whole batch instead of one scan per queued document id.
+ */
+export function buildFtsEraseStatements(
+  db: D1Database,
+  documentIdSelectSql: string,
+  binds: unknown[],
+): D1PreparedStatement[] {
+  const cte = `WITH selected(id) AS (${documentIdSelectSql})`
+  return [
+    db.prepare(`${cte}
+DELETE FROM documents_fts WHERE document_id IN (SELECT id FROM selected)`).bind(...binds),
+    db.prepare(`${cte}
+DELETE FROM documents_fts_keys WHERE document_id IN (SELECT id FROM selected)`).bind(...binds),
   ]
 }
 

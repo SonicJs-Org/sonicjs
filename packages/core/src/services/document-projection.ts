@@ -4,6 +4,7 @@ import type { Document, QueryableField, DocumentRow } from '../schemas/document'
 import { extractSearchableText } from './searchable-text'
 import {
   buildFtsDeleteStatements as buildIndexedFtsDeleteStatements,
+  buildFtsEraseStatements as buildIndexedFtsEraseStatements,
   buildFtsUpsertStatements as buildIndexedFtsUpsertStatements,
 } from './fts-index'
 
@@ -163,18 +164,21 @@ export class DocumentProjection {
    * is_published after publish), since the index snapshots is_published.
    *
    * The cleanup decision is an indexed SQL condition inside the same atomic batch as the write, so
-   * a rolling-deploy race cannot leave an old-worker row behind. Healthy writes insert no cleanup
-   * queue row and stay rowid-lookup-only. Brand-new documents pass `isNew` because they cannot
-   * have a prior row.
+   * a rolling-deploy race cannot leave an old-worker row behind. Missing keys are cleaned before an
+   * inactive row becomes indexable (publish/visibility transition); healthy mapped writes insert no
+   * cleanup queue row and stay rowid-lookup-only. Brand-new documents pass `isNew` because they
+   * cannot have a prior row; reindex backfills pass `skipCleanup` and let reconciliation handle
+   * legacy unmapped duplicates.
    */
   buildFtsUpsertStatements(
     doc: Document,
     queryableFields: QueryableField[],
-    options: { isNew?: boolean } = {},
+    options: { isNew?: boolean; skipCleanup?: boolean } = {},
   ): D1PreparedStatement[] {
     if (doc.deletedAt != null || !doc.visible) {
       return this.buildFtsDeleteStatements(doc.id, {
         isNew: options.isNew,
+        skipCleanup: options.skipCleanup,
         tenantId: doc.tenantId,
       })
     }
@@ -195,21 +199,27 @@ export class DocumentProjection {
         tenantId: doc.tenantId,
         isPublished: doc.isPublished,
       },
-      { isNew: options.isNew },
+      { isNew: options.isNew, skipCleanup: options.skipCleanup },
     )
   }
 
   /**
-   * Deindex a document (used on supersede-to-history, soft delete, and erase). The cleanup
-   * condition runs inside the same atomic batch as the document mutation so an old-worker row
-   * cannot slip in between a preflight check and the delete. Erase passes `cleanupUnmapped: true`
-   * to cover every version regardless of liveness.
+   * Deindex a document (used on supersede-to-history, soft delete, and single-row delete). The
+   * cleanup condition runs inside the same atomic batch as the document mutation so an old-worker
+   * row cannot slip in between a preflight check and the delete.
    */
   buildFtsDeleteStatements(
     documentId: string,
-    options: { isNew?: boolean; cleanupUnmapped?: boolean; tenantId: string },
+    options: { isNew?: boolean; skipCleanup?: boolean; tenantId: string },
   ): D1PreparedStatement[] {
     return buildIndexedFtsDeleteStatements(this.db, documentId, options)
+  }
+
+  /** Set-based erase cleanup: one unindexed FTS scan for every selected root in this batch. */
+  buildFtsEraseStatements(rootIds: string[], tenantId: string): D1PreparedStatement[] {
+    const placeholders = rootIds.map(() => '?').join(',')
+    const select = `SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${placeholders})`
+    return buildIndexedFtsEraseStatements(this.db, select, [tenantId, ...rootIds])
   }
 
   // Rebuild derived rows for all current-draft and published rows of a type.
@@ -239,7 +249,8 @@ export class DocumentProjection {
         statements.push(...this.buildDerivedDeleteStatements(doc.id))
         statements.push(...this.buildDerivedInsertStatements(doc, queryableFields, now))
         // Rebuild the FTS row too (idempotent upsert) — this is also the backfill primitive (T0.5).
-        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields))
+        // Skip legacy fallback scans across the whole type; reconciliation removes duplicate rows.
+        statements.push(...this.buildFtsUpsertStatements(doc, queryableFields, { skipCleanup: true }))
       }
 
       if (statements.length > 0) {

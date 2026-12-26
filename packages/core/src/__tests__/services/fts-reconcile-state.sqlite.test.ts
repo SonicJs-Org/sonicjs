@@ -116,6 +116,29 @@ describe('durable D1 FTS reconciliation state', () => {
     expect(await claimFtsReconcile(db, VERSION, 'rearmed', 100_000, 101_000)).toBe(true)
   })
 
+  it('keeps a deployment-identified run done when no rearm deadline is set', async () => {
+    await scheduleFtsReconcile(db, VERSION, DEPLOYMENT, 1_000, 100)
+    expect(await claimFtsReconcile(db, VERSION, 'owner', 1_000, 2_000)).toBe(true)
+    expect(await completeFtsReconcile(db, VERSION, 'owner', 2_500, null)).toBe(true)
+    expect(stateRow()).toMatchObject({
+      status: 'done',
+      due_at: null,
+      claim_token: null,
+      claim_until: null,
+    })
+    expect(await getFtsReconcileState(db, VERSION)).toEqual({
+      deployment_id: DEPLOYMENT,
+      status: 'done',
+      due_at: null,
+      claim_until: null,
+    })
+    // A later rollout with a new deployment identity resets the row to due; the same deployment
+    // stays suppressed even far in the future.
+    expect(await claimFtsReconcile(db, VERSION, 'later', Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)).toBe(false)
+    await scheduleFtsReconcile(db, VERSION, 'deployment-b', 3_000, 2_600)
+    expect(await claimFtsReconcile(db, VERSION, 'new-deploy', 3_000, 4_000)).toBe(true)
+  })
+
   it('returns a failed run to due with a durable retry deadline and ownership check', async () => {
     await scheduleFtsReconcile(db, VERSION, DEPLOYMENT, 1_000, 100)
     expect(await claimFtsReconcile(db, VERSION, 'owner', 1_000, 2_000)).toBe(true)

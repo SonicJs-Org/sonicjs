@@ -1,4 +1,4 @@
-import { test, expect } from './fixtures'
+import { test, expect, uniqueTestId } from './fixtures'
 import { loginAsAdmin } from './utils/test-helpers'
 
 /**
@@ -155,37 +155,49 @@ test.describe('FTS5 lexical search @api', () => {
   })
 
   test('updating and republishing removes old content and leaves exactly one result', async ({ page }) => {
-    const oldMarker = `narwhal${Date.now()}`
-    const newMarker = `puffin${Date.now()}`
-    const { rootId, id: oldId } = await createBlogPost(page.request, oldMarker)
-    await publish(page.request, oldId)
-    await expectDocInSearch(page.request, oldMarker, oldId, 'old published content should appear before update')
+    let rootId: string | null = null
+    try {
+      // FTS5 treats hyphens as token boundaries; strip them so each UUID marker stays one term.
+      const oldMarker = uniqueTestId('narwhal').replace(/-/g, '')
+      const newMarker = uniqueTestId('puffin').replace(/-/g, '')
+      const created = await createBlogPost(page.request, oldMarker)
+      rootId = created.rootId
+      const oldId = created.id
+      await publish(page.request, oldId)
+      await expectDocInSearch(page.request, oldMarker, oldId, 'old published content should appear before update')
 
-    const update = await page.request.put(`/admin/documents/${rootId}`, {
-      headers: JSON_HEADERS,
-      data: {
-        title: `Searchable ${newMarker} Post`,
+      const update = await page.request.put(`/admin/documents/${rootId}`, {
+        headers: JSON_HEADERS,
         data: {
           title: `Searchable ${newMarker} Post`,
-          content: `body about ${newMarker}`,
-          author: 'admin',
-          difficulty: 'beginner',
+          slug: `searchable-${newMarker}`,
+          data: {
+            title: `Searchable ${newMarker} Post`,
+            content: `body about ${newMarker}`,
+            author: 'admin',
+            difficulty: 'beginner',
+          },
         },
-      },
-    })
-    expect(update.ok(), `update failed: ${update.status()} ${await update.text()}`).toBeTruthy()
-    const newId = (await update.json()).data.id as string
-    expect(newId).not.toBe(oldId)
+      })
+      expect(update.ok(), `update failed: ${update.status()} ${await update.text()}`).toBeTruthy()
+      const newId = (await update.json()).data.id as string
+      expect(newId).not.toBe(oldId)
 
-    await publish(page.request, newId)
-    await expectDocInSearch(page.request, newMarker, newId, 'republished content should be searchable')
-    await expect.poll(
-      async () => (await search(page.request, oldMarker)).results.length,
-      { message: 'old content must not remain searchable after republish', timeout: 6000, intervals: [500, 1000, 2000] },
-    ).toBe(0)
-    const newData = await search(page.request, newMarker)
-    expect(newData.results.map((r) => r.id)).toEqual([newId])
-    expect(newData.total).toBe(1)
+      await publish(page.request, newId)
+      await expectDocInSearch(page.request, newMarker, newId, 'republished content should be searchable')
+      await expect.poll(
+        async () => (await search(page.request, oldMarker)).results.length,
+        { message: 'old content must not remain searchable after republish', timeout: 6000, intervals: [500, 1000, 2000] },
+      ).toBe(0)
+      const newData = await search(page.request, newMarker)
+      expect(newData.results.map((r) => r.id)).toEqual([newId])
+      expect(newData.total).toBe(1)
+    } finally {
+      if (rootId) {
+        const cleanup = await page.request.delete(`/admin/content/${rootId}`)
+        expect(cleanup.ok(), `cleanup failed: ${cleanup.status()} ${await cleanup.text()}`).toBeTruthy()
+      }
+    }
   })
 
   test('delete removes a doc from public search', async ({ page }) => {

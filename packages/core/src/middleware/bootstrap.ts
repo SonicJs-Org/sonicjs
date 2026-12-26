@@ -130,7 +130,8 @@ const BOOTSTRAP_SYNC_THROTTLE_SECONDS = 60
  * rolling swap; the write path guards against deleting another document's row, and this pass
  * repairs any unmapped duplicate rows after the deploy grace window. State is keyed by core
  * version plus the observed deployment identity (never the untrusted request Host header), so
- * each rollout repairs once, not once per isolate/request.
+ * each rollout repairs once, not once per isolate/request. When no deployment identity is
+ * configured, completed runs re-arm after a cooldown so later rollouts are not suppressed.
  *
  * State lives in D1 (documents_fts_reconcile_state), not KV: deadlines remain durable under
  * sparse traffic, the conditional UPDATE is an atomic exclusive claim, completion is
@@ -191,12 +192,13 @@ async function runFtsReconcileIfDue(
   try {
     await new MigrationService(db).reconcileFtsKeys()
     const completedAt = Date.now()
+    const rearmAt = deploymentId ? null : completedAt + FTS_RECONCILE_REARM_MS
     const completed = await completeFtsReconcile(
       db,
       version,
       claimToken,
       completedAt,
-      completedAt + FTS_RECONCILE_REARM_MS,
+      rearmAt,
     )
     if (!completed) {
       console.warn('[Bootstrap] FTS key reconciliation finished after its claim was replaced')

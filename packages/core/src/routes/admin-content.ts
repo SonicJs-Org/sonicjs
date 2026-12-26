@@ -2033,7 +2033,10 @@ adminContentRoutes.post('/bulk-action', async (c) => {
     }
     if (docRoots.length > 0) {
       if (action === 'delete') {
-        for (const [rootId, docType] of piiTypes) await makeDocService(db, docType, tenantId).erase(rootId, tenantId)
+        const piiRootIds = [...piiTypes.keys()]
+        if (piiRootIds.length > 0) {
+          await new DocumentsService(db, { tenantId }).eraseRoots(piiRootIds, tenantId)
+        }
         // Soft-delete every version row of each root (mirror the single-row DELETE). Seconds (D29).
         const softRoots = docRoots.filter(r => !piiTypes.has(r.root_id))
         if (softRoots.length > 0) {

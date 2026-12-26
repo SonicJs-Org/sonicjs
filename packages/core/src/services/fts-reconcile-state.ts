@@ -11,8 +11,8 @@ import type { D1Database } from '@cloudflare/workers-types'
  * State is keyed by core version only (the table already lives in one D1 database), so an
  * untrusted Host header cannot create unbounded rows. `deployment_id` records the deployment that
  * scheduled the state; a later rollout with a different deployment id resets the row to due.
- * Completed runs also re-arm after a cooldown so rollouts without a deployment identity still get
- * reconciled instead of being permanently suppressed at the same package version.
+ * Completed runs with a deployment identity stay done for that deployment (no periodic full
+ * rebuild); rollouts without one re-arm after a cooldown instead of being suppressed forever.
  */
 export const FTS_RECONCILE_STATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS documents_fts_reconcile_state (
   version TEXT PRIMARY KEY,
@@ -105,13 +105,16 @@ export async function claimFtsReconcile(
   return (result.meta?.changes ?? 0) > 0
 }
 
-/** Mark done only if this runner still owns the active claim, and arm the next re-check. */
+/**
+ * Mark done only if this runner still owns the active claim. `rearmAt` is null when a deployment
+ * identity is available (the next deployment resets the row); otherwise it arms a cooldown re-check.
+ */
 export async function completeFtsReconcile(
   db: D1Database,
   version: string,
   claimToken: string,
   now: number,
-  rearmAt: number,
+  rearmAt: number | null,
 ): Promise<boolean> {
   const result = await db
     .prepare(

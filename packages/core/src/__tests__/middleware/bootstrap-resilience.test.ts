@@ -315,18 +315,15 @@ describe('the KV fast path', () => {
     await vi.waitFor(() => {
       expect(
         db.raw
-          .prepare('SELECT deployment_id, status FROM documents_fts_reconcile_state WHERE version = ?')
+          .prepare('SELECT deployment_id, status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
           .get(SONICJS_VERSION),
-      ).toEqual({ deployment_id: 'deploy-a', status: 'done' })
+      ).toEqual({ deployment_id: 'deploy-a', status: 'done', due_at: null })
     })
-    const firstDueAt = db.raw
-      .prepare('SELECT due_at FROM documents_fts_reconcile_state WHERE version = ?')
-      .get(SONICJS_VERSION).due_at
 
     const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
 
-    // A warm request on a different Host for the same deployment must not create another state row
-    // or reset the completed deadline.
+    // A warm request on a different Host for the same deployment must not create another state row,
+    // reset the completed state, or schedule a periodic rebuild for the same deployment identity.
     await app.request('/', { headers: { host: 'untrusted.example' } }, envA)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(reconcile).not.toHaveBeenCalled()
@@ -337,7 +334,7 @@ describe('the KV fast path', () => {
       db.raw
         .prepare('SELECT deployment_id, status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
         .get(SONICJS_VERSION),
-    ).toEqual({ deployment_id: 'deploy-a', status: 'done', due_at: firstDueAt })
+    ).toEqual({ deployment_id: 'deploy-a', status: 'done', due_at: null })
 
     // A later rollout at the same package version resets the row to due and reconciles again.
     _setBootstrapTimingForTests({ ftsReconcileGraceMs: 0, ftsReconcileCheckMs: 0 })

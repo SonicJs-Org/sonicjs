@@ -166,8 +166,20 @@ async function runFtsReconcileIfDue(
   // The read-first path avoids a D1 write on every throttle tick when the state already matches;
   // scheduleFtsReconcile itself remains an atomic upsert for concurrent isolates.
   let state = await getFtsReconcileState(db, version)
-  if (!state || (deploymentId && state.deployment_id !== deploymentId)) {
-    await scheduleFtsReconcile(db, version, deploymentId, now + FTS_RECONCILE_GRACE_MS, now)
+  // A completed identified deployment stores due_at = null. If the same version is later
+  // configured without a deployment identity, re-arm the deployment-less cooldown instead of
+  // suppressing reconciliation forever. The same non-empty identity keeps permanent suppression.
+  const identityLost =
+    !deploymentId &&
+    state !== null &&
+    state.deployment_id !== '' &&
+    state.status === 'done' &&
+    state.due_at === null
+  if (!state || identityLost || (deploymentId && state.deployment_id !== deploymentId)) {
+    const dueAt = identityLost
+      ? now + FTS_RECONCILE_REARM_MS
+      : now + FTS_RECONCILE_GRACE_MS
+    await scheduleFtsReconcile(db, version, deploymentId, dueAt, now)
     state = await getFtsReconcileState(db, version)
   }
   if (!state) return
@@ -803,10 +815,11 @@ async function isSystemSeedPresent(db: D1Database, requirePlugins: boolean): Pro
            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_keys') AS fts_keys,
            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_reconcile_state') AS fts_reconcile_state,
            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_cleanup_queue') AS fts_cleanup_queue,
-           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts') AS fts_cleanup_trigger`,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_cleanup_batches') AS fts_cleanup_batches,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_batches_delete_fts') AS fts_cleanup_trigger`,
       )
-      .first<{ roles: number; auth: number; fts: number; fts_keys: number; fts_reconcile_state: number; fts_cleanup_queue: number; fts_cleanup_trigger: number }>();
-    if (!row || !row.roles || !row.fts || !row.fts_keys || !row.fts_reconcile_state || !row.fts_cleanup_queue || !row.fts_cleanup_trigger) return false;
+      .first<{ roles: number; auth: number; fts: number; fts_keys: number; fts_reconcile_state: number; fts_cleanup_queue: number; fts_cleanup_batches: number; fts_cleanup_trigger: number }>();
+    if (!row || !row.roles || !row.fts || !row.fts_keys || !row.fts_reconcile_state || !row.fts_cleanup_queue || !row.fts_cleanup_batches || !row.fts_cleanup_trigger) return false;
     return !requirePlugins || row.auth > 0;
   } catch {
     return false;

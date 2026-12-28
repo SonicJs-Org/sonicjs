@@ -11,8 +11,9 @@ import { DocumentProjection } from './document-projection'
 import { retryTransientD1 } from './d1-retry'
 
 const DEFAULT_MAX_VERSIONS = 50
-// Bound root-id IN() lists well under D1's 100-parameter statement limit while keeping bulk PII
-// erases to as few set-based FTS scans as possible.
+// Bound root-id IN() lists well under D1's 100-parameter statement limit. Every erase statement
+// is root-scoped and set-based, so each chunk uses a constant number of statements regardless of
+// how many versions each root has.
 const ERASE_ROOT_BATCH_SIZE = 50
 
 /**
@@ -499,8 +500,9 @@ export class DocumentsService {
   }
 
   /**
-   * Hard-erase multiple roots in bounded batches. FTS cleanup is set-based per batch (one
-   * unindexed documents_fts scan for every selected version/root), not one scan per version.
+   * Hard-erase multiple roots in bounded batches. Every delete is set-based and evaluated by root
+   * + tenant inside the atomic batch, so concurrent versions committed before the batch are erased
+   * too and FTS cleanup always targets exactly the document rows removed by the batch.
    */
   async eraseRoots(rootIds: string[], tenantId: string): Promise<void> {
     const uniqueRootIds = [...new Set(rootIds)]
@@ -511,38 +513,29 @@ export class DocumentsService {
 
   private async eraseRootBatch(rootIds: string[], tenantId: string): Promise<void> {
     const placeholders = rootIds.map(() => '?').join(',')
+    const rootSelect = `SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${placeholders})`
+    const rootBinds = [tenantId, ...rootIds]
 
-    // Get all document IDs for this batch of roots. This also scopes every derived delete below.
-    const result = await this.db
-      .prepare(`SELECT id FROM documents WHERE root_id IN (${placeholders}) AND tenant_id = ?`)
-      .bind(...rootIds, tenantId)
-      .all<{ id: string }>()
-
-    const docIds = (result.results ?? []).map(r => r.id)
-    if (docIds.length === 0) return
-
-    const statements: D1PreparedStatement[] = []
-
-    // Derived tables first (explicit; don't rely on FK cascade).
-    for (const id of docIds) {
-      statements.push(this.db.prepare('DELETE FROM document_facets WHERE document_id = ?').bind(id))
-      statements.push(this.db.prepare('DELETE FROM document_references WHERE from_document_id = ?').bind(id))
-    }
-
-    // Erase must cover every version (deleted, hidden, historical) and any unmapped old-worker row.
-    // One set-based scan handles the whole root batch before the document rows are removed.
-    statements.push(...this.projection.buildFtsEraseStatements(rootIds, tenantId))
-
-    statements.push(
+    const statements: D1PreparedStatement[] = [
+      // Derived tables first (explicit; don't rely on FK cascade). The subquery runs when the
+      // batch executes, so it includes versions committed after any pre-batch work.
+      this.db
+        .prepare(`DELETE FROM document_facets WHERE document_id IN (${rootSelect})`)
+        .bind(...rootBinds),
+      this.db
+        .prepare(`DELETE FROM document_references WHERE from_document_id IN (${rootSelect})`)
+        .bind(...rootBinds),
+      // Erase must cover every version (deleted, hidden, historical) and any unmapped old-worker
+      // row. One set-based scan handles the whole root batch before document rows are removed.
+      ...this.projection.buildFtsEraseStatements(rootIds, tenantId),
       this.db
         .prepare(`DELETE FROM document_permissions WHERE root_id IN (${placeholders}) AND tenant_id = ?`)
         .bind(...rootIds, tenantId),
-    )
-
-    // Delete all version rows.
-    for (const id of docIds) {
-      statements.push(this.db.prepare('DELETE FROM documents WHERE id = ?').bind(id))
-    }
+      // Same root-scoped predicate as the derived and FTS deletes above.
+      this.db
+        .prepare(`DELETE FROM documents WHERE tenant_id = ? AND root_id IN (${placeholders})`)
+        .bind(...rootBinds),
+    ]
 
     await retryTransientD1(() => this.db.batch(statements))
   }

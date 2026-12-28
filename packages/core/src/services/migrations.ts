@@ -4,7 +4,8 @@ import { ensureScalarSchema } from './document-scalar-schema'
 import {
   rebuildFtsKeyMap,
   FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL,
-  FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL,
+  FTS_CREATE_CLEANUP_BATCHES_TABLE_SQL,
+  FTS_CREATE_CLEANUP_BATCH_TRIGGER_SQL,
 } from './fts-index'
 import { FTS_RECONCILE_STATE_TABLE_SQL } from './fts-reconcile-state'
 import type { QueryableField } from '../schemas/document'
@@ -166,11 +167,30 @@ export class MigrationService {
     if (!(await this.checkTablesExist(['documents_fts_cleanup_queue'], { strict }))) {
       await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL).run()
     }
+    if (!(await this.checkTablesExist(['documents_fts_cleanup_batches'], { strict }))) {
+      await this.db.prepare(FTS_CREATE_CLEANUP_BATCHES_TABLE_SQL).run()
+    }
+    // Remove the pre-batch trigger from the earlier cleanup schema; the batch trigger below
+    // performs one set-based FTS delete per mutation batch instead of one scan per queued row.
+    let hasLegacyTrigger: unknown
+    try {
+      hasLegacyTrigger = await this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'",
+        )
+        .first()
+    } catch (error) {
+      if (strict) throw error
+      hasLegacyTrigger = null
+    }
+    if (hasLegacyTrigger) {
+      await this.db.prepare('DROP TRIGGER documents_fts_cleanup_queue_delete_fts').run()
+    }
     let hasTrigger: unknown
     try {
       hasTrigger = await this.db
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'",
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_batches_delete_fts'",
         )
         .first()
     } catch (error) {
@@ -178,7 +198,7 @@ export class MigrationService {
       hasTrigger = null
     }
     if (!hasTrigger) {
-      await this.db.prepare(FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL).run()
+      await this.db.prepare(FTS_CREATE_CLEANUP_BATCH_TRIGGER_SQL).run()
     }
   }
 

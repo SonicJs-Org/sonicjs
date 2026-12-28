@@ -15,7 +15,7 @@ function probeDb(options: { failingQuery?: string } = {}) {
             throw new Error('d1 probe failed')
           }
           if (sql.includes('sqlite_master')) {
-            return { name: args[0] ?? 'documents_fts_cleanup_queue_delete_fts' }
+            return { name: args[0] ?? 'documents_fts_cleanup_batches_delete_fts' }
           }
           if (sql.includes('pragma_table_info')) {
             return { name: args[1] }

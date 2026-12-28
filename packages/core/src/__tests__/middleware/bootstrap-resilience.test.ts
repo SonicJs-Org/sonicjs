@@ -383,6 +383,57 @@ describe('the KV fast path', () => {
     })
   })
 
+  it('arms a cooldown when deployment identity disappears after an identified completion', async () => {
+    _setBootstrapTimingForTests({
+      ftsReconcileGraceMs: 0,
+      ftsReconcileCheckMs: 0,
+      ftsReconcileRearmMs: 60_000,
+    })
+    const kv = makeKv()
+    const app = makeApp()
+    await app.request('/', {}, { DB: db, CACHE_KV: kv, DEPLOYMENT_ID: 'deploy-a' })
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT deployment_id, status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toEqual({ deployment_id: 'deploy-a', status: 'done', due_at: null })
+    })
+
+    const reconcile = vi.spyOn(MigrationService.prototype, 'reconcileFtsKeys').mockResolvedValue(undefined)
+    const before = Date.now()
+    await app.request('/', {}, { DB: db, CACHE_KV: kv })
+    await vi.waitFor(() => {
+      const row = db.raw
+        .prepare('SELECT deployment_id, status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+        .get(SONICJS_VERSION)
+      expect(row).toMatchObject({ deployment_id: '', status: 'due' })
+      expect(row.due_at).toBeGreaterThanOrEqual(before + 60_000)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reconcile).not.toHaveBeenCalled()
+
+    // Once the deployment-less cooldown elapses, reconciliation resumes.
+    resetBootstrap()
+    _setBootstrapTimingForTests({
+      ftsReconcileGraceMs: 0,
+      ftsReconcileCheckMs: 0,
+      ftsReconcileRearmMs: 60_000,
+    })
+    db.raw
+      .prepare('UPDATE documents_fts_reconcile_state SET due_at = ? WHERE version = ?')
+      .run(Date.now() - 1, SONICJS_VERSION)
+    await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })
+    await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(
+        db.raw
+          .prepare('SELECT status, due_at FROM documents_fts_reconcile_state WHERE version = ?')
+          .get(SONICJS_VERSION),
+      ).toMatchObject({ status: 'done', due_at: expect.any(Number) })
+    })
+  })
+
   it('still takes the fast path over a seeded database', async () => {
     const kv = makeKv()
     await makeApp().request('/', {}, { DB: db, CACHE_KV: kv })

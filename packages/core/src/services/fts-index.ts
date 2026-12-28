@@ -100,22 +100,44 @@ WHERE document_id IS NOT NULL AND document_id <> ''
 GROUP BY document_id`
 
 /**
- * Atomic fallback cleanup queue. A conditional INSERT into this normal table only produces a row
- * when the indexed mapping health check says cleanup is needed. The trigger runs the unindexed
- * `document_id` DELETE only for those inserted rows, so healthy writes never scan documents_fts.
- * Because the INSERT and the document mutation share one D1 batch transaction, the decision
- * cannot go stale between a preflight query and the batch.
+ * Atomic fallback cleanup queue. A conditional INSERT into this normal table only produces rows
+ * when the indexed mapping health check says cleanup is needed. A single batch-marker INSERT then
+ * fires one trigger that deletes every queued document_id in one set-based documents_fts scan, so
+ * healthy writes and healthy bulk deletes never scan FTS, while unhealthy ones scan once per batch.
+ * Because all statements share one D1 batch transaction, the decision cannot go stale between a
+ * preflight query and the batch.
  */
 export const FTS_CREATE_CLEANUP_QUEUE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS documents_fts_cleanup_queue (
   document_id TEXT PRIMARY KEY
 )`
 
-export const FTS_CREATE_CLEANUP_QUEUE_TRIGGER_SQL = `CREATE TRIGGER IF NOT EXISTS documents_fts_cleanup_queue_delete_fts
-AFTER INSERT ON documents_fts_cleanup_queue
+export const FTS_CREATE_CLEANUP_BATCHES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS documents_fts_cleanup_batches (
+  id INTEGER PRIMARY KEY CHECK (id = 1)
+)`
+
+/** Insert a marker only when the current transaction queued at least one document. */
+export const FTS_CLEANUP_QUEUE_FLUSH_SQL = `INSERT INTO documents_fts_cleanup_batches (id)
+SELECT 1 WHERE EXISTS (SELECT 1 FROM documents_fts_cleanup_queue)`
+
+export const FTS_CREATE_CLEANUP_BATCH_TRIGGER_SQL = `CREATE TRIGGER IF NOT EXISTS documents_fts_cleanup_batches_delete_fts
+AFTER INSERT ON documents_fts_cleanup_batches
 BEGIN
-  DELETE FROM documents_fts WHERE document_id = NEW.document_id;
-  DELETE FROM documents_fts_cleanup_queue WHERE document_id = NEW.document_id;
+  DELETE FROM documents_fts WHERE document_id IN (
+    SELECT document_id FROM documents_fts_cleanup_queue
+  );
+  DELETE FROM documents_fts_cleanup_queue;
+  DELETE FROM documents_fts_cleanup_batches;
 END`
+
+/** Remove unmapped/duplicate legacy rows after a reindex, preserving each current mapped row. */
+export const FTS_REINDEX_CLEANUP_SQL = `DELETE FROM documents_fts
+WHERE type_id = ?
+  AND tenant_id = ?
+  AND NOT EXISTS (
+    SELECT 1 FROM documents_fts_keys k
+    WHERE k.fts_rowid = documents_fts.rowid
+      AND k.document_id = documents_fts.document_id
+  )`
 
 /**
  * Single-document conditional cleanup for delete/hide paths. Queues a row when either:
@@ -186,7 +208,7 @@ export interface FtsIndexRow {
 export interface FtsWriteOptions {
   /** Brand-new document: it cannot have an old-worker FTS row, so skip the cleanup check. */
   isNew?: boolean
-  /** Skip conditional fallback cleanup (reindex backfills rely on reconciliation for legacy rows). */
+  /** Skip per-document fallback cleanup (reindex backfills run one set-based cleanup instead). */
   skipCleanup?: boolean
 }
 
@@ -196,8 +218,9 @@ export interface FtsDeleteOptions extends FtsWriteOptions {
 }
 
 /**
- * Build the atomic conditional fallback cleanup statement. The indexed health check is evaluated
- * inside the batch; it queues a row only when cleanup is needed, so healthy writes never scan FTS.
+ * Build the atomic conditional fallback cleanup statements. The indexed health check is evaluated
+ * inside the batch; it queues a document only when cleanup is needed, then inserts the batch
+ * marker that fires the trigger, so healthy writes never scan FTS.
  */
 function buildSingleCleanupStatement(
   db: D1Database,
@@ -208,7 +231,10 @@ function buildSingleCleanupStatement(
 ): D1PreparedStatement[] {
   if (options.isNew || options.skipCleanup) return []
   const sql = kind === 'upsert' ? FTS_QUEUE_CLEANUP_UPSERT_CHECK_SQL : FTS_QUEUE_CLEANUP_CHECK_SQL
-  return [db.prepare(sql).bind(documentId, tenantId)]
+  return [
+    db.prepare(sql).bind(documentId, tenantId),
+    db.prepare(FTS_CLEANUP_QUEUE_FLUSH_SQL),
+  ]
 }
 
 /** Repair a stale key, ensure one exists, delete any prior mapped row, then insert with that rowid. */
@@ -271,6 +297,7 @@ export function buildFtsBulkDeleteSql(
   documentIdSelectSql: string,
 ): {
   cleanup: string
+  cleanupFlush: string
   fts: string
   keys: string
 } {
@@ -293,6 +320,7 @@ WHERE d.tenant_id = ?
   )`
   return {
     cleanup,
+    cleanupFlush: FTS_CLEANUP_QUEUE_FLUSH_SQL,
     fts: `${cte}
 DELETE FROM documents_fts
 WHERE rowid IN (
@@ -307,8 +335,10 @@ DELETE FROM documents_fts_keys WHERE document_id IN (SELECT id FROM selected)`,
 }
 
 /**
- * Build the bulk-deindex statements. The cleanup queue INSERT must execute first (before any
- * liveness UPDATE), then the guarded FTS delete, then the key delete.
+ * Build the bulk-deindex statements. The cleanup queue INSERT and batch-marker flush must execute
+ * first (before any liveness UPDATE), then the guarded FTS delete, then the key delete. The flush
+ * marker only inserts when at least one selected row was unhealthy, so healthy bulk deletes never
+ * scan documents_fts.
  */
 export function buildFtsBulkDeleteStatements(
   db: D1Database,
@@ -319,6 +349,7 @@ export function buildFtsBulkDeleteStatements(
   const sql = buildFtsBulkDeleteSql(documentIdSelectSql)
   return [
     db.prepare(sql.cleanup).bind(...binds, options.tenantId),
+    db.prepare(sql.cleanupFlush),
     db.prepare(sql.fts).bind(...binds),
     db.prepare(sql.keys).bind(...binds),
   ]

@@ -3,6 +3,7 @@ import { nanoid } from 'nanoid'
 import type { Document, QueryableField, DocumentRow } from '../schemas/document'
 import { extractSearchableText } from './searchable-text'
 import {
+  FTS_REINDEX_CLEANUP_SQL,
   buildFtsDeleteStatements as buildIndexedFtsDeleteStatements,
   buildFtsEraseStatements as buildIndexedFtsEraseStatements,
   buildFtsUpsertStatements as buildIndexedFtsUpsertStatements,
@@ -167,8 +168,8 @@ export class DocumentProjection {
    * a rolling-deploy race cannot leave an old-worker row behind. Missing keys are cleaned before an
    * inactive row becomes indexable (publish/visibility transition); healthy mapped writes insert no
    * cleanup queue row and stay rowid-lookup-only. Brand-new documents pass `isNew` because they
-   * cannot have a prior row; reindex backfills pass `skipCleanup` and let reconciliation handle
-   * legacy unmapped duplicates.
+   * cannot have a prior row; reindex backfills pass `skipCleanup` so they avoid one scan per
+   * document, then clean legacy unmapped duplicates once with a set-based pass scoped to the type.
    */
   buildFtsUpsertStatements(
     doc: Document,
@@ -235,8 +236,6 @@ export class DocumentProjection {
       .all<DocumentRow>()
 
     const rows = result.results ?? []
-    if (rows.length === 0) return 0
-
     const now = Math.floor(Date.now() / 1000)
     let rebuilt = 0
 
@@ -249,7 +248,7 @@ export class DocumentProjection {
         statements.push(...this.buildDerivedDeleteStatements(doc.id))
         statements.push(...this.buildDerivedInsertStatements(doc, queryableFields, now))
         // Rebuild the FTS row too (idempotent upsert) — this is also the backfill primitive (T0.5).
-        // Skip legacy fallback scans across the whole type; reconciliation removes duplicate rows.
+        // Skip per-document fallback scans; the single type-scoped pass below removes legacy rows.
         statements.push(...this.buildFtsUpsertStatements(doc, queryableFields, { skipCleanup: true }))
       }
 
@@ -258,6 +257,9 @@ export class DocumentProjection {
         rebuilt += chunk.length
       }
     }
+
+    // Remove unmapped/duplicate old-worker rows for this type once. Valid mapped rows are kept.
+    await this.db.prepare(FTS_REINDEX_CLEANUP_SQL).bind(typeId, tenantId).run()
 
     return rebuilt
   }

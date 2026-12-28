@@ -91,12 +91,13 @@ function insertDocumentRow(raw, id, opts = {}) {
   raw
     .prepare(
       `INSERT INTO documents
-         (id, root_id, type_id, version_number, is_current_draft, is_published, status, slug, title, visible, deleted_at, tenant_id)
-       VALUES (?, ?, 'article', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, root_id, type_id, version_of_id, version_number, is_current_draft, is_published, status, slug, title, visible, deleted_at, tenant_id)
+       VALUES (?, ?, 'article', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
       opts.rootId ?? id,
+      opts.versionOfId ?? null,
       opts.versionNumber ?? 1,
       opts.currentDraft ?? 1,
       published,
@@ -729,14 +730,24 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       assertFtsKeyInvariant(db)
     })
 
-    it('reindexType skips fallback cleanup and leaves legacy duplicate removal to reconciliation', async () => {
-      insertDocumentRow(db.raw, 'legacy-reindex', { title: 'Legacy Reindex' })
+    it('reindexType removes unmapped legacy rows in one set-based pass without reconciliation', async () => {
+      insertDocumentRow(db.raw, 'legacy-reindex', {
+        title: 'Legacy Reindex',
+        published: 1,
+      })
+      db.raw
+        .prepare('UPDATE documents SET data = ? WHERE id = ?')
+        .run(JSON.stringify({ body: 'reindexed zebra' }), 'legacy-reindex')
       insertFts(db.raw, {
         title: 'Legacy Old',
         slug: 'legacy-old',
         body: 'legacy yak',
         document_id: 'legacy-reindex',
       })
+      const control = await svc(db, false).create(
+        { typeId: 'article', tenantId: 'default', title: 'Control', data: { body: 'mapped walrus' } },
+        'u1',
+      )
       const sqls: string[] = []
       const recorder = {
         prepare(sql: string) {
@@ -751,11 +762,16 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       await new DocumentProjection(recorder).reindexType('article', 'default', FTS_FIELDS)
 
       expect(sqls.some((sql) => sql.includes('documents_fts_cleanup_queue'))).toBe(false)
-      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get('legacy-reindex').n).toBe(2)
-      expect(ftsKey(db, 'legacy-reindex')).toBeTruthy()
-
-      await new MigrationService(db).reconcileFtsKeys()
       expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get('legacy-reindex').n).toBe(1)
+      expect(search(db, 'yak')).toEqual([])
+      expect(search(db, 'zebra')).toEqual(['legacy-reindex'])
+      expect(search(db, 'walrus')).toEqual([control.id])
+      expect(ftsKey(db, 'legacy-reindex')).toBeTruthy()
+      assertFtsKeyInvariant(db)
+
+      // Soft delete removes the mapped row; no legacy duplicate survives to stay publicly searchable.
+      await svc(db, false).softDelete('legacy-reindex')
+      expect(search(db, 'zebra')).toEqual([])
       assertFtsKeyInvariant(db)
     })
 
@@ -798,6 +814,141 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       assertFtsKeyInvariant(db)
     })
 
+    it('eraseRoots deletes a version committed while the erase batch is awaiting execution', async () => {
+      db.raw.pragma('foreign_keys = ON')
+      insertDocumentRow(db.raw, 'erase-race-v1', {
+        rootId: 'erase-race-root',
+        title: 'Race V1',
+      })
+      insertFts(db.raw, {
+        title: 'Race V1',
+        slug: 'race-v1',
+        body: 'race alpha',
+        document_id: 'erase-race-v1',
+      })
+
+      let injected = false
+      const recorder = {
+        prepare(sql: string) {
+          return db.prepare(sql)
+        },
+        batch(statements: unknown[]) {
+          if (!injected) {
+            injected = true
+            insertDocumentRow(db.raw, 'erase-race-v2', {
+              rootId: 'erase-race-root',
+              title: 'Race V2',
+              versionOfId: 'erase-race-v1',
+              versionNumber: 2,
+              currentDraft: 0,
+              published: 0,
+              visible: 0,
+            })
+            insertFts(db.raw, {
+              title: 'Race V2',
+              slug: 'race-v2',
+              body: 'race bravo',
+              document_id: 'erase-race-v2',
+            })
+          }
+          return db.batch(statements as never[])
+        },
+      }
+      const s = new DocumentsService(recorder, {
+        queryableFields: FTS_FIELDS,
+        tenantId: 'default',
+        typeSchemaVersion: 1,
+      })
+
+      await s.erase('erase-race-root', 'default')
+
+      expect(injected).toBe(true)
+      expect(
+        db.raw.prepare("SELECT COUNT(*) n FROM documents WHERE root_id = ?").get('erase-race-root').n,
+      ).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts').get().n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_keys').get().n).toBe(0)
+      assertFtsKeyInvariant(db)
+    })
+
+    it('eraseRoots keeps 50 versioned roots under the D1 batch statement limit', async () => {
+      const roots = Array.from({ length: 50 }, (_, i) => `cap-root-${i}`)
+      db.raw.transaction(() => {
+        for (const rootId of roots) {
+          for (let version = 1; version <= 10; version++) {
+            insertDocumentRow(db.raw, `${rootId}-v${version}`, {
+              rootId,
+              title: `${rootId} v${version}`,
+              versionNumber: version,
+              currentDraft: version === 10 ? 1 : 0,
+              published: 0,
+              visible: version === 10 ? 1 : 0,
+            })
+          }
+        }
+      })()
+
+      const batchSizes: number[] = []
+      const recorder = {
+        prepare(sql: string) {
+          return db.prepare(sql)
+        },
+        batch(statements: unknown[]) {
+          batchSizes.push(statements.length)
+          return db.batch(statements as never[])
+        },
+      }
+      const s = new DocumentsService(recorder, {
+        queryableFields: FTS_FIELDS,
+        tenantId: 'default',
+        typeSchemaVersion: 1,
+      })
+
+      await s.eraseRoots(roots, 'default')
+
+      expect(batchSizes).toHaveLength(1)
+      expect(batchSizes[0]).toBeLessThanOrEqual(500)
+      expect(
+        db.raw
+          .prepare("SELECT COUNT(*) n FROM documents WHERE root_id LIKE 'cap-root-%'")
+          .get().n,
+      ).toBe(0)
+    })
+
+    it('bulk delete cleans many unmapped rows with one queued batch marker', async () => {
+      const rootIds = Array.from({ length: 8 }, (_, i) => `bulk-unmapped-${i}`)
+      for (const [i, rootId] of rootIds.entries()) {
+        insertDocumentRow(db.raw, rootId, { rootId, title: `Unmapped ${i}`, published: 1 })
+        insertFts(db.raw, {
+          title: `Unmapped ${i}`,
+          slug: rootId,
+          body: `unmapped batch token${i}`,
+          document_id: rootId,
+        })
+      }
+      const control = await svc(db, false).create(
+        { typeId: 'article', tenantId: 'default', title: 'Control', data: { body: 'control raccoon' } },
+        'u1',
+      )
+
+      const statements = buildFtsBulkDeleteStatements(
+        db,
+        `SELECT id FROM documents WHERE tenant_id = ? AND root_id IN (${rootIds.map(() => '?').join(',')})`,
+        ['default', ...rootIds],
+        { tenantId: 'default' },
+      )
+      expect(statements).toHaveLength(4)
+      await db.batch(statements)
+
+      for (let i = 0; i < rootIds.length; i++) {
+        expect(search(db, `token${i}`)).toEqual([])
+      }
+      expect(search(db, 'raccoon')).toEqual([control.id])
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_cleanup_queue').get().n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_cleanup_batches').get().n).toBe(0)
+      assertFtsKeyInvariant(db)
+    })
+
     it('erase immediately removes an old-worker-created row that has no key', async () => {
       insertDocumentRow(db.raw, 'old-created-root', { title: 'Old Folder' })
       insertFts(db.raw, {
@@ -834,7 +985,7 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
         ['old-bulk-root', 'default'],
         { tenantId: 'default' },
       )
-      expect(statements).toHaveLength(3)
+      expect(statements).toHaveLength(4)
       await db.batch(statements)
 
       expect(search(db, 'pangolin')).toEqual([])
@@ -863,11 +1014,12 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
         [doc.rootId, 'default'],
         { tenantId: 'default' },
       )
-      // The cleanup statement is still present, but its indexed condition queues nothing for the
-      // healthy live row and the never-indexed history row, so no unindexed FTS scan runs.
-      expect(statements).toHaveLength(3)
+      // The cleanup statements are still present, but the indexed condition queues nothing for the
+      // healthy live row and the never-indexed history row, so no marker or unindexed FTS scan runs.
+      expect(statements).toHaveLength(4)
       await db.batch(statements)
       expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_cleanup_queue').get().n).toBe(0)
+      expect(db.raw.prepare('SELECT COUNT(*) n FROM documents_fts_cleanup_batches').get().n).toBe(0)
     })
 
     it('missing mapping on a never-indexed hidden row does not queue fallback cleanup', async () => {
@@ -989,16 +1141,29 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       assertFtsKeyInvariant(db)
     })
 
-    it('ensureSchemaCompatibility recreates the cleanup queue table and trigger', async () => {
-      db.raw.prepare('DROP TRIGGER documents_fts_cleanup_queue_delete_fts').run()
+    it('ensureSchemaCompatibility recreates the batch cleanup tables and trigger', async () => {
+      db.raw.prepare('DROP TRIGGER documents_fts_cleanup_batches_delete_fts').run()
+      db.raw.exec(`CREATE TRIGGER documents_fts_cleanup_queue_delete_fts
+        AFTER INSERT ON documents_fts_cleanup_queue
+        BEGIN
+          DELETE FROM documents_fts WHERE document_id = NEW.document_id;
+          DELETE FROM documents_fts_cleanup_queue WHERE document_id = NEW.document_id;
+        END`)
       await new MigrationService(db).ensureSchemaCompatibility()
       expect(
         db.raw
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'")
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_batches_delete_fts'")
           .get(),
-      ).toEqual({ name: 'documents_fts_cleanup_queue_delete_fts' })
+      ).toEqual({ name: 'documents_fts_cleanup_batches_delete_fts' })
+      expect(
+        db.raw
+          .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'")
+          .get().n,
+      ).toBe(0)
 
+      db.raw.prepare('DROP TRIGGER documents_fts_cleanup_batches_delete_fts').run()
       db.raw.prepare('DROP TABLE documents_fts_cleanup_queue').run()
+      db.raw.prepare('DROP TABLE documents_fts_cleanup_batches').run()
       await new MigrationService(db).ensureSchemaCompatibility()
       expect(
         db.raw
@@ -1007,9 +1172,14 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       ).toBe(1)
       expect(
         db.raw
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'")
+          .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts_cleanup_batches'")
+          .get().n,
+      ).toBe(1)
+      expect(
+        db.raw
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_batches_delete_fts'")
           .get(),
-      ).toEqual({ name: 'documents_fts_cleanup_queue_delete_fts' })
+      ).toEqual({ name: 'documents_fts_cleanup_batches_delete_fts' })
     })
 
     it('old-worker delete leaving an orphan key is repaired by reconciliation', async () => {
@@ -1106,7 +1276,8 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       const conditional = buildFtsBulkDeleteStatements(recordingDb, select, binds, {
         tenantId: 'default',
       })
-      expect(conditional).toHaveLength(3)
+      expect(conditional).toHaveLength(4)
+      // The flush marker takes no binds; the other three statements each bind once.
       expect(bound).toHaveLength(3)
       expect(bound[0]).toHaveLength(binds.length + 1)
       expect(bound[0].at(-1)).toBe('default')

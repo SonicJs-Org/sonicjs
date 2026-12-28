@@ -129,7 +129,15 @@ BEGIN
   DELETE FROM documents_fts_cleanup_batches;
 END`
 
-/** Remove unmapped/duplicate legacy rows after a reindex, preserving each current mapped row. */
+/**
+ * Remove unmapped/duplicate legacy rows after a reindex without risking live content.
+ *
+ * An unmatched row is removed only when the document already has another healthy mapped row (an
+ * old duplicate) or the document is no longer live/searchable. An unmatched live row is preserved:
+ * during a rolling deploy an old worker can replace an already-reindexed row or create a new live
+ * document after the snapshot, and deleting its only row would remove it from search. Deferred
+ * reconciliation adopts/rebuilds those mappings instead.
+ */
 export const FTS_REINDEX_CLEANUP_SQL = `DELETE FROM documents_fts
 WHERE type_id = ?
   AND tenant_id = ?
@@ -137,6 +145,27 @@ WHERE type_id = ?
     SELECT 1 FROM documents_fts_keys k
     WHERE k.fts_rowid = documents_fts.rowid
       AND k.document_id = documents_fts.document_id
+  )
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM documents_fts_keys k
+      JOIN documents_fts mapped
+        ON mapped.rowid = k.fts_rowid
+       AND mapped.document_id = k.document_id
+      WHERE k.document_id = documents_fts.document_id
+        AND mapped.rowid <> documents_fts.rowid
+        AND mapped.type_id = documents_fts.type_id
+        AND mapped.tenant_id = documents_fts.tenant_id
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM documents d
+      WHERE d.id = documents_fts.document_id
+        AND d.tenant_id = documents_fts.tenant_id
+        AND d.deleted_at IS NULL
+        AND d.visible = 1
+        AND (d.is_current_draft = 1 OR d.is_published = 1)
+    )
   )`
 
 /**

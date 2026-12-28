@@ -19,6 +19,7 @@ import {
   FTS_MAPPING_STATE_SQL,
   FTS_QUEUE_CLEANUP_CHECK_SQL,
   FTS_QUEUE_CLEANUP_UPSERT_CHECK_SQL,
+  FTS_REINDEX_CLEANUP_SQL,
   buildFtsUpsertStatements,
   buildFtsBulkDeleteSql,
   buildFtsBulkDeleteStatements,
@@ -775,6 +776,92 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
       assertFtsKeyInvariant(db)
     })
 
+    it('reindexType preserves a live row rewritten by an old worker before cleanup', async () => {
+      const control = await svc(db, false).create(
+        { typeId: 'article', tenantId: 'default', title: 'Control', data: { body: 'control okapi' } },
+        'u1',
+      )
+      const doc = await svc(db, false).create(
+        { typeId: 'article', tenantId: 'default', title: 'Race Live', data: { body: 'before rewrite badger' } },
+        'u1',
+      )
+      let rewritten = false
+      const recorder = {
+        prepare(sql: string) {
+          if (sql === FTS_REINDEX_CLEANUP_SQL && !rewritten) {
+            rewritten = true
+            simulateOldWorkerRewrite(db, doc.id, {
+              title: 'Replacement',
+              slug: 'replacement',
+              body: 'after rewrite pangolin',
+            })
+          }
+          return db.prepare(sql)
+        },
+        batch(statements: unknown[]) {
+          return db.batch(statements as never[])
+        },
+      }
+
+      await new DocumentProjection(recorder).reindexType('article', 'default', FTS_FIELDS)
+
+      expect(rewritten).toBe(true)
+      expect(search(db, 'pangolin')).toEqual([doc.id])
+      expect(search(db, 'badger')).toEqual([])
+      expect(search(db, 'okapi')).toEqual([control.id])
+      expect(
+        db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get(doc.id).n,
+      ).toBe(1)
+      expect(ftsKey(db, doc.id)).toBeUndefined()
+
+      await new MigrationService(db).reconcileFtsKeys()
+      expect(ftsKey(db, doc.id)).toBeTruthy()
+      assertFtsKeyInvariant(db)
+    })
+
+    it('reindexType preserves a live document created by an old worker after its snapshot', async () => {
+      await svc(db, false).create(
+        { typeId: 'article', tenantId: 'default', title: 'Existing', data: { body: 'existing walrus' } },
+        'u1',
+      )
+      let inserted = false
+      const recorder = {
+        prepare(sql: string) {
+          if (sql === FTS_REINDEX_CLEANUP_SQL && !inserted) {
+            inserted = true
+            insertDocumentRow(db.raw, 'late-live', { title: 'Late Live', published: 1 })
+            insertFts(db.raw, {
+              title: 'Late Live',
+              slug: 'late-live',
+              body: 'late oldworker ocelot',
+              document_id: 'late-live',
+            })
+          }
+          return db.prepare(sql)
+        },
+        batch(statements: unknown[]) {
+          return db.batch(statements as never[])
+        },
+      }
+
+      await new DocumentProjection(recorder).reindexType('article', 'default', FTS_FIELDS)
+
+      expect(inserted).toBe(true)
+      expect(search(db, 'ocelot')).toEqual(['late-live'])
+      expect(
+        db.raw.prepare('SELECT COUNT(*) n FROM documents_fts WHERE document_id = ?').get('late-live').n,
+      ).toBe(1)
+      expect(
+        db.raw
+          .prepare('SELECT COUNT(*) n FROM documents_fts_keys WHERE document_id = ?')
+          .get('late-live').n,
+      ).toBe(0)
+
+      await new MigrationService(db).reconcileFtsKeys()
+      expect(ftsKey(db, 'late-live')).toBeTruthy()
+      assertFtsKeyInvariant(db)
+    })
+
     it('eraseRoots cleans every version across roots in one set-based FTS scan', async () => {
       insertDocumentRow(db.raw, 'erase-v1', { rootId: 'erase-root-a', title: 'A1', versionNumber: 1 })
       insertDocumentRow(db.raw, 'erase-v2', { rootId: 'erase-root-a', title: 'A2', versionNumber: 2, currentDraft: 0, published: 0, visible: 0 })
@@ -1149,7 +1236,27 @@ describe('documents_fts rowid mapping (migration 0010) — real SQLite', () => {
           DELETE FROM documents_fts WHERE document_id = NEW.document_id;
           DELETE FROM documents_fts_cleanup_queue WHERE document_id = NEW.document_id;
         END`)
-      await new MigrationService(db).ensureSchemaCompatibility()
+      const triggerSql: string[] = []
+      const recorder = {
+        prepare(sql: string) {
+          if (sql.includes('documents_fts_cleanup_batches_delete_fts') || sql.includes('documents_fts_cleanup_queue_delete_fts')) {
+            triggerSql.push(sql)
+          }
+          return db.prepare(sql)
+        },
+        batch(statements: unknown[]) {
+          return db.batch(statements as never[])
+        },
+      }
+      await new MigrationService(recorder).ensureSchemaCompatibility()
+      const createBatchTrigger = triggerSql.findIndex((sql) =>
+        sql.includes('CREATE TRIGGER IF NOT EXISTS documents_fts_cleanup_batches_delete_fts'),
+      )
+      const dropLegacyTrigger = triggerSql.findIndex((sql) =>
+        sql.includes('DROP TRIGGER IF EXISTS documents_fts_cleanup_queue_delete_fts'),
+      )
+      expect(createBatchTrigger).toBeGreaterThanOrEqual(0)
+      expect(dropLegacyTrigger).toBeGreaterThan(createBatchTrigger)
       expect(
         db.raw
           .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_batches_delete_fts'")

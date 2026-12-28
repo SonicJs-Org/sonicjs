@@ -170,22 +170,6 @@ export class MigrationService {
     if (!(await this.checkTablesExist(['documents_fts_cleanup_batches'], { strict }))) {
       await this.db.prepare(FTS_CREATE_CLEANUP_BATCHES_TABLE_SQL).run()
     }
-    // Remove the pre-batch trigger from the earlier cleanup schema; the batch trigger below
-    // performs one set-based FTS delete per mutation batch instead of one scan per queued row.
-    let hasLegacyTrigger: unknown
-    try {
-      hasLegacyTrigger = await this.db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'documents_fts_cleanup_queue_delete_fts'",
-        )
-        .first()
-    } catch (error) {
-      if (strict) throw error
-      hasLegacyTrigger = null
-    }
-    if (hasLegacyTrigger) {
-      await this.db.prepare('DROP TRIGGER documents_fts_cleanup_queue_delete_fts').run()
-    }
     let hasTrigger: unknown
     try {
       hasTrigger = await this.db
@@ -197,9 +181,13 @@ export class MigrationService {
       if (strict) throw error
       hasTrigger = null
     }
+    // Install the batch trigger before removing the pre-batch trigger so concurrent isolates and
+    // in-flight writes never observe a window with no cleanup trigger. DROP IF EXISTS keeps the
+    // transition idempotent when isolates race or a legacy database has no old trigger.
     if (!hasTrigger) {
       await this.db.prepare(FTS_CREATE_CLEANUP_BATCH_TRIGGER_SQL).run()
     }
+    await this.db.prepare('DROP TRIGGER IF EXISTS documents_fts_cleanup_queue_delete_fts').run()
   }
 
   private async hasDocumentLivenessColumns(strict = false): Promise<boolean> {
